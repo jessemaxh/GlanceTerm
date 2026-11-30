@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { isNestedClaudeEvent, parseClaudePid } from '../hook-watcher.service'
+import { isClaudeBackgroundSessionProcess, isNestedClaudeEvent, parseClaudePid } from '../hook-watcher.service'
 import { TabStatus } from '../tab-monitor'
 import { ReplayHarness, TraceEvent } from './replay/harness'
 
@@ -121,6 +121,183 @@ describe('falls back to the old behaviour when unsure', () => {
         h.watcher.setTabOwnerPid(TAB, OWNER)
         h.process(ev({ agent: 'codex', event: 'SessionStart', session_id: 'c1', claude_pid: String(NESTED), ts: 1000 } as Partial<TraceEvent>))
         expect(h.getStatus(TAB)?.sessionId).toBe('c1')
+    })
+})
+
+/**
+ * Claude Code background sessions (2026-11-30, real tab): opening the agents
+ * view handed the tab's running session 0af32be7 to a daemon-hosted
+ * `claude bg-spare` (pid 10063). The tab's claude 43456 stayed alive as a
+ * viewer, so every hook from 10063 was dropped as "nested" and the row froze
+ * for hours. The same daemon also ran a spare for an unrelated session
+ * (161aed8a, pid 10483) carrying the same tab id.
+ */
+describe('a background session running the tab\'s own conversation', () => {
+    const BG_OWNER = 43456
+    const SPARE = 10063
+    const OTHER_SPARE = 10483
+    const ORPHAN = 20001
+    const SESSION = '0af32be7-0ba8-46b0-8e5b-7e5a3e9c6ef6'
+    const OTHER_SESSION = '161aed8a-0000-4000-8000-000000000000'
+    const ARGS: Partial<Record<number, string>> = {
+        [SPARE]: 'claude bg-spare --bg-spare /tmp/cc-daemon-501/d3236ba9/spare/f15e5175.claim.sock',
+        [OTHER_SPARE]: 'claude bg-spare --bg-spare /tmp/cc-daemon-501/d3236ba9/spare/aaaa.claim.sock',
+        [ORPHAN]: '/Users/u/.local/bin/claude -c -p review the diff',
+    }
+    const own = (e: Partial<TraceEvent>) => ev({ session_id: SESSION, claude_pid: String(BG_OWNER), ...e } as Partial<TraceEvent>)
+    const from = (pid: number, e: Partial<TraceEvent>) => ev({ session_id: SESSION, claude_pid: String(pid), ...e } as Partial<TraceEvent>)
+
+    function setup (opts: { alive?: (pid: number) => boolean } = {}) {
+        const h = new ReplayHarness()
+        const probes: number[] = []
+        h.watcher.isPidAlive = opts.alive ? opts.alive : () => true
+        h.watcher.processArgs = pid => {
+            probes.push(pid)
+            return ARGS[pid] ?? null
+        }
+        return { h, probes }
+    }
+    /** Owner known, its session reported, a background agent working. */
+    function tabBeforeHandoff (opts: { alive?: (pid: number) => boolean } = {}) {
+        const r = setup(opts)
+        r.h.watcher.setTabOwnerPid(TAB, BG_OWNER)
+        r.h.process(own({ event: 'UserPromptSubmit', ts: 1000 }))
+        r.h.process(own({ event: 'PostToolUse', tool_name: 'Agent', spawn_agent_id: FLUTTER, ts: 1005 }))
+        r.h.process(own({ event: 'Stop', ts: 1010 }))
+        return r
+    }
+
+    it('follows the session after the handoff (froze before the fix)', () => {
+        const { h } = tabBeforeHandoff()
+        h.process(from(SPARE, { event: 'UserPromptSubmit', ts: 2000 }))
+        expect(h.getStatus(TAB)?.status).toBe(TabStatus.Working)
+        h.process(from(SPARE, { event: 'Stop', ts: 2010 }))
+        expect(h.getStatus(TAB)?.status).toBe(TabStatus.Idle)
+    })
+
+    it('keeps following it through /clear', () => {
+        const { h } = tabBeforeHandoff()
+        h.process(from(SPARE, { event: 'UserPromptSubmit', ts: 2000 }))
+        h.process(from(SPARE, { event: 'SessionStart', source: 'clear', session_id: 'after-clear', ts: 2100 } as Partial<TraceEvent>))
+        h.process(from(SPARE, { event: 'UserPromptSubmit', session_id: 'after-clear', ts: 2110 } as Partial<TraceEvent>))
+        expect(h.getStatus(TAB)?.sessionId).toBe('after-clear')
+        expect(h.getStatus(TAB)?.status).toBe(TabStatus.Working)
+    })
+
+    it('refuses a session switch from the adopted pid outside SessionStart', () => {
+        const { h } = tabBeforeHandoff()
+        h.process(from(SPARE, { event: 'Stop', ts: 2000 }))
+        h.process(from(SPARE, { event: 'SessionEnd', session_id: 'someone-else', ts: 2100 }))
+        expect(h.getStatus(TAB)?.sessionId).toBe(SESSION)
+        expect(h.getStatus(TAB)?.status).not.toBe(TabStatus.NoAi)
+    })
+
+    it('ignores a spare running a different session under the same tab id', () => {
+        const { h } = tabBeforeHandoff()
+        h.process(from(OTHER_SPARE, { event: 'SessionStart', source: 'startup', session_id: OTHER_SESSION, ts: 2000 } as Partial<TraceEvent>))
+        h.process(from(OTHER_SPARE, { event: 'UserPromptSubmit', session_id: OTHER_SESSION, ts: 2010 }))
+        expect(h.getStatus(TAB)?.sessionId).toBe(SESSION)
+        expect(h.getStatus(TAB)?.status).toBe(TabStatus.Idle)
+        expect(h.getSubagentInFlight(TAB)).toBe(1)
+    })
+
+    it('ignores an orphaned nested `claude -c -p` on the same session (review A)', () => {
+        const { h } = tabBeforeHandoff()
+        h.process(from(ORPHAN, { event: 'UserPromptSubmit', ts: 2000 }))
+        h.process(from(ORPHAN, { event: 'SessionEnd', ts: 2100 }))
+        expect(h.getStatus(TAB)?.status).toBe(TabStatus.Idle)
+        expect(h.getSubagentInFlight(TAB)).toBe(1)
+    })
+
+    it('probes a non-background pid once, not on every event', () => {
+        const { h, probes } = tabBeforeHandoff()
+        for (let i = 0; i < 5; i++) {
+            h.process(from(ORPHAN, { event: 'PostToolUse', ts: 2000 + i }))
+        }
+        expect(probes.filter(p => p === ORPHAN)).toHaveLength(1)
+    })
+
+    it('does not let events seen before the owner is known set the anchor (review B)', () => {
+        const { h } = setup()
+        // Cold load: owner not known yet, a foreign spare's line comes last.
+        h.process(own({ event: 'Stop', ts: 1000 }))
+        h.process(from(OTHER_SPARE, { event: 'Stop', session_id: OTHER_SESSION, ts: 1010 }))
+        h.watcher.setTabOwnerPid(TAB, BG_OWNER)
+        h.process(from(OTHER_SPARE, { event: 'UserPromptSubmit', session_id: OTHER_SESSION, ts: 2000 }))
+        expect(h.getStatus(TAB)?.status).not.toBe(TabStatus.Working)
+    })
+
+    it('drops the adoption once the background process has exited (review C)', () => {
+        let spareAlive = true
+        const { h } = tabBeforeHandoff({ alive: pid => pid !== SPARE || spareAlive })
+        h.process(from(SPARE, { event: 'Stop', ts: 2000 }))
+        spareAlive = false
+        h.process(from(SPARE, { event: 'SessionEnd', ts: 2100 }))
+        expect(h.getStatus(TAB)?.status).not.toBe(TabStatus.NoAi)
+    })
+
+    it('ignores it when the command line cannot be read (exited, Windows)', () => {
+        const { h } = tabBeforeHandoff()
+        h.watcher.processArgs = () => null
+        h.process(from(SPARE, { event: 'UserPromptSubmit', ts: 2000 }))
+        expect(h.getStatus(TAB)?.status).toBe(TabStatus.Idle)
+    })
+
+    it('stops following the background pid once a new claude owns the tab', () => {
+        const { h } = tabBeforeHandoff()
+        h.process(from(SPARE, { event: 'UserPromptSubmit', ts: 2000 }))
+        h.watcher.setTabOwnerPid(TAB, 55555)
+        h.process(from(SPARE, { event: 'SessionStart', source: 'clear', session_id: 'x', ts: 2100 } as Partial<TraceEvent>))
+        expect(h.getStatus(TAB)?.sessionId).toBe(SESSION)
+    })
+
+    it('refuses a SessionStart(startup/resume) from the adopted pid — another conversation', () => {
+        const { h } = tabBeforeHandoff()
+        h.process(from(SPARE, { event: 'Stop', ts: 2000 }))
+        h.process(from(SPARE, { event: 'SessionStart', source: 'startup', session_id: 'other-a', ts: 2100 } as Partial<TraceEvent>))
+        h.process(from(SPARE, { event: 'SessionStart', source: 'resume', session_id: 'other-b', ts: 2110 } as Partial<TraceEvent>))
+        expect(h.getStatus(TAB)?.sessionId).toBe(SESSION)
+        expect(h.getSubagentInFlight(TAB)).toBe(1)
+    })
+
+    it('retries a probe that failed instead of locking the spare out', () => {
+        const { h } = tabBeforeHandoff()
+        let fail = true
+        h.watcher.processArgs = pid => fail ? null : ARGS[pid] ?? null
+        h.process(from(SPARE, { event: 'UserPromptSubmit', ts: 2000 }))
+        expect(h.getStatus(TAB)?.status).toBe(TabStatus.Idle)
+        fail = false
+        h.process(from(SPARE, { event: 'PostToolUse', ts: 2010 }))
+        expect(h.getStatus(TAB)?.status).toBe(TabStatus.Working)
+    })
+
+    it('keeps the adoption through a transient owner null', () => {
+        const { h } = tabBeforeHandoff()
+        h.process(from(SPARE, { event: 'Stop', ts: 2000 }))
+        h.watcher.setTabOwnerPid(TAB, null)
+        h.watcher.setTabOwnerPid(TAB, BG_OWNER)
+        h.process(from(SPARE, { event: 'UserPromptSubmit', ts: 2100 }))
+        expect(h.getStatus(TAB)?.status).toBe(TabStatus.Working)
+    })
+
+    it('does not re-adopt the old background session after a new claude owns the tab', () => {
+        const { h } = tabBeforeHandoff()
+        h.watcher.setTabOwnerPid(TAB, 55555)
+        h.process(from(SPARE, { event: 'UserPromptSubmit', ts: 2000 }))
+        expect(h.getStatus(TAB)?.status).toBe(TabStatus.Idle)
+    })
+})
+
+describe('isClaudeBackgroundSessionProcess', () => {
+    it('matches the spare title by its first two words only', () => {
+        expect(isClaudeBackgroundSessionProcess('claude bg-spare --bg-spare /tmp/x.claim.sock')).toBe(true)
+        expect(isClaudeBackgroundSessionProcess('/opt/bin/claude bg-spare')).toBe(true)
+        expect(isClaudeBackgroundSessionProcess('claude bg-pty-host --bg-pty-host /tmp/x')).toBe(false)
+        expect(isClaudeBackgroundSessionProcess('/Users/u/.local/bin/claude --resume abc')).toBe(false)
+        expect(isClaudeBackgroundSessionProcess('/Users/u/.local/bin/claude -p claude bg-spare')).toBe(false)
+        expect(isClaudeBackgroundSessionProcess('myclaude bg-spare')).toBe(false)
+        expect(isClaudeBackgroundSessionProcess('')).toBe(false)
+        expect(isClaudeBackgroundSessionProcess(null)).toBe(false)
     })
 })
 
