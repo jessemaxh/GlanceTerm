@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.19](https://github.com/jessemaxh/GlanceTerm/compare/v0.3.18...v0.3.19) (2026-11-30)
+
+
+### Bug Fixes
+
+* **sidebar:** follow a tab's session after Claude moves it to the background ([#142](https://github.com/jessemaxh/GlanceTerm/issues/142)) ([f0205f8](https://github.com/jessemaxh/GlanceTerm/commit/f0205f8dc62de2423d954da90df169e8c6e4351c))
+
 ## [0.3.18](https://github.com/jessemaxh/GlanceTerm/compare/v0.3.17...v0.3.18) (2026-11-13)
 
 
