@@ -390,62 +390,39 @@ export function isNestedClaudeEvent (
 }
 
 /**
- * Whether `pid` descends from `ancestor`, walking a pid → parent-pid lookup
- * (TabMonitor's `ps -A` snapshot). `null` when the lookup can't say: the pid
- * isn't in it (started or exited since the snapshot), the chain breaks, or
- * there is no lookup at all (Windows).
- */
-export function descendsFrom (
-    pid: number,
-    ancestor: number,
-    parentOf: (pid: number) => number | undefined,
-): boolean | null {
-    let cur = pid
-    for (let depth = 0; depth < 64; depth++) {
-        const parent = parentOf(cur)
-        if (parent === undefined) {
-            return null
-        }
-        if (parent === ancestor) {
-            return true
-        }
-        if (parent <= 1) {
-            return false
-        }
-        cur = parent
-    }
-    return null
-}
-
-/**
- * A claude that is not the tab's owner, yet runs the tab's OWN conversation:
- * Claude Code's background sessions. Opening the agents view (`←` on an empty
- * prompt) can hand the running session to a daemon-hosted `claude bg-spare`;
- * the claude in the tab becomes a viewer, and every hook now comes from the
- * spare's pid. Observed 2026-11-30: the tab stopped updating for hours because
- * isNestedClaudeEvent dropped all of them.
+ * Claude Code background sessions. Opening the agents view (`←` on an empty
+ * prompt) can hand the tab's running session to a daemon-hosted process whose
+ * title is `claude bg-spare`; the claude in the tab stays alive as a viewer and
+ * every hook now comes from the spare. Observed 2026-11-30: the tab froze for
+ * hours because isNestedClaudeEvent dropped all of them.
  *
- * Both conditions are required:
- *   - same session id as the tab's current one. A spare inherits its env from
- *     the daemon, and the daemon from whichever tab's claude started it — so
- *     spares claiming OTHER tabs' sessions carry this tab's id too. The session
- *     id keeps those out.
- *   - provably NOT under the owner in the process tree. A nested
- *     `claude --resume`/`--continue` from the agent's Bash tool can share the
- *     session id, but it is always a descendant. Unknown counts as not proven,
- *     so the event stays dropped — the pre-existing behaviour.
+ * Recognised by the process title only — not by "outside the owner's process
+ * tree": the daemon can itself be a child of the tab's claude (so a real spare
+ * IS a descendant), and a nested `claude --resume … &` whose shell exited is
+ * reparented to launchd (so a real nested claude is NOT). Matches the first
+ * two argv words, never the rest, so a prompt containing the text can't.
  */
-export function isDetachedOwnSession (
-    eventPid: number,
-    ownerPid: number,
-    eventSession: string | undefined,
-    tabSession: string | null | undefined,
-    parentOf: (pid: number) => number | undefined,
-): boolean {
-    if (!eventSession || eventSession !== tabSession) {
+export function isClaudeBackgroundSessionProcess (args: string | null): boolean {
+    if (!args) {
         return false
     }
-    return descendsFrom(eventPid, ownerPid, parentOf) === false
+    const words = args.trim().split(/\s+/)
+    return words.length >= 2 && /(^|\/)claude$/.test(words[0]) && words[1] === 'bg-spare'
+}
+
+/** Command line of a live process, or null (exited, or no `ps` — Windows). */
+export function processArgsSync (pid: number): string | null {
+    if (process.platform === 'win32') {
+        return null
+    }
+    try {
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const { execFileSync } = require('child_process') as typeof import('child_process')
+        const out = execFileSync('ps', ['-p', String(pid), '-o', 'args='], { encoding: 'utf8', timeout: 300 })
+        return out.trim() || null
+    } catch {
+        return null
+    }
 }
 
 /** Parse the handler's `claude_pid` field: a positive integer, else null. */
@@ -670,13 +647,18 @@ export class HookWatcherService implements OnDestroy {
     private readonly nestedReported = new Set<string>()
     /** Liveness probe; a field so tests can substitute it. */
     isPidAlive: (pid: number) => boolean = pidIsAlive
-    /** Latest pid → parent-pid map from TabMonitor's process scan. */
-    private processParents: Map<number, number> = new Map()
-    /** Per-tab pid of a background-session claude accepted as running the
-     *  tab's own conversation (see isDetachedOwnSession). Kept by pid so the
-     *  tab keeps following it after /clear changes the session id; dropped
-     *  when the tab's owner changes. */
+    /** Command-line probe; a field so tests can substitute it. */
+    processArgs: (pid: number) => string | null = processArgsSync
+    /** Per-tab session id last set by the tab's OWN claude (owner pid, or the
+     *  adopted background session). Events from unverified pids never move
+     *  it, so a foreign spare can't plant its session here. */
+    private readonly ownerSession = new Map<string, string>()
+    /** Per-tab pid of the background session running the tab's own
+     *  conversation (see isClaudeBackgroundSessionProcess). */
     private readonly adoptedPid = new Map<string, number>()
+    /** pids already probed and found not to be a background session, so a
+     *  nested claude costs one `ps`, not one per event. Bounded. */
+    private readonly notBackgroundPids = new Set<number>()
 
     /** Notable drift findings since the user last dismissed them, newest last.
      *  Read by the sidebar to show a notice; bounded so it can't grow. */
@@ -1129,6 +1111,7 @@ export class HookWatcherService implements OnDestroy {
             // A different claude now owns the tab: a background session
             // adopted for the previous one is no longer this tab's.
             this.adoptedPid.delete(tabId)
+            this.ownerSession.delete(tabId)
         }
         if (pid && pid > 0) {
             this.tabOwnerPid.set(tabId, pid)
@@ -1137,24 +1120,34 @@ export class HookWatcherService implements OnDestroy {
         }
     }
 
-    /** TabMonitor hands over each poll's pid → parent-pid map. */
-    setProcessParents (parents: Map<number, number>): void {
-        this.processParents = parents
-    }
-
     /** True when a non-owner claude's event is the tab's own conversation
-     *  running as a background session — see isDetachedOwnSession. */
-    private followsDetachedSession (parsed: HookStatusFile, claudePid: number, ownerPid: number): boolean {
-        if (this.adoptedPid.get(parsed.tab_id) === claudePid) {
-            return true
+     *  running as a Claude Code background session. Needs all of: the process
+     *  is a `claude bg-spare`, and its session is the one the tab's own claude
+     *  last reported (a spare carrying this tab's id for ANOTHER session is
+     *  refused). Once adopted, the pid is followed while it lives; it may move
+     *  to a new session only through SessionStart (/clear, compaction). */
+    private followsBackgroundSession (parsed: HookStatusFile, claudePid: number, ownerPid: number): boolean {
+        const tabId = parsed.tab_id
+        const anchor = this.ownerSession.get(tabId)
+        if (this.adoptedPid.get(tabId) === claudePid) {
+            if (!this.isPidAlive(claudePid)) {
+                this.adoptedPid.delete(tabId)
+                return false
+            }
+            return parsed.session_id === anchor || parsed.event === 'SessionStart'
         }
-        const tabSession = this.map.get(parsed.tab_id)?.sessionId
-        const parents = this.processParents
-        if (!isDetachedOwnSession(claudePid, ownerPid, parsed.session_id, tabSession, pid => parents.get(pid))) {
+        if (!anchor || parsed.session_id !== anchor || this.notBackgroundPids.has(claudePid)) {
             return false
         }
-        this.adoptedPid.set(parsed.tab_id, claudePid)
-        debugLog.log('info', 'nested', `${parsed.tab_id.slice(0, 8)} following background session ${(parsed.session_id ?? '').slice(0, 8)} in claude pid ${claudePid} (tab owner ${ownerPid})`)
+        if (!isClaudeBackgroundSessionProcess(this.processArgs(claudePid))) {
+            if (this.notBackgroundPids.size > 1000) {
+                this.notBackgroundPids.clear()
+            }
+            this.notBackgroundPids.add(claudePid)
+            return false
+        }
+        this.adoptedPid.set(tabId, claudePid)
+        debugLog.log('info', 'nested', `${tabId.slice(0, 8)} following background session ${anchor.slice(0, 8)} in claude pid ${claudePid} (tab owner ${ownerPid})`)
         return true
     }
 
@@ -1545,6 +1538,7 @@ export class HookWatcherService implements OnDestroy {
         // Not part of the "changed" result: ownership is bookkeeping, not UI.
         this.tabOwnerPid.delete(tabId)
         this.adoptedPid.delete(tabId)
+        this.ownerSession.delete(tabId)
         const wfDropped = this.workflowAgents.delete(tabId)
         const wfStartDropped = this.workflowStartedAt.delete(tabId)
         this.workflowLastAgentAt.delete(tabId)
@@ -1666,7 +1660,7 @@ export class HookWatcherService implements OnDestroy {
         const claudePid = parseClaudePid(parsed.claude_pid)
         const ownerPid = this.tabOwnerPid.get(parsed.tab_id)
         if (adapter.id === 'claude' && isNestedClaudeEvent(claudePid, ownerPid, this.isPidAlive) &&
-            !this.followsDetachedSession(parsed, claudePid!, ownerPid!)) {
+            !this.followsBackgroundSession(parsed, claudePid!, ownerPid!)) {
             const key = `${parsed.tab_id}:${claudePid}`
             if (!this.nestedReported.has(key)) {
                 if (this.nestedReported.size > 1000) {
@@ -1676,6 +1670,13 @@ export class HookWatcherService implements OnDestroy {
                 debugLog.log('debug', 'nested', `${parsed.tab_id.slice(0, 8)} ignoring events from nested claude pid ${claudePid} (tab owner ${ownerPid}, session ${(parsed.session_id ?? '').slice(0, 8)})`)
             }
             return false
+        }
+
+        // Remember which session the tab's OWN claude is on — the anchor
+        // followsBackgroundSession checks. Unverified pids never move it.
+        if (adapter.id === 'claude' && claudePid !== null && parsed.session_id &&
+            (claudePid === ownerPid || claudePid === this.adoptedPid.get(parsed.tab_id))) {
+            this.ownerSession.set(parsed.tab_id, parsed.session_id)
         }
 
         // The subagent / monitor / bg-arrival side-channel below keys off fields
