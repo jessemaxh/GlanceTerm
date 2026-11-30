@@ -251,6 +251,35 @@ describe('a background session running the tab\'s own conversation', () => {
         expect(h.getStatus(TAB)?.sessionId).toBe(SESSION)
     })
 
+    it('refuses a SessionStart(startup/resume) from the adopted pid — another conversation', () => {
+        const { h } = tabBeforeHandoff()
+        h.process(from(SPARE, { event: 'Stop', ts: 2000 }))
+        h.process(from(SPARE, { event: 'SessionStart', source: 'startup', session_id: 'other-a', ts: 2100 } as Partial<TraceEvent>))
+        h.process(from(SPARE, { event: 'SessionStart', source: 'resume', session_id: 'other-b', ts: 2110 } as Partial<TraceEvent>))
+        expect(h.getStatus(TAB)?.sessionId).toBe(SESSION)
+        expect(h.getSubagentInFlight(TAB)).toBe(1)
+    })
+
+    it('retries a probe that failed instead of locking the spare out', () => {
+        const { h } = tabBeforeHandoff()
+        let fail = true
+        h.watcher.processArgs = pid => fail ? null : ARGS[pid] ?? null
+        h.process(from(SPARE, { event: 'UserPromptSubmit', ts: 2000 }))
+        expect(h.getStatus(TAB)?.status).toBe(TabStatus.Idle)
+        fail = false
+        h.process(from(SPARE, { event: 'PostToolUse', ts: 2010 }))
+        expect(h.getStatus(TAB)?.status).toBe(TabStatus.Working)
+    })
+
+    it('keeps the adoption through a transient owner null', () => {
+        const { h } = tabBeforeHandoff()
+        h.process(from(SPARE, { event: 'Stop', ts: 2000 }))
+        h.watcher.setTabOwnerPid(TAB, null)
+        h.watcher.setTabOwnerPid(TAB, BG_OWNER)
+        h.process(from(SPARE, { event: 'UserPromptSubmit', ts: 2100 }))
+        expect(h.getStatus(TAB)?.status).toBe(TabStatus.Working)
+    })
+
     it('does not re-adopt the old background session after a new claude owns the tab', () => {
         const { h } = tabBeforeHandoff()
         h.watcher.setTabOwnerPid(TAB, 55555)

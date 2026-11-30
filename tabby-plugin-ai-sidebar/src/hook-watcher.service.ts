@@ -1107,9 +1107,12 @@ export class HookWatcherService implements OnDestroy {
     /** Record which claude owns a tab (null when the tab has no claude). Called
      *  by TabMonitor on every poll with the pid its process scan found. */
     setTabOwnerPid (tabId: string, pid: number | null): void {
-        if (this.tabOwnerPid.get(tabId) !== (pid && pid > 0 ? pid : undefined)) {
+        const prev = this.tabOwnerPid.get(tabId)
+        if (prev !== undefined && pid && pid > 0 && pid !== prev) {
             // A different claude now owns the tab: a background session
-            // adopted for the previous one is no longer this tab's.
+            // adopted for the previous one is no longer this tab's. Only a
+            // real replacement counts — a transient null must not wipe it,
+            // because the viewer claude sends no hooks to rebuild the anchor.
             this.adoptedPid.delete(tabId)
             this.ownerSession.delete(tabId)
         }
@@ -1125,7 +1128,9 @@ export class HookWatcherService implements OnDestroy {
      *  is a `claude bg-spare`, and its session is the one the tab's own claude
      *  last reported (a spare carrying this tab's id for ANOTHER session is
      *  refused). Once adopted, the pid is followed while it lives; it may move
-     *  to a new session only through SessionStart (/clear, compaction). */
+     *  to a new session only through SessionStart from /clear or compaction —
+     *  never startup/resume, which would mean the process now runs some other
+     *  conversation. */
     private followsBackgroundSession (parsed: HookStatusFile, claudePid: number, ownerPid: number): boolean {
         const tabId = parsed.tab_id
         const anchor = this.ownerSession.get(tabId)
@@ -1134,16 +1139,23 @@ export class HookWatcherService implements OnDestroy {
                 this.adoptedPid.delete(tabId)
                 return false
             }
-            return parsed.session_id === anchor || parsed.event === 'SessionStart'
+            const switchesByClear = parsed.event === 'SessionStart' && (parsed.source === 'clear' || parsed.source === 'compact')
+            return parsed.session_id === anchor || switchesByClear
         }
         if (!anchor || parsed.session_id !== anchor || this.notBackgroundPids.has(claudePid)) {
             return false
         }
-        if (!isClaudeBackgroundSessionProcess(this.processArgs(claudePid))) {
-            if (this.notBackgroundPids.size > 1000) {
-                this.notBackgroundPids.clear()
+        const args = this.processArgs(claudePid)
+        if (!isClaudeBackgroundSessionProcess(args)) {
+            // Cache only a real answer. A failed probe (timeout under load,
+            // process gone, no ps) is retried on the next event, so one bad
+            // moment can't lock a genuine spare out for good.
+            if (args !== null) {
+                if (this.notBackgroundPids.size > 1000) {
+                    this.notBackgroundPids.clear()
+                }
+                this.notBackgroundPids.add(claudePid)
             }
-            this.notBackgroundPids.add(claudePid)
             return false
         }
         this.adoptedPid.set(tabId, claudePid)
