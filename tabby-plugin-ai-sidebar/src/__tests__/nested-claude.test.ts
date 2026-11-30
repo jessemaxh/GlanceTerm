@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { isNestedClaudeEvent, parseClaudePid } from '../hook-watcher.service'
+import { descendsFrom, isDetachedOwnSession, isNestedClaudeEvent, parseClaudePid } from '../hook-watcher.service'
 import { TabStatus } from '../tab-monitor'
 import { ReplayHarness, TraceEvent } from './replay/harness'
 
@@ -121,6 +121,107 @@ describe('falls back to the old behaviour when unsure', () => {
         h.watcher.setTabOwnerPid(TAB, OWNER)
         h.process(ev({ agent: 'codex', event: 'SessionStart', session_id: 'c1', claude_pid: String(NESTED), ts: 1000 } as Partial<TraceEvent>))
         expect(h.getStatus(TAB)?.sessionId).toBe('c1')
+    })
+})
+
+/**
+ * Claude Code background sessions (2026-11-30, real tab): opening the agents
+ * view handed the tab's running session 0af32be7 to a daemon-hosted
+ * `claude bg-spare` (pid 10063, parent `claude bg-pty-host` 10058, whose parent
+ * became launchd). The tab's claude 43456 stayed alive as a viewer, so every
+ * hook from 10063 was dropped as "nested" and the row froze for hours. The same
+ * daemon also started a spare for an unrelated session (161aed8a, pid 10483)
+ * carrying the same tab id.
+ */
+describe('a background session running the tab\'s own conversation', () => {
+    const BG_OWNER = 43456
+    const SPARE = 10063
+    const HOST = 10058
+    const OTHER_SPARE = 10483
+    const SESSION = '0af32be7-0ba8-46b0-8e5b-7e5a3e9c6ef6'
+    const OTHER_SESSION = '161aed8a-0000-4000-8000-000000000000'
+    const SHELL = 43100
+    const GLANCETERM = 43078
+    const tree = new Map<number, number>([
+        [BG_OWNER, SHELL], [SHELL, GLANCETERM], [GLANCETERM, 1],
+        [SPARE, HOST], [HOST, 1], [OTHER_SPARE, 10086], [10086, 1],
+    ])
+    const own = (e: Partial<TraceEvent>) => ev({ session_id: SESSION, claude_pid: String(BG_OWNER), ...e } as Partial<TraceEvent>)
+    const spare = (e: Partial<TraceEvent>) => ev({ session_id: SESSION, claude_pid: String(SPARE), ...e } as Partial<TraceEvent>)
+
+    function tabBeforeHandoff (parents: Map<number, number> = tree) {
+        const h = new ReplayHarness()
+        h.watcher.isPidAlive = () => true
+        h.watcher.setTabOwnerPid(TAB, BG_OWNER)
+        h.watcher.setProcessParents(parents)
+        h.process(own({ event: 'UserPromptSubmit', ts: 1000 }))
+        h.process(own({ event: 'Stop', ts: 1010 }))
+        return h
+    }
+
+    it('follows the session after the handoff (froze before the fix)', () => {
+        const h = tabBeforeHandoff()
+        h.process(spare({ event: 'UserPromptSubmit', ts: 2000 }))
+        expect(h.getStatus(TAB)?.status).toBe(TabStatus.Working)
+        h.process(spare({ event: 'Stop', ts: 2010 }))
+        expect(h.getStatus(TAB)?.status).toBe(TabStatus.Idle)
+    })
+
+    it('keeps following it after /clear changes the session id', () => {
+        const h = tabBeforeHandoff()
+        h.process(spare({ event: 'UserPromptSubmit', ts: 2000 }))
+        h.process(spare({ event: 'SessionStart', source: 'clear', session_id: 'new-after-clear', ts: 2100 } as Partial<TraceEvent>))
+        h.process(spare({ event: 'UserPromptSubmit', session_id: 'new-after-clear', ts: 2110 } as Partial<TraceEvent>))
+        expect(h.getStatus(TAB)?.sessionId).toBe('new-after-clear')
+        expect(h.getStatus(TAB)?.status).toBe(TabStatus.Working)
+    })
+
+    it('ignores a spare running a different session under the same tab id', () => {
+        const h = tabBeforeHandoff()
+        h.process(ev({ event: 'SessionStart', source: 'startup', session_id: OTHER_SESSION, claude_pid: String(OTHER_SPARE), ts: 2000 } as Partial<TraceEvent>))
+        h.process(ev({ event: 'UserPromptSubmit', session_id: OTHER_SESSION, claude_pid: String(OTHER_SPARE), ts: 2010 } as Partial<TraceEvent>))
+        expect(h.getStatus(TAB)?.sessionId).toBe(SESSION)
+        expect(h.getStatus(TAB)?.status).toBe(TabStatus.Idle)
+    })
+
+    it('still ignores a nested claude resuming the same session under the owner', () => {
+        const nestedTree = new Map(tree).set(NESTED, 777).set(777, BG_OWNER)
+        const h = tabBeforeHandoff(nestedTree)
+        h.process(ev({ event: 'SessionEnd', session_id: SESSION, claude_pid: String(NESTED), ts: 2000 }))
+        expect(h.getStatus(TAB)?.status).toBe(TabStatus.Idle)
+    })
+
+    it('still ignores it while the process tree cannot place the pid', () => {
+        const h = tabBeforeHandoff(new Map())
+        h.process(spare({ event: 'UserPromptSubmit', ts: 2000 }))
+        expect(h.getStatus(TAB)?.status).toBe(TabStatus.Idle)
+    })
+
+    it('stops following the background pid once a new claude owns the tab', () => {
+        const h = tabBeforeHandoff()
+        h.process(spare({ event: 'UserPromptSubmit', ts: 2000 }))
+        h.watcher.setTabOwnerPid(TAB, 55555)
+        h.watcher.setProcessParents(new Map(tree).set(55555, SHELL))
+        h.process(spare({ event: 'SessionStart', source: 'clear', session_id: 'x', ts: 2100 } as Partial<TraceEvent>))
+        expect(h.getStatus(TAB)?.sessionId).toBe(SESSION)
+    })
+})
+
+describe('descendsFrom / isDetachedOwnSession', () => {
+    const t = new Map<number, number>([[5, 4], [4, 3], [3, 1], [9, 1]])
+    const parentOf = (pid: number) => t.get(pid)
+    it('walks the tree, null when it cannot tell', () => {
+        expect(descendsFrom(5, 3, parentOf)).toBe(true)
+        expect(descendsFrom(9, 3, parentOf)).toBe(false)
+        expect(descendsFrom(42, 3, parentOf)).toBeNull()
+        expect(descendsFrom(5, 3, () => undefined)).toBeNull()
+    })
+    it('needs the same session AND a pid outside the owner', () => {
+        expect(isDetachedOwnSession(9, 3, 's', 's', parentOf)).toBe(true)
+        expect(isDetachedOwnSession(9, 3, 's', 'other', parentOf)).toBe(false)
+        expect(isDetachedOwnSession(9, 3, undefined, undefined, parentOf)).toBe(false)
+        expect(isDetachedOwnSession(5, 3, 's', 's', parentOf)).toBe(false)
+        expect(isDetachedOwnSession(42, 3, 's', 's', parentOf)).toBe(false)
     })
 })
 

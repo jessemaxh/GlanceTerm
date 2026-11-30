@@ -833,6 +833,9 @@ export class TabMonitor implements OnDestroy {
             // of one synchronous `ps -p` per step. See ProcessTreeSnapshot
             // doc for the perf rationale.
             const snapshot = await buildProcessTreeSnapshot()
+            // HookWatcher needs the tree to tell a nested claude (under the
+            // tab's own) from a background session (hosted by Claude's daemon).
+            this.hooks.setProcessParents(snapshot.pidParent)
             const out: TabState[] = []
             const CHUNK = 8
             for (let i = 0; i < tabs.length; i += CHUNK) {
