@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GlanceTerm — use HTTPS</title>
+<link rel="stylesheet" href="/setup.css">
+</head>
+<body class="setup">
+<div class="card">
+  <h1>GlanceTerm</h1>
+  <p>Remote access only works over HTTPS. Open <a href="__HTTPS_URL__">__HTTPS_URL__</a>.</p>
+  <h2>First time on this device?</h2>
+  <p class="muted">The Mac uses its own certificate authority. Install it once so the browser trusts the HTTPS page:</p>
+  <ol>
+    <li><a href="/ca.crt" download="GlanceTerm-Local-CA.crt">Download the GlanceTerm CA</a>.</li>
+    <li>This page is plain HTTP, so <b>verify the file</b>: in Keychain Access compare its SHA-256 fingerprint
+      with the one shown on the Mac (AI sidebar gear → Remote Access). Don't trust it if they differ.</li>
+    <li>macOS: drag it into the <b>login</b> keychain, double-click it, Trust → <b>Always Trust</b>.</li>
+    <li>Restart the browser and open the HTTPS address above.</li>
+  </ol>
+  <p class="muted">Nothing else is served here — no login, no terminal.</p>
+</div>
+</body>
+</html>

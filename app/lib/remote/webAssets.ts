@@ -2,6 +2,7 @@
 // (webpack `?raw` → asset/source, `?inline` → asset/inline data URL; see
 // webpack.config.main.mjs) so nothing has to be located on disk at runtime.
 import indexHtml from './web/index.html?raw'
+import setupHtml from './web/setup.html?raw'
 import appJs from './web/app.js?raw'
 import termSafetyJs from './web/term-safety.js?raw'
 import styleCss from './web/style.css?raw'
@@ -23,6 +24,8 @@ let cache: Record<string, WebAsset> | null = null
 export function webAssets (): Record<string, WebAsset> {
     cache ??= {
         '/index.html': { type: 'text/html; charset=utf-8', body: indexHtml },
+        // Only for the plain-HTTP setup listener (not routed on HTTPS).
+        '/setup.html': { type: 'text/html; charset=utf-8', body: setupHtml },
         '/app.js': { type: 'text/javascript; charset=utf-8', body: appJs },
         '/term-safety.js': { type: 'text/javascript; charset=utf-8', body: termSafetyJs },
         '/style.css': { type: 'text/css; charset=utf-8', body: styleCss },

@@ -5,10 +5,9 @@ import type { Duplex } from 'stream'
 import { WebSocketServer, WebSocket } from 'ws'
 
 import { CloseCode, ClientMessage, HostMessage, RemoteTab, RemoteTabWithWindow } from './protocol'
-import { DeviceStore, FailureLimiter, PairingManager, PublicDevice } from './pairing'
+import { DeviceStore, FailureLimiter, PublicDevice } from './devices'
 import { MirrorOptions, PtyMirror, StreamEvent } from './screenMirror'
 import { SizeArbiter } from './sizeArbiter'
-import type { TlsMaterial } from './network'
 
 /** What the host needs from the PTY layer (PTYManager in production, a fake
  *  in tests). */
@@ -27,20 +26,27 @@ export interface WebAsset {
 export interface RemoteHostOptions {
     backend: PtyBackend
     devices: DeviceStore
-    pairing: PairingManager
+    /** Username + password check with brute-force protection (LoginGate). */
+    login: { attempt: (ip: string, username: unknown, password: unknown) => Promise<'ok' | 'fail'> }
     limiter?: FailureLimiter
     assets: Record<string, WebAsset>
     /** Addresses to listen on — one listener each, never a wildcard.
-     *  Production passes this Mac's private IPv4 addresses (see
-     *  network.findServableAddresses); tests pass loopback. Change later
-     *  with `setAddresses`. */
+     *  Production passes the owner-approved networks' addresses (see
+     *  network.servableFrom); tests pass loopback. Change later with
+     *  `setAddresses`. */
     addresses: ListenAddress[]
     /** Same port on every address. 0 = ephemeral (tests): the first
      *  listener picks one and the rest reuse it. */
     port: number
-    /** Tailnet certificate. Used only on `tailscale` listeners — the only
-     *  addresses its `*.ts.net` name resolves to; LAN listeners stay HTTP. */
-    tls?: TlsMaterial | null
+    /** Certificate for a listener (local-CA leaf, or the tailnet cert on
+     *  the Tailscale listener). null = plain HTTP — only tests do that;
+     *  production always returns one. Re-read by `refreshTls()`. */
+    tlsFor?: (a: ListenAddress) => ListenerTls | null
+    /** PEM of the local CA (public part), served at /ca.crt for install. */
+    caCertPem?: () => string | null
+    /** Also open a plain-HTTP setup listener on this port per address. It
+     *  serves ONLY the setup page and /ca.crt — never the app or API. */
+    setupPort?: number
     /** Tests only: also accept a `localhost` Host header. */
     allowLoopback?: boolean
     /** Display name of this machine (shown in the web app). */
@@ -67,15 +73,28 @@ export interface ListenAddress {
     address: string
     kind: 'lan' | 'tailscale' | 'loopback'
     iface?: string
+    label?: string
+    networkKey?: string
+}
+
+export interface ListenerTls {
+    cert: string | Buffer
+    key: string | Buffer
+    /** DNS names in the cert (tailnet cert) the Host header may use. */
+    names?: string[]
 }
 
 export interface ListenerInfo extends ListenAddress {
     port: number
     secure: boolean
+    /** Port of the plain-HTTP setup page, if it is open. */
+    setupPort: number | null
 }
 
 interface Listener extends ListenerInfo {
     server: http.Server | https.Server
+    names: string[]
+    setup: http.Server | null
     /** Every raw TCP socket, including ones handed off by an upgrade —
      *  `closeAllConnections` doesn't cover those, and an open one would keep
      *  `server.close()` from ever completing. */
@@ -110,7 +129,7 @@ const AUTH_PREFIX = 'auth.'
 const MAX_INPUT = 64 * 1024
 const MAX_BUFFERED = 8 * 1024 * 1024
 const MAX_BODY = 4 * 1024
-export const PAIR_FAILED = 'Wrong or expired code — check the code shown on the Mac and try again'
+export const LOGIN_FAILED = 'Login failed. Check the username and password set in GlanceTerm → Remote Access on the Mac. After repeated failures logins pause for a while.'
 
 function bearerToken (req: http.IncomingMessage): string | null {
     const m = /^Bearer\s+(\S+)$/i.exec(String(req.headers.authorization ?? ''))
@@ -145,7 +164,7 @@ export class RemoteHost {
     }
 
     listening (): ListenerInfo[] {
-        return [...this.listeners.values()].map(({ server: _s, sockets: _k, ...info }) => info)
+        return [...this.listeners.values()].map(({ server: _s, sockets: _k, names: _n, setup: _u, ...info }) => info)
     }
 
     // ─── lifecycle ────────────────────────────────────────────────────────
@@ -196,7 +215,8 @@ export class RemoteHost {
     }
 
     private openListener (a: ListenAddress): Promise<void> {
-        const secure = !!this.opts.tls && a.kind === 'tailscale'
+        const tls = this.opts.tlsFor?.(a) ?? null
+        const secure = !!tls
         const port = this.opts.port || this.boundPort
         let listener: Listener | null = null
         const handler = (req: http.IncomingMessage, res: http.ServerResponse) => {
@@ -221,8 +241,8 @@ export class RemoteHost {
                 fail()
             }
         }
-        const server = secure
-            ? https.createServer({ cert: this.opts.tls!.cert, key: this.opts.tls!.key }, handler)
+        const server = tls
+            ? https.createServer({ cert: tls.cert, key: tls.key, minVersion: 'TLSv1.2' }, handler)
             : http.createServer(handler)
         server.headersTimeout = 15_000
         server.requestTimeout = 30_000
@@ -255,15 +275,128 @@ export class RemoteHost {
                 const addr = server.address()
                 const bound = typeof addr === 'object' && addr ? addr.port : port
                 this.boundPort ||= bound
-                listener = { ...a, port: bound, secure, server, sockets }
+                listener = { ...a, port: bound, secure, server, sockets, names: (tls?.names ?? []).map(n => n.toLowerCase()), setup: null, setupPort: null }
                 this.listeners.set(a.address, listener)
+                const l = listener
+                this.openSetup(l).finally(() => resolve())
+            })
+        })
+    }
+
+    /**
+     * Plain-HTTP setup page next to an HTTPS listener: explains to use
+     * https:// and offers the CA certificate. Never the app or the API. A
+     * bind failure here is not fatal (the HTTPS page has the same download).
+     */
+    private openSetup (l: Listener): Promise<void> {
+        const port = this.opts.setupPort
+        if (!port || !l.secure) {
+            return Promise.resolve()
+        }
+        const server = http.createServer((req, res) => {
+            try {
+                this.handleSetup(l, req, res)
+            } catch {
+                res.destroy()
+            }
+        })
+        server.headersTimeout = 15_000
+        server.requestTimeout = 30_000
+        server.on('connection', (sock: import('net').Socket) => {
+            l.sockets.add(sock)
+            sock.once('close', () => l.sockets.delete(sock))
+        })
+        server.on('clientError', (_err, sock) => sock.destroy())
+        server.on('upgrade', (_req, socket: Duplex) => socket.destroy())
+        return new Promise(resolve => {
+            server.once('error', () => resolve())
+            server.listen(port, l.address, () => {
+                server.on('error', () => { /* ignore */ })
+                const addr = server.address()
+                l.setup = server
+                l.setupPort = typeof addr === 'object' && addr ? addr.port : port
                 resolve()
             })
         })
     }
 
+    private handleSetup (l: Listener, req: http.IncomingMessage, res: http.ServerResponse): void {
+        const port = l.setupPort ?? 0
+        if (!this.hostAllowed(l, req.headers.host, port, false)) {
+            res.writeHead(421, { 'Content-Type': 'text/plain' })
+            res.end('Misdirected request')
+            return
+        }
+        const p = requestPath(req.url)
+        const headers = { ...this.securityHeaders(req), 'Cache-Control': 'no-store' }
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+            res.writeHead(405, headers)
+            res.end()
+            return
+        }
+        if (p === '/ca.crt') {
+            this.sendCa(req, res)
+            return
+        }
+        if (p === '/' || p === '/index.html') {
+            const page = this.opts.assets['/setup.html'] as WebAsset | undefined
+            const body = String(page?.body ?? 'Use https://').replace(/__HTTPS_URL__/g, `https://${l.address}:${l.port}/`)
+            res.writeHead(200, { ...headers, 'Content-Type': 'text/html; charset=utf-8' })
+            res.end(req.method === 'HEAD' ? undefined : body)
+            return
+        }
+        if (p === '/setup.css') {
+            const css = this.opts.assets['/style.css'] as WebAsset | undefined
+            res.writeHead(css ? 200 : 404, { ...headers, 'Content-Type': 'text/css; charset=utf-8' })
+            res.end(css?.body ?? '')
+            return
+        }
+        res.writeHead(404, { ...headers, 'Content-Type': 'text/plain' })
+        res.end('Not found')
+    }
+
+    private sendCa (req: http.IncomingMessage, res: http.ServerResponse): void {
+        const pem = this.opts.caCertPem?.() ?? null
+        if (!pem) {
+            res.writeHead(404, { 'Content-Type': 'text/plain' })
+            res.end('No local CA')
+            return
+        }
+        res.writeHead(200, {
+            ...this.securityHeaders(req),
+            'Content-Type': 'application/x-x509-ca-cert',
+            'Content-Disposition': 'attachment; filename="GlanceTerm-Local-CA.crt"',
+        })
+        res.end(req.method === 'HEAD' ? undefined : pem)
+    }
+
+    /** Re-read every listener's certificate (leaf re-issued) without closing
+     *  anything: new handshakes use the new cert. */
+    refreshTls (): void {
+        for (const l of this.listeners.values()) {
+            if (!l.secure) {
+                continue
+            }
+            const tls = this.opts.tlsFor?.(l)
+            if (tls) {
+                try {
+                    const server = l.server as https.Server
+                    server.setSecureContext({ cert: tls.cert, key: tls.key, minVersion: 'TLSv1.2' })
+                    l.names = (tls.names ?? []).map(n => n.toLowerCase())
+                } catch { /* keep the old context */ }
+            }
+        }
+    }
+
     private async closeListener (l: Listener): Promise<void> {
         this.listeners.delete(l.address)
+        const setup = l.setup
+        if (setup) {
+            await new Promise<void>(resolve => {
+                setup.close(() => resolve())
+                ;(setup as any).closeAllConnections?.()
+            })
+        }
         for (const c of [...this.clients.values()]) {
             if (c.listener === l.address) {
                 try {
@@ -457,6 +590,19 @@ export class RemoteHost {
         return ok
     }
 
+    /** Revoke every device (password change) and drop all sockets. */
+    revokeAll (): void {
+        this.opts.devices.revokeAll()
+        for (const c of [...this.clients.values()]) {
+            try {
+                c.ws.close(CloseCode.Revoked, 'revoked')
+            } catch { /* ignore */ }
+            c.ws.terminate()
+            this.dropClient(c)
+        }
+        this.opts.onChange?.()
+    }
+
     connectedClients (): ConnectedClient[] {
         return [...this.clients.values()].map(c => ({ deviceId: c.device.id, name: c.device.name, visible: c.visible, pty: c.pty }))
     }
@@ -470,7 +616,7 @@ export class RemoteHost {
      * re-pointed at our IP — DNS rebinding — or another interface's address)
      * is refused before any handler runs.
      */
-    private hostAllowed (l: Listener, hostHeader: string | undefined): boolean {
+    private hostAllowed (l: Listener, hostHeader: string | undefined, port = l.port, secure = l.secure): boolean {
         if (!hostHeader) {
             return false
         }
@@ -481,14 +627,13 @@ export class RemoteHost {
             return false
         }
         const hostname = u.hostname.toLowerCase().replace(/^\[(.*)\]$/, '$1')
-        const port = Number(u.port || (l.secure ? 443 : 80))
-        if (port !== l.port) {
+        if (Number(u.port || (secure ? 443 : 80)) !== port) {
             return false
         }
         if (hostname === l.address.toLowerCase()) {
             return true
         }
-        if (l.secure && this.opts.tls?.names.includes(hostname)) {
+        if (secure && l.names.includes(hostname)) {
             return true
         }
         return !!this.opts.allowLoopback && hostname === 'localhost'
@@ -582,6 +727,10 @@ export class RemoteHost {
                 res.end()
                 return
             }
+            if (pathname === '/ca.crt') {
+                this.sendCa(req, res)
+                return
+            }
             const asset = this.opts.assets[pathname === '/' ? '/index.html' : pathname] as WebAsset | undefined
             if (!asset) {
                 res.writeHead(404, { 'Content-Type': 'text/plain' })
@@ -611,17 +760,23 @@ export class RemoteHost {
             return
         }
 
-        if (pathname === '/api/pair' && req.method === 'POST') {
-            if (this.limiter.isBlocked(ip)) {
-                this.json(res, 429, { error: 'Too many failed attempts — try again in a minute' }, req)
-                return
-            }
+        // What protects this connection — the login page shows it.
+        if (pathname === '/api/info' && req.method === 'GET') {
+            this.json(res, 200, {
+                https: l.secure,
+                tailscale: l.kind === 'tailscale',
+                localCa: l.secure && !l.names.length && !!this.opts.caCertPem?.(),
+            }, req)
+            return
+        }
+
+        if (pathname === '/api/login' && req.method === 'POST') {
             const body: any = await this.readBody(req).catch(() => null)
             if (body === null) {
                 this.json(res, 413, { error: 'Request too large' }, req)
                 return
             }
-            const result = this.opts.pairing.attempt(String(body?.code ?? ''))
+            const result = await this.opts.login.attempt(ip, body?.username, body?.password)
             if (result === 'ok') {
                 const name = typeof body?.name === 'string' && body.name.trim() ? body.name.trim() : 'Browser'
                 const { device, token } = this.opts.devices.create(name, String(req.headers['user-agent'] ?? ''))
@@ -629,11 +784,10 @@ export class RemoteHost {
                 this.json(res, 200, { token, device, host: this.opts.hostName ?? '' }, req)
                 return
             }
-            this.limiter.fail(ip)
             this.opts.onChange?.()
-            // One uniform answer for none / invalid / expired / locked, so a
-            // guesser can't tell when a code is active (M2).
-            this.json(res, 401, { error: PAIR_FAILED }, req)
+            // One uniform answer for wrong user / wrong password / backoff /
+            // lockout, so a guesser learns nothing.
+            this.json(res, 401, { error: LOGIN_FAILED }, req)
             return
         }
 
@@ -650,7 +804,7 @@ export class RemoteHost {
                 }
                 this.limiter.fail(ip)
             }
-            this.json(res, 401, { error: 'Not paired' }, req)
+            this.json(res, 401, { error: 'Not logged in' }, req)
             return
         }
         this.opts.devices.touch(device.id)
@@ -770,7 +924,19 @@ export class RemoteHost {
     }
 
     private pingAll (): void {
+        if (this.opts.devices.pruneExpired().length) {
+            this.opts.onChange?.()
+        }
         for (const c of [...this.clients.values()]) {
+            if (!this.opts.devices.get(c.device.id)) {
+                // Revoked or past its 30-day expiry: end the session.
+                try {
+                    c.ws.close(CloseCode.Revoked, 'expired')
+                } catch { /* ignore */ }
+                c.ws.terminate()
+                this.dropClient(c)
+                continue
+            }
             if (!c.alive) {
                 // A sleeping laptop never says goodbye; without this its
                 // viewer would keep the mini's PTY shrunk indefinitely.

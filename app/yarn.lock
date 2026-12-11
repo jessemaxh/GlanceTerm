@@ -192,6 +192,25 @@
   dependencies:
     semver "^7.3.5"
 
+"@peculiar/asn1-schema@^3.1.0":
+  version "3.1.0"
+  resolved "https://registry.yarnpkg.com/@peculiar/asn1-schema/-/asn1-schema-3.1.0.tgz#d5774c4a6d2601dcfb8c24e1b4b4ce62f325f276"
+  integrity sha512-YYlOD0XlKWKuSw9SwN1IiD6qQ4mFd4zOzDd+8u1yJhTdIuy30vTjjbEInoAKj+xzRfjNHluSxXnJSyzFMqrtaQ==
+  dependencies:
+    "@peculiar/utils" "^4.1.0"
+
+"@peculiar/asn1-x509@^3.1.0":
+  version "3.1.0"
+  resolved "https://registry.yarnpkg.com/@peculiar/asn1-x509/-/asn1-x509-3.1.0.tgz#39751cc24adf9c9438b6277e03c44a65678b5c08"
+  integrity sha512-GLdK/4Xrn1OKdvYVjIyq37dDFAM/g/InnPFgBFP0SUleSyrKHXPzu0ZSJcxWPjfYnukW8EirPlPwb3Ek4E0uTA==
+  dependencies:
+    "@peculiar/utils" "^4.1.0"
+
+"@peculiar/utils@^4.1.0":
+  version "4.1.1"
+  resolved "https://registry.yarnpkg.com/@peculiar/utils/-/utils-4.1.1.tgz#280004a7a201ea8fa1d9e006ab894798a4626121"
+  integrity sha512-Iw+pcp/fKEmKFhM3GCBXWBnfI/KvgZiAnquogvkQf+ExvrVSaj6H0Exa3nU0LgyNRpgnOFyFFpm4T2jAcvbJ0Q==
+
 "@pkgjs/parseargs@^0.11.0":
   version "0.11.0"
   resolved "https://registry.yarnpkg.com/@pkgjs/parseargs/-/parseargs-0.11.0.tgz#a77ea742fab25775145434eb1d2328cf5013ac33"
@@ -781,6 +800,13 @@ asn1@~0.2.3:
   integrity sha512-ix/FxPn0MDjeyJ7i/yoHGFt/EX6LyNbxSEhPPXODPL+KB0VPk86UYfL0lMdy+KCnv+fmvIzySwaK5COwqVbWTQ==
   dependencies:
     safer-buffer "~2.1.0"
+
+asn1js@^4:
+  version "4.1.0"
+  resolved "https://registry.yarnpkg.com/asn1js/-/asn1js-4.1.0.tgz#18ce615560aa59b76c95858af43215c265bef49c"
+  integrity sha512-kcL7adqQpfp+n+18Hh43X5bmN97JSULs26OpJSycfQA6pWXxxPUgMZc+SqfmB3im32zno+u2qxCd7fTJxVai+A==
+  dependencies:
+    "@peculiar/utils" "^4.1.0"
 
 assert-plus@1.0.0, assert-plus@^1.0.0:
   version "1.0.0"

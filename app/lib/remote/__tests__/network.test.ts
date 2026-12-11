@@ -4,92 +4,110 @@ import * as path from 'path'
 import { execFileSync } from 'child_process'
 import { describe, expect, it } from 'vitest'
 
-import { classifyAddress, endpointsFor, findServableAddresses, isPrivateIPv4, isTailscaleIPv4, loadTls, sameAddressSet, TlsMaterial } from '../network'
+import { detectNetworks, endpointsFor, isCgnatIPv4, isPrivateIPv4, loadTls, sameAddressSet, servableFrom, subnetOf, TlsMaterial } from '../network'
 
-function v4 (address: string, internal = false): os.NetworkInterfaceInfo {
-    return { address, family: 'IPv4', internal, netmask: '255.255.255.0', mac: '00:00:00:00:00:00', cidr: null }
+function v4 (address: string, internal = false, cidr: string | null = null): os.NetworkInterfaceInfo {
+    return { address, family: 'IPv4', internal, netmask: '255.255.255.0', mac: '00:00:00:00:00:00', cidr }
 }
 function v6 (address: string, internal = false): os.NetworkInterfaceInfo {
     return { address, family: 'IPv6', internal, netmask: 'ffff:ffff:ffff:ffff::', mac: '00:00:00:00:00:00', cidr: null, scopeid: 0 }
 }
 
-describe('address classification', () => {
-    it('RFC 1918 ranges are LAN, 100.64/10 is Tailscale, everything else is refused', () => {
-        for (const a of ['10.0.0.1', '10.255.255.254', '172.16.0.1', '172.31.255.1', '192.168.1.20']) {
-            expect(classifyAddress(a)).toBe('lan')
+describe('address ranges', () => {
+    it('RFC 1918 and CGNAT', () => {
+        for (const x of ['10.0.0.1', '172.16.0.1', '172.31.255.1', '192.168.1.20']) {
+            expect(isPrivateIPv4(x)).toBe(true)
         }
-        for (const a of ['100.64.0.1', '100.101.102.103', '100.127.255.254']) {
-            expect(classifyAddress(a)).toBe('tailscale')
+        for (const x of ['8.8.8.8', '172.15.0.1', '172.32.0.1', '192.169.0.1', '100.64.0.1', '127.0.0.1', '300.1.1.1', 'fd00::1']) {
+            expect(isPrivateIPv4(x)).toBe(false)
         }
-        for (const a of ['8.8.8.8', '172.15.0.1', '172.32.0.1', '192.169.0.1', '100.63.0.1', '100.128.0.1', '127.0.0.1', '169.254.1.1', '0.0.0.0', '11.0.0.1', '300.1.1.1', 'fd00::1', 'fe80::1', '::1', 'nonsense']) {
-            expect(classifyAddress(a)).toBeNull()
-        }
-        expect(isPrivateIPv4('192.168.0.1')).toBe(true)
-        expect(isTailscaleIPv4('192.168.0.1')).toBe(false)
+        expect(isCgnatIPv4('100.64.0.1')).toBe(true)
+        expect(isCgnatIPv4('100.127.255.254')).toBe(true)
+        expect(isCgnatIPv4('100.128.0.1')).toBe(false)
+        expect(subnetOf('192.168.1.20', 24)).toBe('192.168.1.0/24')
+        expect(subnetOf('10.20.30.40', 8)).toBe('10.0.0.0/8')
+        expect(subnetOf('172.17.5.9', 12)).toBe('172.16.0.0/12')
     })
 })
 
-describe('findServableAddresses', () => {
-    it('keeps only private IPv4 (LAN + Tailscale) from mixed interfaces', () => {
-        const ifaces = {
-            lo0: [v4('127.0.0.1', true), v6('::1', true)],
-            en0: [v4('192.168.1.20'), v6('fe80::1c2b:3a4d'), v6('fd12:3456::20'), v6('2001:db8::20')],
-            en1: [v4('203.0.113.7')], // public
-            utun4: [v4('100.101.102.103'), v6('fd7a:115c:a1e0::1')],
-            bridge100: [v4('10.211.55.2')],
-            awdl0: [v6('fe80::aa')],
-            weird: [v4('169.254.10.10')], // link-local v4
-            dup: [v4('192.168.1.20')],
-            empty: undefined,
-        }
-        expect(findServableAddresses(ifaces)).toEqual([
-            { address: '10.211.55.2', kind: 'lan', iface: 'bridge100' },
-            { address: '192.168.1.20', kind: 'lan', iface: 'en0' },
-            { address: '100.101.102.103', kind: 'tailscale', iface: 'utun4' },
-        ])
+describe('detectNetworks: Tailscale vs CGNAT vs LAN / VPN / bridge', () => {
+    const ifaces = {
+        lo0: [v4('127.0.0.1', true), v6('::1', true)],
+        en0: [v4('192.168.1.20', false, '192.168.1.20/24'), v6('fe80::1c2b:3a4d'), v6('fd12:3456::20')],
+        en1: [v4('203.0.113.7')], // public — never a candidate
+        utun4: [v4('100.101.102.103', false, '100.101.102.103/32'), v6('fd7a:115c:a1e0::1')],
+        utun7: [v4('100.70.1.2', false, '100.70.1.2/32')], // CGNAT-range VPN that is NOT Tailscale
+        utun9: [v4('10.8.0.6', false, '10.8.0.6/24')], // corporate VPN
+        en5: [v4('100.80.0.9', false, '100.80.0.9/10')], // carrier CGNAT on a physical port
+        bridge100: [v4('192.168.64.1', false, '192.168.64.1/24')], // VMs / Internet Sharing
+        weird0: [v4('172.20.0.1', false, '172.20.0.1/16')],
+        awdl0: [v6('fe80::aa')],
+        empty: undefined,
+    }
+
+    it('Tailscale is identified by the Tailscale state, not by the 100.64/10 range', () => {
+        const nets = detectNetworks(ifaces, new Set(['100.101.102.103']))
+        const by = Object.fromEntries(nets.map(n => [n.iface, n]))
+        expect(Object.keys(by).sort()).toEqual(['bridge100', 'en0', 'en5', 'utun4', 'utun7', 'utun9', 'weird0'])
+        expect(by.utun4).toMatchObject({ kind: 'tailscale', key: 'tailscale', recommended: true })
+        expect(by.utun7).toMatchObject({ kind: 'cgnat', recommended: false })
+        expect(by.utun7.label).toMatch(/not Tailscale/)
+        expect(by.en5).toMatchObject({ kind: 'cgnat', recommended: false })
+        expect(by.en0).toMatchObject({ kind: 'lan', key: 'en0|192.168.1.0/24', subnet: '192.168.1.0/24', recommended: true })
+        expect(by.utun9).toMatchObject({ kind: 'vpn', key: 'utun9|10.8.0.0/24', recommended: false })
+        expect(by.bridge100).toMatchObject({ kind: 'bridge', recommended: false })
+        expect(by.weird0).toMatchObject({ kind: 'other', recommended: false })
     })
 
-    it('returns nothing when the only addresses are public / loopback / IPv6', () => {
-        expect(findServableAddresses({ lo0: [v4('127.0.0.1', true)], en0: [v4('198.51.100.4'), v6('fd00::1')] })).toEqual([])
+    it('without the Tailscale CLI a utun 100.x address is NOT labelled Tailscale', () => {
+        const nets = detectNetworks(ifaces, null)
+        expect(nets.find(n => n.iface === 'utun4')).toMatchObject({ kind: 'cgnat', recommended: false })
+        expect(nets.some(n => n.kind === 'tailscale')).toBe(false)
     })
 
-    it('handles the numeric family form some Node versions report', () => {
-        const info = { ...v4('10.0.0.5'), family: 4 as any }
-        expect(findServableAddresses({ en0: [info] })).toEqual([{ address: '10.0.0.5', kind: 'lan', iface: 'en0' }])
+    it('a `tailscale0` interface (Linux) counts as Tailscale even without the CLI', () => {
+        const nets = detectNetworks({ tailscale0: [v4('100.90.1.1', false, '100.90.1.1/32')] }, null)
+        expect(nets[0]).toMatchObject({ kind: 'tailscale', key: 'tailscale' })
+    })
+
+    it('handles the numeric family form and netmask-only entries', () => {
+        const info = { ...v4('10.0.0.5'), family: 4 as any, netmask: '255.255.0.0' }
+        expect(detectNetworks({ en0: [info] }, null)[0]).toMatchObject({ key: 'en0|10.0.0.0/16' })
+    })
+
+    it('only approved keys are served', () => {
+        const nets = detectNetworks(ifaces, new Set(['100.101.102.103']))
+        expect(servableFrom(nets, [])).toEqual([])
+        const served = servableFrom(nets, ['en0|192.168.1.0/24', 'tailscale'])
+        expect(served.map(a => [a.address, a.kind])).toEqual([['192.168.1.20', 'lan'], ['100.101.102.103', 'tailscale']])
+        // An approved CGNAT/VPN network is served as plain LAN (never "tailscale").
+        expect(servableFrom(nets, ['utun7|100.70.1.2/32'])[0].kind).toBe('lan')
+        // Same subnet on a different interface is a different network.
+        expect(servableFrom(detectNetworks({ en1: [v4('192.168.1.30', false, '192.168.1.30/24')] }, null), ['en0|192.168.1.0/24'])).toEqual([])
     })
 
     it('sameAddressSet detects a Wi-Fi switch / Tailscale going away', () => {
-        const a = findServableAddresses({ en0: [v4('192.168.1.20')], utun4: [v4('100.100.1.1')] })
-        const b = findServableAddresses({ en0: [v4('192.168.1.20')] })
-        const c = findServableAddresses({ en0: [v4('10.0.0.9')], utun4: [v4('100.100.1.1')] })
+        const a = servableFrom(detectNetworks({ en0: [v4('192.168.1.20')], utun4: [v4('100.100.1.1')] }, new Set(['100.100.1.1'])), ['en0|192.168.1.0/24', 'tailscale'])
+        const b = servableFrom(detectNetworks({ en0: [v4('192.168.1.20')] }, null), ['en0|192.168.1.0/24', 'tailscale'])
         expect(sameAddressSet(a, a)).toBe(true)
         expect(sameAddressSet(a, b)).toBe(false)
-        expect(sameAddressSet(a, c)).toBe(false)
     })
 })
 
 describe('endpointsFor', () => {
     const tls = { names: ['mini.tail1234.ts.net'], cert: Buffer.alloc(0), key: Buffer.alloc(0), certPath: '', validTo: 0 } as TlsMaterial
 
-    it('lists LAN over HTTP and Tailscale over HTTP when there is no cert', () => {
-        expect(endpointsFor([
-            { address: '192.168.1.20', kind: 'lan', iface: 'en0', port: 7681, secure: false },
-            { address: '100.101.102.103', kind: 'tailscale', iface: 'utun4', port: 7681, secure: false },
-        ], null)).toEqual([
-            { url: 'http://192.168.1.20:7681/', kind: 'lan', iface: 'en0', secure: false },
-            { url: 'http://100.101.102.103:7681/', kind: 'tailscale', iface: 'utun4', secure: false },
+    it('every listener is offered over https by IP; the Tailscale one by cert name when a tailnet cert is used', () => {
+        const ls = [
+            { address: '192.168.1.20', kind: 'lan' as const, label: 'Wi-Fi en0', port: 7681, secure: true, setupPort: 7682 },
+            { address: '100.101.102.103', kind: 'tailscale' as const, label: 'Tailscale', port: 7681, secure: true, setupPort: 7682 },
+            { address: '127.0.0.1', kind: 'loopback' as const, port: 7681, secure: true, setupPort: null },
+        ]
+        expect(endpointsFor(ls, null)).toEqual([
+            { url: 'https://192.168.1.20:7681/', kind: 'lan', label: 'Wi-Fi en0', publicCert: false },
+            { url: 'https://100.101.102.103:7681/', kind: 'tailscale', label: 'Tailscale', publicCert: false },
         ])
-    })
-
-    it('an HTTPS Tailscale listener is offered under the certificate name only', () => {
-        expect(endpointsFor([
-            { address: '192.168.1.20', kind: 'lan', iface: 'en0', port: 7681, secure: false },
-            { address: '100.101.102.103', kind: 'tailscale', iface: 'utun4', port: 7681, secure: true },
-            { address: '127.0.0.1', kind: 'loopback', port: 7681, secure: false },
-        ], tls)).toEqual([
-            { url: 'http://192.168.1.20:7681/', kind: 'lan', iface: 'en0', secure: false },
-            { url: 'https://mini.tail1234.ts.net:7681/', kind: 'tailscale', iface: 'utun4', secure: true },
-        ])
+        expect(endpointsFor(ls, tls)[1]).toEqual({ url: 'https://mini.tail1234.ts.net:7681/', kind: 'tailscale', label: 'Tailscale', publicCert: true })
     })
 })
 

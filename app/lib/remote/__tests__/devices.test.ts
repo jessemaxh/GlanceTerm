@@ -3,86 +3,12 @@ import * as os from 'os'
 import * as path from 'path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
-import { DeviceStore, FailureLimiter, PairingManager, hashToken, safeEqual } from '../pairing'
+import { DeviceStore, FailureLimiter, TOKEN_LIFETIME_MS, hashToken, safeEqual } from '../devices'
 
 function clock (start = 1_000_000) {
     let t = start
     return { now: () => t, advance: (ms: number) => { t += ms } }
 }
-
-describe('PairingManager', () => {
-    it('issues a 6-digit code that works exactly once', () => {
-        const p = new PairingManager()
-        const { code } = p.generate()
-        expect(code).toMatch(/^\d{6}$/)
-        expect(p.attempt(code)).toBe('ok')
-        expect(p.attempt(code)).toBe('none')
-        expect(p.current()).toBeNull()
-    })
-
-    it('expires after the TTL (5 min by default)', () => {
-        const c = clock()
-        const p = new PairingManager({ now: c.now })
-        const { code, expiresAt } = p.generate()
-        expect(expiresAt - c.now()).toBe(5 * 60_000)
-        c.advance(5 * 60_000 - 1)
-        expect(p.current()?.code).toBe(code)
-        c.advance(1)
-        expect(p.attempt(code)).toBe('expired')
-        expect(p.current()).toBeNull()
-    })
-
-    it('locks out after 5 wrong tries, burns the code, and unlocks with time', () => {
-        const c = clock()
-        const p = new PairingManager({ now: c.now })
-        const { code } = p.generate()
-        const wrong = code === '000000' ? '111111' : '000000'
-        for (let i = 0; i < 4; i++) {
-            expect(p.attempt(wrong)).toBe('invalid')
-        }
-        expect(p.attempt(wrong)).toBe('locked')
-        // Even the right code is refused during the lockout.
-        expect(p.attempt(code)).toBe('locked')
-        expect(p.lockedUntilMs()).toBe(c.now() + 5 * 60_000)
-        c.advance(5 * 60_000)
-        expect(p.lockedUntilMs()).toBeNull()
-        // The old code was burned.
-        expect(p.attempt(code)).toBe('none')
-        const fresh = p.generate()
-        expect(p.attempt(fresh.code)).toBe('ok')
-    })
-
-    it('M2: generating a new code on the Mac clears a lockout', () => {
-        const c = clock()
-        const p = new PairingManager({ now: c.now })
-        p.generate()
-        for (let i = 0; i < 5; i++) {
-            p.attempt('abcdef')
-        }
-        expect(p.lockedUntilMs()).not.toBeNull()
-        const { code } = p.generate()
-        expect(p.lockedUntilMs()).toBeNull()
-        expect(p.attempt(code)).toBe('ok')
-    })
-
-    it('a fresh code resets the wrong-try counter', () => {
-        const p = new PairingManager()
-        p.generate()
-        for (let i = 0; i < 4; i++) {
-            p.attempt('abcdef')
-        }
-        const { code } = p.generate()
-        expect(p.attempt('abcdef')).toBe('invalid')
-        expect(p.attempt(code)).toBe('ok')
-    })
-
-    it('rejects non-matching lengths without throwing', () => {
-        const p = new PairingManager()
-        p.generate()
-        expect(p.attempt('1')).toBe('invalid')
-        expect(p.attempt('12345678')).toBe('invalid')
-    })
-})
 
 describe('safeEqual / hashToken', () => {
     it('compares strings', () => {
@@ -149,7 +75,7 @@ describe('DeviceStore', () => {
         c.advance(120_000)
         s.touch(device.id)
         expect(s.get(device.id)?.lastSeenAt).toBe(c.now())
-        expect(new DeviceStore(file).get(device.id)?.lastSeenAt).toBe(c.now())
+        expect(new DeviceStore(file, c.now).get(device.id)?.lastSeenAt).toBe(c.now())
     })
 })
 
@@ -175,5 +101,51 @@ describe('FailureLimiter', () => {
         c.advance(1500)
         l.fail('a')
         expect(l.isBlocked('a')).toBe(false)
+    })
+})
+
+describe('DeviceStore expiry (30 days, absolute)', () => {
+    let dir = ''
+    beforeEach(() => {
+        dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gt-remote-exp-'))
+    })
+    afterEach(() => {
+        fs.rmSync(dir, { recursive: true, force: true })
+    })
+
+    it('a token stops verifying 30 days after login, even if used every day', () => {
+        const c = clock()
+        const s = new DeviceStore(path.join(dir, 'd.json'), c.now)
+        const { device, token } = s.create('Air', '')
+        expect(device.expiresAt).toBe(c.now() + TOKEN_LIFETIME_MS)
+        for (let day = 0; day < 29; day++) {
+            c.advance(24 * 3600_000)
+            expect(s.verify(token)?.id).toBe(device.id)
+            s.touch(device.id)
+        }
+        c.advance(24 * 3600_000)
+        expect(s.verify(token)).toBeNull()
+        expect(s.get(device.id)).toBeNull()
+        expect(s.active()).toEqual([])
+        // Still listed (as expired) until pruned.
+        expect(s.list().map(d => d.id)).toEqual([device.id])
+        expect(s.pruneExpired()).toEqual([device.id])
+        expect(new DeviceStore(path.join(dir, 'd.json'), c.now).list()).toEqual([])
+    })
+
+    it('records from before expiry existed get createdAt + 30 days', () => {
+        const c = clock()
+        fs.writeFileSync(path.join(dir, 'd.json'), JSON.stringify({ version: 1, devices: [{ id: 'aa', name: 'old', userAgent: '', tokenHash: hashToken('t'.repeat(43)), createdAt: c.now(), lastSeenAt: c.now() }] }))
+        const s = new DeviceStore(path.join(dir, 'd.json'), c.now)
+        expect(s.list()[0].expiresAt).toBe(c.now() + TOKEN_LIFETIME_MS)
+    })
+
+    it('revokeAll removes every device', () => {
+        const s = new DeviceStore(path.join(dir, 'd.json'))
+        const a = s.create('a', '')
+        s.create('b', '')
+        expect(s.revokeAll()).toHaveLength(2)
+        expect(s.verify(a.token)).toBeNull()
+        expect(new DeviceStore(path.join(dir, 'd.json')).list()).toEqual([])
     })
 })

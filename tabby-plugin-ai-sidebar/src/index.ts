@@ -230,7 +230,8 @@ export default class AiSidebarModule {
             switch (s.state) {
                 case 'listening': return { label: `Listening · ${s.connected.length} connected`, tone: 'connected' }
                 case 'starting': return { label: 'Starting…', tone: 'idle' }
-                case 'no-lan-address': return { label: 'No network address', tone: 'error' }
+                case 'no-network': return { label: 'No approved network', tone: 'error' }
+                case 'no-password': return { label: 'Set a password', tone: 'error' }
                 case 'error': return { label: s.message, tone: 'error' }
                 default: return { label: 'Off', tone: 'disabled' }
             }
@@ -242,7 +243,7 @@ export default class AiSidebarModule {
             component: RemoteSettingsComponent,
             status$: remoteStatus$,
             enabled$: remoteBridge.status$.pipe(map(() => remoteBridge.settings.enabled)),
-            setEnabled: (value: boolean) => { void remoteBridge.update({ enabled: value }) },
+            setEnabled: (value: boolean) => { void remoteBridge.setEnabled(value) },
         })
         // eslint-disable-next-line no-console
         console.log('[glanceterm] plugin loaded')

@@ -7,9 +7,10 @@ import * as path from 'path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { WebSocket } from 'ws'
 
-import { RemoteHost, PtyBackend, PAIR_FAILED, requestPath } from '../remoteHost'
+import { RemoteHost, PtyBackend, LOGIN_FAILED, requestPath } from '../remoteHost'
 import * as net from 'net'
-import { DeviceStore, FailureLimiter, PairingManager } from '../pairing'
+import { DeviceStore, FailureLimiter } from '../devices'
+import { CredentialStore, LoginGate, LoginGateOptions } from '../credentials'
 import { RemoteTab } from '../protocol'
 import { loadTls } from '../network'
 
@@ -32,7 +33,7 @@ interface Ctx {
     host: RemoteHost
     backend: FakeBackend
     devices: DeviceStore
-    pairing: PairingManager
+    gate: LoginGate
     base: string
     origin: string
     dir: string
@@ -41,15 +42,24 @@ interface Ctx {
 // eslint-disable-next-line @typescript-eslint/init-declarations
 let ctx: Ctx
 
-async function makeHost (limiter?: FailureLimiter): Promise<Ctx> {
+const USER = 'owner'
+const PASSWORD = 'correct horse battery'
+
+async function makeGate (dir: string, opts: LoginGateOptions = { baseDelayMs: 0 }): Promise<LoginGate> {
+    const creds = new CredentialStore(path.join(dir, 'remote-account.json'))
+    await creds.set(USER, PASSWORD)
+    return new LoginGate(creds, opts)
+}
+
+async function makeHost (limiter?: FailureLimiter, gateOpts?: LoginGateOptions): Promise<Ctx> {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gt-remote-host-'))
     const backend = new FakeBackend()
     const devices = new DeviceStore(path.join(dir, 'remote-devices.json'))
-    const pairing = new PairingManager()
+    const gate = await makeGate(dir, gateOpts)
     const host = new RemoteHost({
         backend,
         devices,
-        pairing,
+        login: gate,
         limiter,
         assets: { '/index.html': { type: 'text/html', body: '<h1>hi</h1>' } },
         addresses: [{ address: '127.0.0.1', kind: 'loopback' }],
@@ -59,7 +69,7 @@ async function makeHost (limiter?: FailureLimiter): Promise<Ctx> {
     })
     await host.start()
     const base = `http://127.0.0.1:${host.port}`
-    return { host, backend, devices, pairing, base, origin: base, dir }
+    return { host, backend, devices, gate, base, origin: base, dir }
 }
 
 function request (method: string, url: string, opts: { headers?: Record<string, string>, body?: unknown } = {}): Promise<{ status: number, body: any, headers: http.IncomingHttpHeaders }> {
@@ -85,8 +95,7 @@ function request (method: string, url: string, opts: { headers?: Record<string, 
 }
 
 async function pair (c: Ctx, name = 'Air'): Promise<string> {
-    const { code } = c.pairing.generate()
-    const res = await request('POST', `${c.base}/api/pair`, { body: { code, name }, headers: { Origin: c.origin } })
+    const res = await request('POST', `${c.base}/api/login`, { body: { username: USER, password: PASSWORD, name }, headers: { Origin: c.origin } })
     expect(res.status).toBe(200)
     return res.body.token
 }
@@ -179,12 +188,23 @@ describe('HTTP auth', () => {
         expect(res.body.device.tokenHash).toBeUndefined()
     })
 
-    it('wrong pairing code → 401, code is single use', async () => {
-        const { code } = ctx.pairing.generate()
-        const wrong = code === '000000' ? '111111' : '000000'
-        expect((await request('POST', `${ctx.base}/api/pair`, { body: { code: wrong } })).status).toBe(401)
-        expect((await request('POST', `${ctx.base}/api/pair`, { body: { code } })).status).toBe(200)
-        expect((await request('POST', `${ctx.base}/api/pair`, { body: { code } })).status).toBe(401)
+    it('wrong username or password → uniform 401; the right ones log in', async () => {
+        const login = (username: string, password: string) => request('POST', `${ctx.base}/api/login`, { body: { username, password } })
+        const a = await login(USER, 'wrong password')
+        const b = await login('someone', PASSWORD)
+        const c = await login('', '')
+        for (const r of [a, b, c]) {
+            expect(r.status).toBe(401)
+            expect(r.body).toEqual({ error: LOGIN_FAILED })
+        }
+        const ok = await login(USER, PASSWORD)
+        expect(ok.status).toBe(200)
+        expect(ok.body.token).toMatch(/^[A-Za-z0-9_-]{40,}$/)
+        expect(ok.body.device.expiresAt - ok.body.device.createdAt).toBe(30 * 24 * 3600_000)
+    })
+
+    it('there is no pairing endpoint any more', async () => {
+        expect((await request('POST', `${ctx.base}/api/pair`, { body: { code: '123456' } })).status).toBe(401)
     })
 
     it('rejects a foreign Host header (DNS rebinding) and a cross-site Origin', async () => {
@@ -203,11 +223,6 @@ describe('HTTP auth', () => {
             expect((await request('GET', `${ctx.base}/api/session`, { headers: bad })).status).toBe(401)
         }
         expect((await request('GET', `${ctx.base}/api/session`, { headers: bad })).status).toBe(429)
-        const token = await (async () => {
-            const { code } = ctx.pairing.generate()
-            return (await request('POST', `${ctx.base}/api/pair`, { body: { code } })).status
-        })()
-        expect(token).toBe(429)
     })
 
     it('revoking via the API invalidates the token', async () => {
@@ -482,7 +497,7 @@ describe('tailnet certificate', () => {
         }
     }
 
-    it('is served on the Tailscale listener only; LAN listeners stay HTTP', async (t) => {
+    it('the Tailscale listener can use the tailnet cert and accept its name; other listeners do not', async (t) => {
         const tlsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gt-remote-tls-'))
         if (!makeCert(tlsDir)) {
             fs.rmSync(tlsDir, { recursive: true, force: true })
@@ -495,16 +510,17 @@ describe('tailnet certificate', () => {
         await ctx.host.stop()
         const devices = new DeviceStore(path.join(tlsDir, 'devices.json'))
         const host = new RemoteHost({
-            backend: new FakeBackend(), devices, pairing: new PairingManager(), assets: { '/index.html': { type: 'text/html', body: 'ok' } },
+            backend: new FakeBackend(), devices, login: await makeGate(tlsDir), assets: { '/index.html': { type: 'text/html', body: 'ok' } },
             // 127.0.0.1 plays the Tailscale address, ::1 a LAN address.
             addresses: [{ address: '127.0.0.1', kind: 'tailscale' }, { address: '::1', kind: 'lan' }],
-            port: 0, tls,
+            port: 0,
+            tlsFor: a => a.kind === 'tailscale' ? { cert: tls!.cert, key: tls!.key, names: tls!.names } : { cert: tls!.cert, key: tls!.key },
         })
         await host.start()
         try {
-            expect(host.listening().map(l => [l.address, l.secure]).sort()).toEqual([['127.0.0.1', true], ['::1', false]])
-            const get = (proto: typeof http | typeof https, url: string, hostHeader: string) => new Promise<number>((resolve, reject) => {
-                const req = (proto as typeof https).request(url, { headers: { Host: hostHeader }, rejectUnauthorized: false }, res => {
+            expect(host.listening().map(l => [l.address, l.secure]).sort()).toEqual([['127.0.0.1', true], ['::1', true]])
+            const get = (url: string, hostHeader: string) => new Promise<number>((resolve, reject) => {
+                const req = https.request(url, { headers: { Host: hostHeader }, rejectUnauthorized: false }, res => {
                     res.resume()
                     resolve(res.statusCode ?? 0)
                 })
@@ -512,13 +528,11 @@ describe('tailnet certificate', () => {
                 req.end()
             })
             const p = host.port
-            // HTTPS listener: the cert name and its own IP are accepted.
-            expect(await get(https, `https://127.0.0.1:${p}/`, `mini.tail1234.ts.net:${p}`)).toBe(200)
-            expect(await get(https, `https://127.0.0.1:${p}/`, `127.0.0.1:${p}`)).toBe(200)
-            expect(await get(https, `https://127.0.0.1:${p}/`, `evil.ts.net:${p}`)).toBe(421)
-            // Plain-HTTP LAN listener: the cert name is NOT a name for it.
-            expect(await get(http, `http://[::1]:${p}/`, `[::1]:${p}`)).toBe(200)
-            expect(await get(http, `http://[::1]:${p}/`, `mini.tail1234.ts.net:${p}`)).toBe(421)
+            expect(await get(`https://127.0.0.1:${p}/`, `mini.tail1234.ts.net:${p}`)).toBe(200)
+            expect(await get(`https://127.0.0.1:${p}/`, `127.0.0.1:${p}`)).toBe(200)
+            expect(await get(`https://127.0.0.1:${p}/`, `evil.ts.net:${p}`)).toBe(421)
+            expect(await get(`https://[::1]:${p}/`, `[::1]:${p}`)).toBe(200)
+            expect(await get(`https://[::1]:${p}/`, `mini.tail1234.ts.net:${p}`)).toBe(421)
         } finally {
             await host.stop()
             fs.rmSync(tlsDir, { recursive: true, force: true })
@@ -634,25 +648,52 @@ describe('H4: a blocked address cannot lock out a valid device', () => {
     })
 })
 
-describe('M2: pairing answers are uniform', () => {
-    it('no code / wrong code / locked all return the same 401 body; a new code on the Mac unlocks', async () => {
+describe('login brute force: uniform answers, backoff, lockout', () => {
+    it('backoff and global lockout answer exactly like a wrong password, and a valid token keeps working', async () => {
         await ctx.host.stop()
-        ctx = await makeHost(new FailureLimiter(100, 60_000, 60_000))
-        const post = (code: string) => request('POST', `${ctx.base}/api/pair`, { body: { code } })
-        const none = await post('123456')
-        const { code } = ctx.pairing.generate()
-        const wrong = code === '000000' ? '111111' : '000000'
-        const invalid = await post(wrong)
-        for (let i = 0; i < 4; i++) {
-            await post(wrong)
-        }
-        const locked = await post(code)
-        for (const r of [none, invalid, locked]) {
+        ctx = await makeHost(new FailureLimiter(100, 60_000, 60_000), { baseDelayMs: 60_000, globalMax: 3, globalLockMs: 60_000 })
+        const token = await pair(ctx)
+        const login = (password: string) => request('POST', `${ctx.base}/api/login`, { body: { username: USER, password } })
+        const wrong = await login('nope nope nope')
+        // Inside the per-IP backoff even the right password is refused — same body.
+        const backoff = await login(PASSWORD)
+        for (const r of [wrong, backoff]) {
             expect(r.status).toBe(401)
-            expect(r.body).toEqual({ error: PAIR_FAILED })
+            expect(r.body).toEqual({ error: LOGIN_FAILED })
         }
-        const fresh = ctx.pairing.generate()
-        expect((await post(fresh.code)).status).toBe(200)
+        ctx.gate.unlock()
+        // Trip the global lockout (3 failures; each from a fresh backoff state).
+        for (let i = 0; i < 3; i++) {
+            const g: any = ctx.gate
+            g.perIp.clear()
+            await login('nope nope nope')
+        }
+        expect(ctx.gate.globalLockedUntil()).not.toBeNull()
+        ;(ctx.gate as any).perIp.clear()
+        const locked = await login(PASSWORD)
+        expect(locked.status).toBe(401)
+        expect(locked.body).toEqual({ error: LOGIN_FAILED })
+        // An already logged-in device is never blocked.
+        expect((await request('GET', `${ctx.base}/api/session`, { headers: { Authorization: `Bearer ${token}` } })).status).toBe(200)
+        const c = connect(ctx, token)
+        await c.opened()
+        c.ws.close()
+        // The owner lifts it on the Mac.
+        ctx.gate.unlock()
+        expect((await login(PASSWORD)).status).toBe(200)
+    })
+
+    it('a hostile page (cross-site) cannot add login failures', async () => {
+        await ctx.host.stop()
+        ctx = await makeHost(undefined, { baseDelayMs: 60_000, globalMax: 2 })
+        for (let i = 0; i < 5; i++) {
+            const r = await request('POST', `${ctx.base}/api/login`, { body: { username: USER, password: 'x' }, headers: { 'Sec-Fetch-Site': 'cross-site' } })
+            expect(r.status).toBe(403)
+            const r2 = await request('POST', `${ctx.base}/api/login`, { body: { username: USER, password: 'x' }, headers: { Origin: 'http://evil.example' } })
+            expect(r2.status).toBe(403)
+        }
+        expect(ctx.gate.globalLockedUntil()).toBeNull()
+        expect((await request('POST', `${ctx.base}/api/login`, { body: { username: USER, password: PASSWORD } })).status).toBe(200)
     })
 })
 
@@ -664,14 +705,14 @@ describe('M3: effective size is reported for the Mac renderer', () => {
         const backend = new FakeBackend()
         backend.live.add('p1')
         const devices = new DeviceStore(path.join(dir, 'd.json'))
-        const pairing = new PairingManager()
+        const gate = await makeGate(dir)
         const host = new RemoteHost({
-            backend, devices, pairing, assets: {}, addresses: [{ address: '127.0.0.1', kind: 'loopback' }], port: 0,
+            backend, devices, login: gate, assets: {}, addresses: [{ address: '127.0.0.1', kind: 'loopback' }], port: 0,
             onEffectiveSize: (id, size) => caps.push([id, size]),
         })
         await host.start()
         try {
-            ctx = { host, backend, devices, pairing, base: `http://127.0.0.1:${host.port}`, origin: `http://127.0.0.1:${host.port}`, dir }
+            ctx = { host, backend, devices, gate, base: `http://127.0.0.1:${host.port}`, origin: `http://127.0.0.1:${host.port}`, dir }
             host.reportMiniSize('p1', 200, 50)
             caps.length = 0
             const token = await pair(ctx)
@@ -690,6 +731,65 @@ describe('M3: effective size is reported for the Mac renderer', () => {
             await host.stop()
             fs.rmSync(dir, { recursive: true, force: true })
             ctx = await makeHost()
+        }
+    })
+})
+
+describe('plain-HTTP setup listener', () => {
+    async function freePort (): Promise<number> {
+        const srv = net.createServer()
+        await new Promise<void>(r => srv.listen(0, '127.0.0.1', () => r()))
+        const port = (srv.address() as net.AddressInfo).port
+        await new Promise(r => srv.close(r))
+        return port
+    }
+
+    it('serves only the setup page and the CA — never the app or the API', async () => {
+        const { createCa, issueLeaf } = await import('../localCa')
+        const ca = createCa()
+        const leaf = issueLeaf(ca, ['10.9.9.9'])
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gt-remote-setup-'))
+        let port = await freePort()
+        let setupPort = await freePort()
+        while (setupPort === port) {
+            setupPort = await freePort()
+        }
+        const host = new RemoteHost({
+            backend: new FakeBackend(),
+            devices: new DeviceStore(path.join(dir, 'd.json')),
+            login: await makeGate(dir),
+            assets: {
+                '/index.html': { type: 'text/html', body: 'THE APP' },
+                '/app.js': { type: 'text/javascript', body: 'APPJS' },
+                '/setup.html': { type: 'text/html', body: 'SETUP __HTTPS_URL__' },
+            },
+            addresses: [{ address: '127.0.0.1', kind: 'lan' }],
+            port,
+            setupPort,
+            tlsFor: () => ({ cert: leaf.certPem, key: leaf.keyPem }),
+            caCertPem: () => ca.certPem,
+        })
+        await host.start()
+        try {
+            expect(host.listening()[0]).toMatchObject({ secure: true, setupPort })
+            port = host.port
+            const base = `http://127.0.0.1:${setupPort}`
+            const page = await request('GET', `${base}/`)
+            expect(page.status).toBe(200)
+            expect(page.body).toBe(`SETUP https://127.0.0.1:${port}/`)
+            const caRes = await request('GET', `${base}/ca.crt`)
+            expect(caRes.status).toBe(200)
+            expect(caRes.body).toBe(ca.certPem)
+            for (const p of ['/app.js', '/index.html?x', '/api/session', '/api/info', '/ws', '/sw.js']) {
+                const r = await request('GET', `${base}${p}`)
+                expect(r.body).not.toContain('APP')
+                expect(r.status === 404 || p.startsWith('/index.html')).toBe(true)
+            }
+            expect((await request('POST', `${base}/api/login`, { body: { username: USER, password: PASSWORD } })).status).toBe(405)
+            expect((await request('GET', `${base}/`, { headers: { Host: 'evil.example' } })).status).toBe(421)
+        } finally {
+            await host.stop()
+            fs.rmSync(dir, { recursive: true, force: true })
         }
     })
 })

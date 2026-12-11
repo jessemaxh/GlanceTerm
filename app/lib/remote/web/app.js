@@ -32,7 +32,7 @@
 
     // ─── helpers ────────────────────────────────────────────────────────
     function show (id) {
-        for (const s of ['pair', 'main']) {
+        for (const s of ['login', 'main']) {
             $(s).classList.toggle('hidden', s !== id)
         }
     }
@@ -78,36 +78,60 @@
         localStorage.removeItem(TOKEN_KEY)
         disconnect()
         current = null
-        show('pair')
-        $('pair-error').textContent = message || ''
+        show('login')
+        $('login-error').textContent = message || ''
     }
 
-    // ─── pairing ────────────────────────────────────────────────────────
-    $('pair-name').value = localStorage.getItem(NAME_KEY) || defaultDeviceName()
-    $('pair-form').addEventListener('submit', async ev => {
+    // ─── login ──────────────────────────────────────────────────────────
+    $('login-name').value = localStorage.getItem(NAME_KEY) || defaultDeviceName()
+    $('login-form').addEventListener('submit', async ev => {
         ev.preventDefault()
-        const code = $('pair-code').value.trim()
-        const name = $('pair-name').value.trim()
-        $('pair-error').textContent = ''
-        $('pair-submit').disabled = true
+        const username = $('login-user').value.trim()
+        const password = $('login-pass').value
+        const name = $('login-name').value.trim()
+        $('login-error').textContent = ''
+        $('login-submit').disabled = true
         try {
             token = null
-            const { status, data } = await api('POST', '/api/pair', { code, name })
+            const { status, data } = await api('POST', '/api/login', { username, password, name })
             if (status === 200 && data.token) {
                 token = data.token
                 localStorage.setItem(TOKEN_KEY, token)
                 localStorage.setItem(NAME_KEY, name)
-                $('pair-code').value = ''
+                $('login-pass').value = ''
                 startMain()
             } else {
-                $('pair-error').textContent = data.error || `Pairing failed (${status})`
+                $('login-error').textContent = data.error || `Login failed (${status})`
             }
         } catch (e) {
-            $('pair-error').textContent = 'Could not reach GlanceTerm'
+            $('login-error').textContent = 'Could not reach GlanceTerm'
         } finally {
-            $('pair-submit').disabled = false
+            $('login-submit').disabled = false
         }
     })
+
+    /** Tell the user what protects this connection. */
+    async function showTransport () {
+        const note = $('transport-note')
+        let info = null
+        try {
+            info = (await api('GET', '/api/info')).data
+        } catch (_) { /* offline */ }
+        if (!info) {
+            return
+        }
+        if (!info.https) {
+            note.textContent = 'Warning: this connection is NOT encrypted. Your password and terminal content would travel in clear text — don\'t log in here; use the https:// address.'
+            note.className = 'note warn'
+        } else if (info.tailscale && !info.localCa) {
+            note.textContent = 'Connected over Tailscale with a trusted certificate.'
+            note.className = 'note ok'
+        } else {
+            note.textContent = 'Encrypted with this Mac\'s own certificate. If your browser warned about the certificate before showing this page, install the GlanceTerm CA below instead of clicking through.'
+            note.className = 'note'
+        }
+    }
+    void showTransport()
 
     // ─── terminal ───────────────────────────────────────────────────────
     function measureCell () {
@@ -346,7 +370,7 @@
     function updateNotifyHint () {
         const hint = $('notify-hint')
         if (!window.isSecureContext) {
-            hint.textContent = 'Plain HTTP: system notifications need HTTPS (see Remote Access settings on the Mac). Using sound + title badge instead.'
+            hint.textContent = 'This page is not a secure context (the certificate is not trusted), so the browser blocks system notifications. Install the GlanceTerm CA on this device (see the login page). Using sound + title badge for now.'
             hint.classList.remove('hidden')
             $('btn-notify').title = 'System notifications need HTTPS'
         } else if (!('Notification' in window)) {
@@ -472,7 +496,7 @@
     async function connect () {
         disconnect()
         if (!token) {
-            show('pair')
+            show('login')
             return
         }
         setConn('connecting')
@@ -511,7 +535,7 @@
             ws = null
             setConn('down')
             if (ev.code === 4001) {
-                forgetToken('This device was revoked on the Mac. Pair again to reconnect.')
+                forgetToken('Signed out on the Mac (revoked, expired, or the password changed). Log in again.')
                 return
             }
             if (!opened) {
@@ -519,7 +543,7 @@
                 try {
                     const { status } = await api('GET', '/api/session')
                     if (status === 401) {
-                        forgetToken('This device is no longer paired. Enter a new code.')
+                        forgetToken('Signed out (expired after 30 days, revoked, or the password changed). Log in again.')
                         return
                     }
                 } catch (_) { /* host unreachable: keep retrying */ }
@@ -622,7 +646,7 @@
     async function showDevices () {
         const { status, data } = await api('GET', '/api/devices')
         if (status === 401) {
-            forgetToken('This device is no longer paired.')
+            forgetToken('Signed out — log in again.')
             return
         }
         const ul = $('device-list')
@@ -635,14 +659,14 @@
             name.textContent = d.name + (d.id === data.self ? ' (this device)' : '')
             const sub = document.createElement('div')
             sub.className = 'sub'
-            sub.textContent = `paired ${new Date(d.createdAt).toLocaleDateString()} · last seen ${new Date(d.lastSeenAt).toLocaleString()}`
+            sub.textContent = `signed in ${new Date(d.createdAt).toLocaleDateString()} · last seen ${new Date(d.lastSeenAt).toLocaleString()} · expires ${new Date(d.expiresAt).toLocaleDateString()}`
             sub.title = d.userAgent
             info.append(name, sub)
             const btn = document.createElement('button')
             btn.className = 'danger'
             btn.textContent = 'Revoke'
             btn.addEventListener('click', async () => {
-                if (!confirm(`Revoke "${d.name}"? It will have to pair again.`)) {
+                if (!confirm(`Revoke "${d.name}"? It will have to log in again.`)) {
                     return
                 }
                 await api('DELETE', `/api/devices/${d.id}`)
@@ -657,7 +681,7 @@
             ul.appendChild(li)
         }
         $('btn-forget').onclick = async () => {
-            if (!confirm('Forget this device? You will need a new pairing code.')) {
+            if (!confirm('Sign out and forget this device?')) {
                 return
             }
             await api('DELETE', `/api/devices/${data.self}`)
@@ -690,6 +714,6 @@
     if (token) {
         startMain()
     } else {
-        show('pair')
+        show('login')
     }
 })()

@@ -20,99 +20,6 @@ export function hashToken (token: string): string {
     return crypto.createHash('sha256').update(token, 'utf8').digest('hex')
 }
 
-// ─── Pairing code ─────────────────────────────────────────────────────────
-
-export type PairAttemptResult = 'ok' | 'invalid' | 'expired' | 'locked' | 'none'
-
-export interface PairingCode {
-    code: string
-    expiresAt: number
-}
-
-export interface PairingOptions {
-    now?: Clock
-    ttlMs?: number
-    maxAttempts?: number
-    lockoutMs?: number
-}
-
-/**
- * One-time pairing code shown on the mini. 6 digits, 5 min TTL, single use.
- * Five wrong guesses burn the current code AND lock pairing for `lockoutMs`
- * (time-based) — with 10^6 codes and 5 tries per lockout window an online
- * guesser has a ~5e-6 chance per window, on top of the per-IP rate limit.
- */
-export class PairingManager {
-    private active: PairingCode | null = null
-    private failures = 0
-    private lockedUntil = 0
-    private readonly now: Clock
-    private readonly ttlMs: number
-    private readonly maxAttempts: number
-    private readonly lockoutMs: number
-
-    constructor (opts: PairingOptions = {}) {
-        this.now = opts.now ?? Date.now
-        this.ttlMs = opts.ttlMs ?? 5 * 60_000
-        this.maxAttempts = opts.maxAttempts ?? 5
-        this.lockoutMs = opts.lockoutMs ?? 5 * 60_000
-    }
-
-    /** Issue a fresh code (replacing any previous one). The person at the
-     *  Mac is trusted, so this also clears a lockout — otherwise a guesser on
-     *  the network could keep pairing locked forever. */
-    generate (): PairingCode {
-        const code = crypto.randomInt(0, 1_000_000).toString().padStart(6, '0')
-        this.active = { code, expiresAt: this.now() + this.ttlMs }
-        this.failures = 0
-        this.lockedUntil = 0
-        return { ...this.active }
-    }
-
-    cancel (): void {
-        this.active = null
-    }
-
-    current (): PairingCode | null {
-        if (this.active && this.now() >= this.active.expiresAt) {
-            this.active = null
-        }
-        return this.active ? { ...this.active } : null
-    }
-
-    lockedUntilMs (): number | null {
-        return this.lockedUntil > this.now() ? this.lockedUntil : null
-    }
-
-    attempt (code: string): PairAttemptResult {
-        const now = this.now()
-        if (this.lockedUntil > now) {
-            return 'locked'
-        }
-        if (!this.active) {
-            return 'none'
-        }
-        if (now >= this.active.expiresAt) {
-            this.active = null
-            return 'expired'
-        }
-        if (typeof code === 'string' && safeEqual(code, this.active.code)) {
-            // Single use.
-            this.active = null
-            this.failures = 0
-            return 'ok'
-        }
-        this.failures++
-        if (this.failures >= this.maxAttempts) {
-            this.active = null
-            this.failures = 0
-            this.lockedUntil = now + this.lockoutMs
-            return 'locked'
-        }
-        return 'invalid'
-    }
-}
-
 // ─── Device store ─────────────────────────────────────────────────────────
 
 export interface DeviceRecord {
@@ -123,6 +30,8 @@ export interface DeviceRecord {
     tokenHash: string
     createdAt: number
     lastSeenAt: number
+    /** Absolute expiry: login + 30 days. Re-login required after. */
+    expiresAt: number
 }
 
 export interface PublicDevice {
@@ -131,10 +40,14 @@ export interface PublicDevice {
     userAgent: string
     createdAt: number
     lastSeenAt: number
+    expiresAt: number
 }
 
+/** Device tokens expire this long after login (absolute, not sliding). */
+export const TOKEN_LIFETIME_MS = 30 * 24 * 3600_000
+
 function toPublic (d: DeviceRecord): PublicDevice {
-    return { id: d.id, name: d.name, userAgent: d.userAgent, createdAt: d.createdAt, lastSeenAt: d.lastSeenAt }
+    return { id: d.id, name: d.name, userAgent: d.userAgent, createdAt: d.createdAt, lastSeenAt: d.lastSeenAt, expiresAt: d.expiresAt }
 }
 
 /**
@@ -156,8 +69,9 @@ export class DeviceStore {
         try {
             const raw = JSON.parse(fs.readFileSync(this.filePath, 'utf8'))
             if (Array.isArray(raw?.devices)) {
-                this.devices = raw.devices.filter((d: any) =>
-                    typeof d?.id === 'string' && typeof d.tokenHash === 'string' && d.tokenHash.length === 64)
+                this.devices = raw.devices
+                    .filter((d: any) => typeof d?.id === 'string' && typeof d.tokenHash === 'string' && d.tokenHash.length === 64)
+                    .map((d: any) => ({ ...d, expiresAt: Number(d.expiresAt) || Number(d.createdAt) + TOKEN_LIFETIME_MS }))
             }
         } catch {
             this.devices = []
@@ -184,14 +98,35 @@ export class DeviceStore {
             tokenHash: hashToken(token),
             createdAt: now,
             lastSeenAt: now,
+            expiresAt: now + TOKEN_LIFETIME_MS,
         }
         this.devices.push(record)
         this.save()
         return { device: toPublic(record), token }
     }
 
+    /** Drop expired devices (persisted). Returns the ids removed. */
+    pruneExpired (): string[] {
+        const now = this.now()
+        const gone = this.devices.filter(d => d.expiresAt <= now).map(d => d.id)
+        if (gone.length) {
+            this.devices = this.devices.filter(d => d.expiresAt > now)
+            this.save()
+        }
+        return gone
+    }
+
+    /** Remove every device (password change). Returns the ids removed. */
+    revokeAll (): string[] {
+        const ids = this.devices.map(d => d.id)
+        this.devices = []
+        this.save()
+        return ids
+    }
+
     /** Constant-time per record; scans every record (no early exit on a hit
-     *  position) so timing doesn't reveal which slot matched. */
+     *  position) so timing doesn't reveal which slot matched. Expired tokens
+     *  never verify. */
     verify (token: unknown): PublicDevice | null {
         if (typeof token !== 'string' || token.length < 20 || token.length > 200) {
             return null
@@ -203,7 +138,7 @@ export class DeviceStore {
                 found = d
             }
         }
-        return found ? toPublic(found) : null
+        return found && found.expiresAt > this.now() ? toPublic(found) : null
     }
 
     /** Update last-seen. Persisted at most once a minute to avoid write churn. */
@@ -228,9 +163,16 @@ export class DeviceStore {
         return false
     }
 
+    /** Null for unknown or expired devices. */
     get (id: string): PublicDevice | null {
         const d = this.devices.find(x => x.id === id)
-        return d ? toPublic(d) : null
+        return d && d.expiresAt > this.now() ? toPublic(d) : null
+    }
+
+    /** Devices whose login is still valid. */
+    active (): PublicDevice[] {
+        const now = this.now()
+        return this.devices.filter(d => d.expiresAt > now).map(toPublic)
     }
 
     list (): PublicDevice[] {

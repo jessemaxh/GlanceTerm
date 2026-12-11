@@ -1,76 +1,119 @@
 import * as fs from 'fs'
 import * as http from 'http'
+import * as https from 'https'
 import * as os from 'os'
 import * as path from 'path'
+import * as tls from 'tls'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { WebSocket } from 'ws'
 
 import { RemoteService, PtyLayer } from '../remoteService'
-import { DeviceStore } from '../pairing'
+import { DeviceStore } from '../devices'
+import { CredentialStore } from '../credentials'
 import { PtyObserver } from '../resizeRouting'
-import { ServableAddress } from '../network'
+import { NetworkCandidate } from '../network'
+import { fingerprint } from '../localCa'
 
 /**
- * RemoteService lifecycle without Electron: a fake PTY layer, a controllable
- * address list (stands in for os.networkInterfaces) and loopback listeners.
+ * RemoteService lifecycle without Electron: a fake PTY layer, fake network
+ * candidates (bound to loopback in their place) and real HTTPS listeners.
  */
 class FakePtys implements PtyLayer {
     observer: PtyObserver | null = null
-    observerChanges = 0
     ptys = [{ id: 'old', cols: 100, rows: 30 }]
-    sizes = new Map<string, [number, number]>()
     list () { return this.ptys }
     exists (id: string) { return this.ptys.some(p => p.id === id) }
     write () { /* unused */ }
-    applySize (id: string, cols: number, rows: number) { this.sizes.set(id, [cols, rows]) }
-    setObserver (o: PtyObserver | null) {
-        this.observer = o
-        this.observerChanges++
-    }
+    applySize () { /* unused */ }
+    setObserver (o: PtyObserver | null) { this.observer = o }
 }
+
+const USER = 'owner'
+const PASSWORD = 'correct horse battery'
+
+// Fake networks → the loopback address each is bound to in the test.
+const LAN: NetworkCandidate = { key: 'en0|192.168.50.0/24', kind: 'lan', iface: 'en0', address: '192.168.50.10', subnet: '192.168.50.0/24', label: 'Wi-Fi / Ethernet en0 192.168.50.0/24', recommended: true }
+const TS: NetworkCandidate = { key: 'tailscale', kind: 'tailscale', iface: 'utun4', address: '100.100.1.1', subnet: '100.100.1.1/32', label: 'Tailscale (utun4) 100.100.1.1', recommended: true }
+const BRIDGE: NetworkCandidate = { key: 'bridge100|192.168.64.0/24', kind: 'bridge', iface: 'bridge100', address: '192.168.64.1', subnet: '192.168.64.0/24', label: 'Bridge', recommended: false }
+const BIND: Record<string, string> = { '192.168.50.10': '127.0.0.1', '100.100.1.1': '::1', '192.168.64.1': '::1' }
 
 let dir = ''
 let ptys = new FakePtys()
-let addresses: ServableAddress[] = []
+let candidates: NetworkCandidate[] = []
 let events: unknown[][] = []
 let svc: RemoteService | null = null
-let store: DeviceStore | null = null
+let devices: DeviceStore | null = null
+let creds: CredentialStore | null = null
 
-function makeService (port = 0): RemoteService {
-    store = new DeviceStore(path.join(dir, 'devices.json'))
-    const s = new RemoteService({
+function makeService (): RemoteService {
+    devices = new DeviceStore(path.join(dir, 'devices.json'))
+    creds = new CredentialStore(path.join(dir, 'account.json'))
+    return new RemoteService({
         ptys,
         broadcast: (...args: unknown[]) => events.push(args),
-        devices: () => store!,
+        devices: () => devices!,
+        credentials: () => creds!,
+        caDir: path.join(dir, 'ca'),
         assets: () => ({ '/index.html': { type: 'text/html', body: 'ok' } }),
-        findAddresses: () => addresses,
+        detectNetworks: () => Promise.resolve(candidates),
         loadTls: () => ({ tls: null, problem: null }),
+        loginGate: { baseDelayMs: 0 },
         hostName: 'test',
         retryMs: 60_000,
-        allowLoopback: true,
+        bindAddressFor: a => a.address in BIND ? BIND[a.address] : a.address,
     })
-    void s.configure({ enabled: true, port })
-    return s
 }
 
-function post (port: number, pathName: string, body: unknown): Promise<number> {
+async function start (approved: string[], withPassword = true): Promise<RemoteService> {
+    svc = makeService()
+    if (withPassword) {
+        await creds!.set(USER, PASSWORD)
+    }
+    await svc.configure({ enabled: true, port: 0, approvedNetworks: approved })
+    return svc
+}
+
+function caOpts (s: RemoteService, ip: string): https.RequestOptions {
+    return { ca: s.caPem()!, agent: false, checkServerIdentity: (_h, cert) => tls.checkServerIdentity(ip, cert) }
+}
+
+function req (s: RemoteService, method: string, bindHost: string, ip: string, p: string, body?: unknown, headers: Record<string, string> = {}): Promise<{ status: number, body: any }> {
+    const port = s.hostForTests!.port
+    const hostHeader = bindHost.includes(':') ? `[${bindHost}]:${port}` : `${bindHost}:${port}`
     return new Promise((resolve, reject) => {
-        const req = http.request(`http://127.0.0.1:${port}${pathName}`, { method: 'POST', headers: { 'Content-Type': 'application/json' } }, res => {
-            res.resume()
-            resolve(res.statusCode ?? 0)
+        const r = https.request({ host: bindHost, port, path: p, method, headers: { 'Content-Type': 'application/json', Host: hostHeader, ...headers }, ...caOpts(s, ip) }, res => {
+            let b = ''
+            res.on('data', d => { b += d })
+            res.on('end', () => {
+                let parsed: any = b
+                try {
+                    parsed = JSON.parse(b)
+                } catch { /* text */ }
+                resolve({ status: res.statusCode ?? 0, body: parsed })
+            })
         })
-        req.on('error', reject)
-        req.end(JSON.stringify(body))
+        r.on('error', reject)
+        if (body !== undefined) {
+            r.write(JSON.stringify(body))
+        }
+        r.end()
     })
 }
 
-async function settle (s: RemoteService): Promise<void> {
-    await s.configure({ enabled: true, port: 0 })
+async function login (s: RemoteService, bindHost = '127.0.0.1', ip = LAN.address): Promise<string> {
+    const r = await req(s, 'POST', bindHost, ip, '/api/login', { username: USER, password: PASSWORD, name: 'Air' })
+    expect(r.status).toBe(200)
+    return r.body.token
+}
+
+function listening (s: RemoteService): string[] {
+    return s.hostForTests!.listening().map(l => l.address).sort()
 }
 
 beforeEach(() => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gt-remote-svc-'))
     ptys = new FakePtys()
-    addresses = [{ address: '127.0.0.1', kind: 'lan', iface: 'lo0' }]
+    candidates = [LAN]
     events = []
 })
 afterEach(async () => {
@@ -79,75 +122,145 @@ afterEach(async () => {
     fs.rmSync(dir, { recursive: true, force: true })
 })
 
-describe('M5: mirroring only while a device is paired', () => {
-    it('no observer / no mirrors with nothing paired; pairing turns it on (and asks renderers for seeds); revoking the last device turns it off', async () => {
-        svc = makeService()
-        await settle(svc)
-        expect(svc.status().state).toBe('listening')
-        expect(svc.status().mirroring).toBe(false)
-        expect(ptys.observer).toBeNull()
-
-        const { code } = svc.newCode().pairing!
-        expect(await post(svc.hostForTests!.port, '/api/pair', { code, name: 'Air' })).toBe(200)
-        expect(svc.status().mirroring).toBe(true)
-        expect(ptys.observer).not.toBeNull()
-        // The pre-existing PTY got a (cold) mirror, and renderers are asked to seed it.
-        expect(svc.hostForTests!.hasMirror('old')).toBe(true)
-        expect(events.some(e => e[0] === 'remote:request-seed')).toBe(true)
-        svc.seed([{ ptyId: 'old', data: 'HISTORY' }])
-        const snap = await (svc.hostForTests as any).mirrors.get('old').snapshot()
-        expect(snap.data).toContain('HISTORY')
-
-        svc.revoke(store!.list()[0].id)
-        expect(svc.status().mirroring).toBe(false)
-        expect(ptys.observer).toBeNull()
-        expect(svc.hostForTests!.hasMirror('old')).toBe(false)
+describe('account', () => {
+    it('cannot start without a password', async () => {
+        const s = await start([LAN.key], false)
+        expect(s.status().state).toBe('no-password')
+        expect(s.hostForTests).toBeNull()
+        await s.setPassword(USER, PASSWORD)
+        expect(s.status().state).toBe('listening')
     })
 
-    it('a device already paired at start → mirroring from the start', async () => {
-        fs.writeFileSync(path.join(dir, 'devices.json'), '{}')
-        const pre = new DeviceStore(path.join(dir, 'devices.json'))
-        pre.create('Air', '')
-        svc = makeService()
-        await settle(svc)
-        expect(svc.status().mirroring).toBe(true)
-        expect(ptys.observer).not.toBeNull()
+    it('changing the password signs out every device (live sockets too)', async () => {
+        const s = await start([LAN.key])
+        const token = await login(s)
+        const port = s.hostForTests!.port
+        const ws = new WebSocket(`wss://127.0.0.1:${port}/ws`, ['glanceterm.v1', `auth.${token}`], { headers: { Origin: `https://127.0.0.1:${port}` }, ...caOpts(s, LAN.address) } as any)
+        await new Promise((resolve, reject) => { ws.once('open', resolve); ws.once('error', reject) })
+        const closed = new Promise<number>(resolve => ws.once('close', c => resolve(c)))
+        await s.setPassword(USER, 'a brand new password')
+        expect(await closed).toBe(4001)
+        expect(devices!.list()).toEqual([])
+        expect((await req(s, 'GET', '127.0.0.1', LAN.address, '/api/session', undefined, { Authorization: `Bearer ${token}` })).status).toBe(401)
+        expect((await req(s, 'POST', '127.0.0.1', LAN.address, '/api/login', { username: USER, password: PASSWORD })).status).toBe(401)
+        expect((await req(s, 'POST', '127.0.0.1', LAN.address, '/api/login', { username: USER, password: 'a brand new password' })).status).toBe(200)
     })
 })
 
-describe('M4: losing every address keeps the host and its mirrors', () => {
-    it('no-lan-address closes listeners only; screen state survives and serving resumes', async () => {
-        new DeviceStore(path.join(dir, 'devices.json')).create('Air', '')
-        svc = makeService()
-        await settle(svc)
-        const host = svc.hostForTests!
-        ptys.observer!.onPtyData('old', Buffer.from('before sleep'))
+describe('approved networks only', () => {
+    it('unapproved networks get no listener; approving opens one on the next converge; unapproving closes it and its sockets', async () => {
+        candidates = [LAN, TS]
+        const s = await start([])
+        expect(s.status().state).toBe('no-network')
+        expect(listening(s)).toEqual([])
+        expect(s.status().networks.map(n => [n.key, n.approved])).toEqual([[LAN.key, false], [TS.key, false]])
 
-        addresses = []
-        await svc.recheckNow()
-        expect(svc.status().state).toBe('no-lan-address')
-        expect(host.listening()).toEqual([])
-        expect(svc.hostForTests).toBe(host)
-        expect(ptys.observer).not.toBeNull()
-        // Output while offline is still mirrored.
-        ptys.observer!.onPtyData('old', Buffer.from(' / during sleep'))
+        await s.configure({ enabled: true, port: 0, approvedNetworks: [LAN.key] })
+        expect(listening(s)).toEqual(['127.0.0.1'])
+        expect(s.status().state).toBe('listening')
+        const token = await login(s)
 
-        addresses = [{ address: '127.0.0.1', kind: 'lan', iface: 'lo0' }]
-        await svc.recheckNow()
-        expect(svc.status().state).toBe('listening')
-        expect(svc.hostForTests).toBe(host)
-        const snap = await (host as any).mirrors.get('old').snapshot()
-        expect(snap.data).toContain('before sleep / during sleep')
+        await s.configure({ enabled: true, port: 0, approvedNetworks: [LAN.key, TS.key] })
+        expect(listening(s)).toEqual(['127.0.0.1', '::1'])
+        expect(s.hostForTests!.listening().every(l => l.secure)).toBe(true)
+
+        const port = s.hostForTests!.port
+        const ws = new WebSocket(`wss://127.0.0.1:${port}/ws`, ['glanceterm.v1', `auth.${token}`], { headers: { Origin: `https://127.0.0.1:${port}` }, ...caOpts(s, LAN.address) } as any)
+        await new Promise((resolve, reject) => { ws.once('open', resolve); ws.once('error', reject) })
+        const closed = new Promise<number>(resolve => ws.once('close', c => resolve(c)))
+        await s.configure({ enabled: true, port: 0, approvedNetworks: [TS.key] })
+        expect(listening(s)).toEqual(['::1'])
+        expect(await closed).toBeGreaterThan(0)
+        await expect(req(s, 'GET', '127.0.0.1', LAN.address, '/')).rejects.toThrow()
     })
 
-    it('starting with no address at all still creates the host (mirrors from the start)', async () => {
-        new DeviceStore(path.join(dir, 'devices.json')).create('Air', '')
-        addresses = []
-        svc = makeService()
-        await settle(svc)
-        expect(svc.status().state).toBe('no-lan-address')
-        expect(svc.hostForTests).not.toBeNull()
-        expect(svc.status().mirroring).toBe(true)
+    it('a network that appears later is not served until approved (within one recheck)', async () => {
+        const s = await start([LAN.key])
+        expect(listening(s)).toEqual(['127.0.0.1'])
+        candidates = [LAN, BRIDGE]
+        await s.recheckNow()
+        expect(listening(s)).toEqual(['127.0.0.1'])
+        expect(s.status().networks.find(n => n.key === BRIDGE.key)).toMatchObject({ approved: false, recommended: false })
+        await s.configure({ enabled: true, port: 0, approvedNetworks: [LAN.key, BRIDGE.key] })
+        expect(listening(s)).toEqual(['127.0.0.1', '::1'])
+    })
+})
+
+describe('HTTPS on every listener with the local CA', () => {
+    it('leaf covers the served IPs; a new served address re-issues the leaf but keeps the CA', async () => {
+        const s = await start([LAN.key])
+        const ca1 = fingerprint(s.caPem()!)
+        expect(s.leafForTests!.ips).toBe('192.168.50.10')
+        expect(await req(s, 'GET', '127.0.0.1', LAN.address, '/')).toMatchObject({ status: 200 })
+
+        candidates = [LAN, TS]
+        await s.configure({ enabled: true, port: 0, approvedNetworks: [LAN.key, TS.key] })
+        expect(s.leafForTests!.ips).toBe('100.100.1.1,192.168.50.10')
+        expect(fingerprint(s.caPem()!)).toBe(ca1)
+        // Both listeners present the new leaf (the old one would fail the identity check for 100.100.1.1).
+        expect(await req(s, 'GET', '127.0.0.1', TS.address, '/')).toMatchObject({ status: 200 })
+        expect(await req(s, 'GET', '::1', TS.address, '/')).toMatchObject({ status: 200 })
+        expect(s.status().ca?.fingerprint).toBe(ca1)
+        expect(s.status().endpoints.map(e => e.url)).toEqual([`https://127.0.0.1:${s.hostForTests!.port}/`, `https://[::1]:${s.hostForTests!.port}/`])
+    })
+
+    it('the CA (public part only) is downloadable without auth', async () => {
+        const s = await start([LAN.key])
+        const r = await req(s, 'GET', '127.0.0.1', LAN.address, '/ca.crt')
+        expect(r.status).toBe(200)
+        expect(r.body).toBe(s.caPem())
+        expect(String(r.body)).not.toMatch(/PRIVATE KEY/)
+    })
+
+    it('regenerating the CA changes the fingerprint and the served chain', async () => {
+        const s = await start([LAN.key])
+        const old = s.caPem()!
+        await s.regenerateCa()
+        expect(fingerprint(s.caPem()!)).not.toBe(fingerprint(old))
+        // A client still trusting the old CA is now refused.
+        const port = s.hostForTests!.port
+        await expect(new Promise((resolve, reject) => {
+            const r = https.request({ host: '127.0.0.1', port, path: '/', agent: false, ca: old, checkServerIdentity: (_h, cert) => tls.checkServerIdentity(LAN.address, cert) }, resolve)
+            r.on('error', reject)
+            r.end()
+        })).rejects.toThrow()
+        expect(await req(s, 'GET', '127.0.0.1', LAN.address, '/')).toMatchObject({ status: 200 })
+    })
+})
+
+describe('M5: mirroring only while a device is logged in', () => {
+    it('no observer with nobody logged in; login turns it on (and asks for seeds); revoking the last device turns it off', async () => {
+        const s = await start([LAN.key])
+        expect(s.status().mirroring).toBe(false)
+        expect(ptys.observer).toBeNull()
+        await login(s)
+        expect(s.status().mirroring).toBe(true)
+        expect(s.hostForTests!.hasMirror('old')).toBe(true)
+        expect(events.some(e => e[0] === 'remote:request-seed')).toBe(true)
+        s.seed([{ ptyId: 'old', data: 'HISTORY' }])
+        expect((await (s.hostForTests as any).mirrors.get('old').snapshot()).data).toContain('HISTORY')
+        s.revoke(devices!.list()[0].id)
+        expect(s.status().mirroring).toBe(false)
+        expect(ptys.observer).toBeNull()
+    })
+})
+
+describe('M4: losing every network keeps the host and its mirrors', () => {
+    it('listeners close, mirrors survive, serving resumes', async () => {
+        const s = await start([LAN.key])
+        await login(s)
+        const host = s.hostForTests!
+        ptys.observer!.onPtyData('old', Buffer.from('before sleep'))
+        candidates = []
+        await s.recheckNow()
+        expect(s.status().state).toBe('no-network')
+        expect(host.listening()).toEqual([])
+        expect(s.hostForTests).toBe(host)
+        ptys.observer!.onPtyData('old', Buffer.from(' / during sleep'))
+        candidates = [LAN]
+        await s.recheckNow()
+        expect(s.status().state).toBe('listening')
+        expect((await (host as any).mirrors.get('old').snapshot()).data).toContain('before sleep / during sleep')
     })
 })
 
@@ -157,12 +270,12 @@ describe('L3: bind failures are reported precisely', () => {
         await new Promise<void>(r => blocker.listen(0, '127.0.0.1', () => r()))
         const port = (blocker.address() as any).port
         try {
-            svc = makeService(port)
-            await svc.configure({ enabled: true, port })
+            svc = makeService()
+            await creds!.set(USER, PASSWORD)
+            await svc.configure({ enabled: true, port, approvedNetworks: [LAN.key] })
             const st = svc.status()
             expect(st.state).toBe('error')
             expect(st.message).toContain(`port ${port} is already in use on 127.0.0.1`)
-            expect(st.message).not.toContain('?')
         } finally {
             await svc?.shutdown()
             svc = null

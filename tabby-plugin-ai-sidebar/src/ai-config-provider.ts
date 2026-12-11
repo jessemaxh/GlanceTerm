@@ -99,6 +99,14 @@ export class AiSidebarConfigProvider extends ConfigProvider {
             // Empty = auto-detect `<name>.crt/.key` in ~/.glanceterm/remote-tls/.
             tlsCertPath: '',
             tlsKeyPath: '',
+            // Network keys (`tailscale`, `<iface>|<subnet>`) the owner approved;
+            // only these get a listener. `knownNetworks` = keys the owner has
+            // already been shown, so a network appearing later is flagged
+            // "new, not approved". Seeded with the recommended networks the
+            // first time remote access is enabled (`networksReviewed`).
+            approvedNetworks: [] as string[],
+            knownNetworks: [] as string[],
+            networksReviewed: false,
         },
     }
 

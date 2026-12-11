@@ -15,8 +15,9 @@ function ipv4Octets (addr: string): number[] | null {
     return o.every(n => n <= 255) ? o : null
 }
 
-/** True for an IPv4 address in Tailscale's CGNAT range 100.64.0.0/10. */
-export function isTailscaleIPv4 (addr: string): boolean {
+/** True for an IPv4 address in the shared CGNAT range 100.64.0.0/10. That
+ *  range alone does NOT mean Tailscale — carriers use it too. */
+export function isCgnatIPv4 (addr: string): boolean {
     const o = ipv4Octets(addr)
     return !!o && o[0] === 100 && o[1] >= 64 && o[1] <= 127
 }
@@ -30,36 +31,126 @@ export function isPrivateIPv4 (addr: string): boolean {
     return o[0] === 10 || o[0] === 172 && o[1] >= 16 && o[1] <= 31 || o[0] === 192 && o[1] === 168
 }
 
-export type AddressKind = 'lan' | 'tailscale'
+/**
+ * What a candidate network is, for labelling and for the default approval:
+ *   tailscale — confirmed by the Tailscale CLI/state (or a `tailscale*`
+ *               interface); traffic is WireGuard-encrypted end to end.
+ *   lan       — RFC 1918 on a physical Wi-Fi / Ethernet interface.
+ *   vpn       — utun/tun/tap/ppp/ipsec/wg (not Tailscale).
+ *   bridge    — bridge / vmnet / docker … (VMs, Internet Sharing).
+ *   cgnat     — 100.64/10 on an interface that is NOT Tailscale.
+ *   other     — anything else private.
+ */
+export type NetworkKind = 'tailscale' | 'lan' | 'vpn' | 'bridge' | 'cgnat' | 'other'
 
-export interface ServableAddress {
-    address: string
-    kind: AddressKind
-    /** Interface name (en0, utun4, bridge100 …), for display. */
+export interface NetworkCandidate {
+    /** Stable approval key: `tailscale`, or `<iface>|<subnet>`. */
+    key: string
+    kind: NetworkKind
     iface: string
+    address: string
+    /** e.g. 192.168.1.0/24 */
+    subnet: string
+    /** Human label, e.g. "Wi-Fi / Ethernet en0 192.168.1.0/24". */
+    label: string
+    /** Pre-ticked the first time remote access is enabled. */
+    recommended: boolean
 }
 
-/** 'tailscale' for 100.64/10, 'lan' for RFC 1918, null for anything else. */
-export function classifyAddress (addr: string): AddressKind | null {
-    if (isTailscaleIPv4(addr)) {
-        return 'tailscale'
-    }
-    if (isPrivateIPv4(addr)) {
-        return 'lan'
+// ─── tailscale CLI ────────────────────────────────────────────────────────
+// Used for the 30 s Tailscale check (`tailscale ip -4`, only while remote
+// access is on) and for `tailscale cert` (only on an explicit click).
+
+const TAILSCALE_CANDIDATES = [
+    '/Applications/Tailscale.app/Contents/MacOS/Tailscale',
+    '/opt/homebrew/bin/tailscale',
+    '/usr/local/bin/tailscale',
+    '/usr/bin/tailscale',
+    'tailscale',
+]
+
+function run (file: string, args: string[], timeoutMs: number): Promise<{ stdout: string, stderr: string }> {
+    return new Promise((resolve, reject) => {
+        execFile(file, args, { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 }, (err, stdout, stderr) => {
+            if (err) {
+                const e: any = err
+                e.stderr = String(stderr)
+                reject(e)
+                return
+            }
+            resolve({ stdout: String(stdout), stderr: String(stderr) })
+        })
+    })
+}
+
+async function probeTailscaleCli (): Promise<string | null> {
+    for (const c of TAILSCALE_CANDIDATES) {
+        if (c.includes('/') && !fs.existsSync(c)) {
+            continue
+        }
+        try {
+            await run(c, ['version'], 5000)
+            return c
+        } catch { /* try next */ }
     }
     return null
 }
 
+let cliCache: { path: string | null, at: number } | null = null
+
+async function findTailscaleCli (): Promise<string | null> {
+    // Re-probe at most every 10 minutes (Tailscale may be installed later).
+    if (cliCache && Date.now() - cliCache.at < 600_000) {
+        return cliCache.path
+    }
+    cliCache = { path: await probeTailscaleCli(), at: Date.now() }
+    return cliCache.path
+}
+
+
+function prefixFromNetmask (mask: string): number {
+    const o = ipv4Octets(mask)
+    return o ? o.reduce((n, b) => n + b.toString(2).split('').filter(c => c === '1').length, 0) : 32
+}
+
+export function subnetOf (address: string, prefix: number): string {
+    const o = ipv4Octets(address) ?? [0, 0, 0, 0]
+    const n = (o[0] << 24 >>> 0) + (o[1] << 16) + (o[2] << 8) + o[3]
+    const mask = prefix === 0 ? 0 : ~0 << 32 - prefix >>> 0
+    const net = (n & mask) >>> 0
+    return `${net >>> 24}.${net >>> 16 & 255}.${net >>> 8 & 255}.${net & 255}/${prefix}`
+}
+
+function ifaceClass (iface: string): 'physical' | 'vpn' | 'bridge' | 'tailscale' | 'other' {
+    const n = iface.toLowerCase()
+    if (n.startsWith('tailscale')) {
+        return 'tailscale'
+    }
+    if (/^(utun|tun|tap|ppp|ipsec|wg|gif|stf)\d*/.test(n)) {
+        return 'vpn'
+    }
+    if (/^(bridge|vmnet|vboxnet|docker|br-|virbr|veth|vnic|anpi|ap\d)/.test(n)) {
+        return 'bridge'
+    }
+    if (/^(en|eth|wlan|wl|wifi|wi-fi|ethernet)/.test(n)) {
+        return 'physical'
+    }
+    return 'other'
+}
+
 /**
- * Every address of this machine the remote host may listen on: private IPv4
- * only (RFC 1918 LAN + Tailscale's 100.64/10). Public, loopback and all IPv6
- * addresses are never served — see the PR for why IPv6 is left out (link-local
- * needs zone ids browsers can't put in a URL; ULA adds a second address family
- * to validate for little gain on a home LAN). One listener is bound per
- * returned address, never a wildcard.
+ * Candidate networks for remote access: every private IPv4 address of this
+ * machine (RFC 1918 or 100.64/10), never public, loopback or IPv6 — see the
+ * PR for why IPv6 is left out. `tailscaleIps` is what the Tailscale CLI
+ * reports for this machine (null = CLI unavailable). Only an address the CLI
+ * confirms — or one on a `tailscale*` interface — is labelled Tailscale; a
+ * 100.64/10 address anywhere else is carrier-grade NAT.
  */
-export function findServableAddresses (ifaces: Record<string, os.NetworkInterfaceInfo[] | undefined> = os.networkInterfaces()): ServableAddress[] {
-    const out: ServableAddress[] = []
+export function detectNetworks (
+    ifaces: Record<string, os.NetworkInterfaceInfo[] | undefined>,
+    tailscaleIps: Set<string> | null,
+): NetworkCandidate[] {
+    const out: NetworkCandidate[] = []
     const seen = new Set<string>()
     for (const [iface, list] of Object.entries(ifaces)) {
         for (const info of list ?? []) {
@@ -67,20 +158,86 @@ export function findServableAddresses (ifaces: Record<string, os.NetworkInterfac
             if (family !== 'IPv4' && family !== '4' || info.internal) {
                 continue
             }
-            const kind = classifyAddress(info.address)
-            if (!kind || seen.has(info.address)) {
+            const addr = info.address
+            if (!isPrivateIPv4(addr) && !isCgnatIPv4(addr) || seen.has(addr)) {
                 continue
             }
-            seen.add(info.address)
-            out.push({ address: info.address, kind, iface })
+            seen.add(addr)
+            const prefix = info.cidr ? Number(info.cidr.split('/')[1]) : prefixFromNetmask(info.netmask)
+            const subnet = subnetOf(addr, Number.isFinite(prefix) ? prefix : 32)
+            const cls = ifaceClass(iface)
+            const isTailscale = !!tailscaleIps?.has(addr) || cls === 'tailscale' && isCgnatIPv4(addr)
+            const kind: NetworkKind = isTailscale ? 'tailscale'
+                : isCgnatIPv4(addr) ? 'cgnat'
+                    : cls === 'physical' ? 'lan'
+                        : cls === 'vpn' || cls === 'tailscale' ? 'vpn'
+                            : cls === 'bridge' ? 'bridge' : 'other'
+            const labels: Record<NetworkKind, string> = {
+                tailscale: `Tailscale (${iface}) ${addr}`,
+                lan: `Wi-Fi / Ethernet ${iface} ${subnet}`,
+                vpn: `VPN interface ${iface} ${subnet} — not Tailscale`,
+                bridge: `Bridge / VM / Internet Sharing ${iface} ${subnet}`,
+                cgnat: `Carrier-grade NAT ${iface} ${subnet} — not Tailscale`,
+                other: `Other network ${iface} ${subnet}`,
+            }
+            out.push({
+                key: kind === 'tailscale' ? 'tailscale' : `${iface}|${subnet}`,
+                kind,
+                iface,
+                address: addr,
+                subnet,
+                label: labels[kind],
+                recommended: kind === 'tailscale' || kind === 'lan',
+            })
         }
     }
-    // Stable order: LAN first, then Tailscale; by address within a kind.
-    return out.sort((a, b) => a.kind.localeCompare(b.kind) || a.address.localeCompare(b.address, undefined, { numeric: true }))
+    const order: NetworkKind[] = ['lan', 'tailscale', 'vpn', 'bridge', 'cgnat', 'other']
+    return out.sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind) || a.address.localeCompare(b.address, undefined, { numeric: true }))
 }
 
-export function sameAddressSet (a: ServableAddress[], b: ServableAddress[]): boolean {
-    const key = (l: ServableAddress[]) => l.map(x => `${x.kind}:${x.address}`).sort().join(',')
+/** This machine's Tailscale IPv4 addresses from the CLI, or null if the CLI
+ *  isn't available / Tailscale isn't running. */
+export async function readTailscaleIps (): Promise<Set<string> | null> {
+    const cli = await findTailscaleCli()
+    if (!cli) {
+        return null
+    }
+    try {
+        const { stdout } = await run(cli, ['ip', '-4'], 5000)
+        const ips = stdout.split(/\s+/).filter(x => isCgnatIPv4(x))
+        return new Set(ips)
+    } catch {
+        return null
+    }
+}
+
+/** Detect candidates on this machine (os + Tailscale CLI). */
+export async function detectLocalNetworks (): Promise<NetworkCandidate[]> {
+    return detectNetworks(os.networkInterfaces(), await readTailscaleIps())
+}
+
+/** One listener per approved candidate. */
+export interface ServableAddress {
+    address: string
+    kind: 'lan' | 'tailscale'
+    iface: string
+    networkKey: string
+    label: string
+}
+
+export function servableFrom (candidates: NetworkCandidate[], approved: string[]): ServableAddress[] {
+    const ok = new Set(approved)
+    return candidates.filter(c => ok.has(c.key)).map(c => ({
+        address: c.address,
+        kind: c.kind === 'tailscale' ? 'tailscale' : 'lan',
+        iface: c.iface,
+        networkKey: c.key,
+        label: c.label,
+    }))
+}
+
+export function sameAddressSet (a: { address: string, kind: string }[], b: { address: string, kind: string }[]): boolean {
+    const key = (l: { address: string, kind: string }[]) => l.map(x => `${x.kind}:${x.address}`).sort().join(',')
     return key(a) === key(b)
 }
 
@@ -88,28 +245,32 @@ export function sameAddressSet (a: ServableAddress[], b: ServableAddress[]): boo
 export interface RemoteEndpoint {
     url: string
     kind: 'lan' | 'tailscale'
-    iface: string
-    secure: boolean
+    label: string
+    /** Tailnet (Let's Encrypt) certificate rather than the local CA. */
+    publicCert: boolean
 }
 
 /**
- * URLs for the served listeners. An HTTPS (tailnet-cert) listener is offered
- * only under the certificate's DNS name — its bare IP has no valid cert.
+ * URLs for the served listeners. Every listener is HTTPS. A listener using
+ * the tailnet certificate is offered under that certificate's DNS name (its
+ * bare IP isn't in that cert); all others by IP (the local CA's leaf has
+ * the IPs as SANs).
  */
-export function endpointsFor (listeners: ListenerInfo[], tls: TlsMaterial | null): RemoteEndpoint[] {
+export function endpointsFor (listeners: ListenerInfo[], tailnetTls: TlsMaterial | null): RemoteEndpoint[] {
     const out: RemoteEndpoint[] = []
     for (const l of listeners) {
         if (l.kind === 'loopback') {
             continue
         }
-        if (l.secure && tls) {
-            for (const n of tls.names.filter(x => !x.startsWith('*'))) {
-                out.push({ url: `https://${n}:${l.port}/`, kind: l.kind, iface: l.iface ?? '', secure: true })
+        const label = l.label ?? l.iface ?? ''
+        if (l.kind === 'tailscale' && tailnetTls) {
+            for (const n of tailnetTls.names.filter(x => !x.startsWith('*'))) {
+                out.push({ url: `https://${n}:${l.port}/`, kind: l.kind, label, publicCert: true })
             }
-            // The IP itself has no valid certificate name — not offered.
             continue
         }
-        out.push({ url: `http://${l.address}:${l.port}/`, kind: l.kind, iface: l.iface ?? '', secure: false })
+        const host = l.address.includes(':') ? `[${l.address}]` : l.address
+        out.push({ url: `${l.secure ? 'https' : 'http'}://${host}:${l.port}/`, kind: l.kind, label, publicCert: false })
     }
     return out
 }
@@ -196,43 +357,6 @@ export function loadTls (certPath: string, keyPath: string, dir = defaultTlsDir(
     } catch (e: any) {
         return { tls: null, problem: `Could not load certificate: ${e?.message ?? e}` }
     }
-}
-
-// ─── tailscale CLI (only on explicit user action) ─────────────────────────
-
-const TAILSCALE_CANDIDATES = [
-    '/Applications/Tailscale.app/Contents/MacOS/Tailscale',
-    '/opt/homebrew/bin/tailscale',
-    '/usr/local/bin/tailscale',
-    '/usr/bin/tailscale',
-    'tailscale',
-]
-
-function run (file: string, args: string[], timeoutMs: number): Promise<{ stdout: string, stderr: string }> {
-    return new Promise((resolve, reject) => {
-        execFile(file, args, { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 }, (err, stdout, stderr) => {
-            if (err) {
-                const e: any = err
-                e.stderr = String(stderr)
-                reject(e)
-                return
-            }
-            resolve({ stdout: String(stdout), stderr: String(stderr) })
-        })
-    })
-}
-
-async function findTailscaleCli (): Promise<string | null> {
-    for (const c of TAILSCALE_CANDIDATES) {
-        if (c.includes('/') && !fs.existsSync(c)) {
-            continue
-        }
-        try {
-            await run(c, ['version'], 5000)
-            return c
-        } catch { /* try next */ }
-    }
-    return null
 }
 
 /**

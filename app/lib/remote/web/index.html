@@ -13,20 +13,42 @@
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-<div id="pair" class="screen hidden">
-  <form id="pair-form" class="card" autocomplete="off">
+<div id="login" class="screen hidden">
+  <div class="login-wrap">
+  <form id="login-form" class="card" autocomplete="on">
     <h1>GlanceTerm</h1>
-    <p class="muted">Pair this browser with GlanceTerm on your Mac. On the Mac, open the AI sidebar's
-      gear menu → <b>Remote Access</b> → <b>Show pairing code</b>.</p>
-    <label>Pairing code
-      <input id="pair-code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" placeholder="123456" required autofocus>
+    <p class="muted">Log in with the username and password set on the Mac in the AI sidebar's gear menu →
+      <b>Remote Access</b>. This device then stays signed in for 30 days.</p>
+    <div id="transport-note" class="note hidden"></div>
+    <label>Username
+      <input id="login-user" autocomplete="username" maxlength="64" required autofocus>
+    </label>
+    <label>Password
+      <input id="login-pass" type="password" autocomplete="current-password" maxlength="1024" required>
     </label>
     <label>Name for this device
-      <input id="pair-name" maxlength="80" required>
+      <input id="login-name" maxlength="80" required>
     </label>
-    <button type="submit" id="pair-submit">Pair</button>
-    <p id="pair-error" class="error"></p>
+    <button type="submit" id="login-submit">Log in</button>
+    <p id="login-error" class="error"></p>
   </form>
+  <div class="card ca-help">
+    <h2>Seeing a certificate warning?</h2>
+    <p class="muted">This Mac secures the connection with its own certificate authority. Install it once on
+      this device so the browser trusts it — <b>don't click through the warning</b>.</p>
+    <ol>
+      <li><a href="/ca.crt" download="GlanceTerm-Local-CA.crt">Download the GlanceTerm CA</a>.</li>
+      <li>Compare its SHA-256 fingerprint with the one shown on the Mac (Remote Access settings). macOS:
+        open <b>Keychain Access</b>, drag the file into the <b>login</b> keychain, double-click
+        “GlanceTerm Local CA”, and check the SHA-256 fingerprint under <i>Details</i>.</li>
+      <li>Only if they match: expand <b>Trust</b>, set “When using this certificate” to
+        <b>Always Trust</b>, close the window and enter your Mac password.</li>
+      <li>Quit and reopen the browser, then open this page again.</li>
+    </ol>
+    <p class="muted small">The CA can only vouch for private-network IP addresses (it is name-constrained), so
+      it can't be used to impersonate other websites.</p>
+  </div>
+  </div>
 </div>
 
 <div id="main" class="screen hidden">
@@ -36,7 +58,7 @@
       <span id="conn" class="conn" title="Connection"></span>
       <span class="spacer"></span>
       <button id="btn-notify" class="icon-btn" title="Notifications">🔔</button>
-      <button id="btn-devices" class="icon-btn" title="Paired devices">⚙</button>
+      <button id="btn-devices" class="icon-btn" title="Signed-in devices">⚙</button>
     </header>
     <div id="notify-hint" class="hint hidden"></div>
     <ul id="tabs"></ul>
@@ -55,7 +77,7 @@
 
 <div id="devices" class="modal hidden">
   <div class="card">
-    <h2>Paired devices</h2>
+    <h2>Signed-in devices</h2>
     <ul id="device-list"></ul>
     <div class="row">
       <button id="btn-forget" class="danger">Forget this device</button>
