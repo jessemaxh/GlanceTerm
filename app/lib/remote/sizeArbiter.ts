@@ -36,7 +36,7 @@ function sane (n: unknown, fallback: number): number {
 export class SizeArbiter {
     private entries = new Map<string, Entry>()
 
-    constructor (private apply: (id: string, size: Size) => void) { }
+    constructor (private apply: (id: string, size: Size, mini: Size) => void) { }
 
     /** Start tracking a PTY whose CURRENT actual size is `cols × rows`
      *  (spawn size, or the last size the mini applied). No resize happens. */
@@ -122,7 +122,7 @@ export class SizeArbiter {
     releaseAll (): void {
         for (const [id, e] of this.entries) {
             if (!e.applied || e.applied.cols !== e.mini.cols || e.applied.rows !== e.mini.rows) {
-                this.apply(id, { ...e.mini })
+                this.apply(id, { ...e.mini }, { ...e.mini })
             }
         }
         this.entries.clear()
@@ -138,6 +138,6 @@ export class SizeArbiter {
             return
         }
         e.applied = eff
-        this.apply(id, { ...eff })
+        this.apply(id, { ...eff }, { ...e.mini })
     }
 }

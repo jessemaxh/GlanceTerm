@@ -7,7 +7,8 @@ import * as path from 'path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { WebSocket } from 'ws'
 
-import { RemoteHost, PtyBackend } from '../remoteHost'
+import { RemoteHost, PtyBackend, PAIR_FAILED, requestPath } from '../remoteHost'
+import * as net from 'net'
 import { DeviceStore, FailureLimiter, PairingManager } from '../pairing'
 import { RemoteTab } from '../protocol'
 import { loadTls } from '../network'
@@ -197,10 +198,11 @@ describe('HTTP auth', () => {
     it('rate-limits an address after repeated auth failures', async () => {
         await ctx.host.stop()
         ctx = await makeHost(new FailureLimiter(3, 60_000, 60_000))
+        const bad = { Authorization: 'Bearer wrong-wrong-wrong-wrong-wrong' }
         for (let i = 0; i < 3; i++) {
-            expect((await request('GET', `${ctx.base}/api/session`)).status).toBe(401)
+            expect((await request('GET', `${ctx.base}/api/session`, { headers: bad })).status).toBe(401)
         }
-        expect((await request('GET', `${ctx.base}/api/session`)).status).toBe(429)
+        expect((await request('GET', `${ctx.base}/api/session`, { headers: bad })).status).toBe(429)
         const token = await (async () => {
             const { code } = ctx.pairing.generate()
             return (await request('POST', `${ctx.base}/api/pair`, { body: { code } })).status
@@ -520,6 +522,173 @@ describe('tailnet certificate', () => {
         } finally {
             await host.stop()
             fs.rmSync(tlsDir, { recursive: true, force: true })
+            ctx = await makeHost()
+        }
+    })
+})
+
+/** Send raw bytes on a new TCP connection; resolve when the server closes it. */
+function rawRequest (port: number, text: string, timeoutMs = 2000): Promise<string> {
+    return new Promise((resolve, reject) => {
+        const sock = net.connect(port, '127.0.0.1')
+        let out = ''
+        const t = setTimeout(() => {
+            sock.destroy()
+            reject(new Error('server did not close the socket'))
+        }, timeoutMs)
+        sock.on('data', d => { out += d.toString() })
+        sock.on('error', () => { /* reset is fine */ })
+        sock.on('close', () => {
+            clearTimeout(t)
+            resolve(out)
+        })
+        sock.write(text)
+    })
+}
+
+describe('H1: malformed upgrade requests', () => {
+    it('requestPath never throws', () => {
+        expect(requestPath('/ws')).toBe('/ws')
+        expect(requestPath('/ws?x=1#y')).toBe('/ws')
+        expect(requestPath('//%')).toBe('//%')
+        expect(requestPath('http://evil/ws')).toBe('')
+        expect(requestPath('*')).toBe('')
+        expect(requestPath(undefined)).toBe('')
+    })
+
+    it('`//%`, `//[` and `//:99999` upgrade targets close the socket without an uncaught exception, and stop() still completes', async () => {
+        const errors: unknown[] = []
+        const onErr = (e: unknown) => errors.push(e)
+        process.on('uncaughtException', onErr)
+        try {
+            const port = ctx.host.port
+            for (const target of ['//%', '//[', '//:99999', '/%%', 'http://[/']) {
+                await rawRequest(port, `GET ${target} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`)
+                await rawRequest(port, `GET ${target} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n`)
+            }
+            // A raw socket that never finishes its request must not block stop().
+            const idle = net.connect(port, '127.0.0.1')
+            idle.on('error', () => { /* destroyed by stop */ })
+            await new Promise(r => idle.once('connect', r))
+            idle.write('GET /ws HTTP/1.1\r\nHost: x\r\n')
+            await tick(50)
+            const stopped = await Promise.race([ctx.host.stop().then(() => true), new Promise(r => setTimeout(() => r(false), 3000))])
+            expect(stopped).toBe(true)
+            expect(errors).toEqual([])
+        } finally {
+            process.off('uncaughtException', onErr)
+            ctx = await makeHost()
+        }
+    })
+
+    it('a valid WebSocket is cut by stop() and stop() resolves', async () => {
+        const token = await pair(ctx)
+        const c = connect(ctx, token)
+        await c.opened()
+        const closed = c.closed()
+        const stopped = await Promise.race([ctx.host.stop().then(() => true), new Promise(r => setTimeout(() => r(false), 3000))])
+        expect(stopped).toBe(true)
+        expect(await closed).toBeGreaterThan(0)
+        ctx = await makeHost()
+    })
+})
+
+describe('H4: a blocked address cannot lock out a valid device', () => {
+    beforeEach(async () => {
+        await ctx.host.stop()
+        ctx = await makeHost(new FailureLimiter(3, 60_000, 60_000))
+    })
+
+    it('tokenless requests (e.g. <img src=/api/x>) are never counted', async () => {
+        for (let i = 0; i < 10; i++) {
+            expect((await request('GET', `${ctx.base}/api/x`)).status).toBe(401)
+        }
+        const token = await pair(ctx)
+        expect((await request('GET', `${ctx.base}/api/session`, { headers: { Authorization: `Bearer ${token}` } })).status).toBe(200)
+    })
+
+    it('a valid token works over HTTP and WS even while the address is blocked', async () => {
+        const token = await pair(ctx)
+        const bad = { Authorization: 'Bearer wrong-wrong-wrong-wrong-wrong' }
+        for (let i = 0; i < 4; i++) {
+            await request('GET', `${ctx.base}/api/session`, { headers: bad })
+        }
+        expect((await request('GET', `${ctx.base}/api/session`, { headers: bad })).status).toBe(429)
+        expect((await request('GET', `${ctx.base}/api/session`, { headers: { Authorization: `Bearer ${token}` } })).status).toBe(200)
+        const c = connect(ctx, token)
+        await c.opened()
+        c.ws.close()
+        // A wrong WS token from the blocked address is refused with 429.
+        expect(await connect(ctx, 'y'.repeat(43)).rejected()).toBe(429)
+    })
+
+    it('Sec-Fetch-Site: cross-site is refused and not counted', async () => {
+        const token = await pair(ctx)
+        for (let i = 0; i < 5; i++) {
+            const r = await request('GET', `${ctx.base}/api/session`, { headers: { 'Sec-Fetch-Site': 'cross-site', Authorization: 'Bearer wrong-wrong-wrong-wrong-wrong' } })
+            expect(r.status).toBe(403)
+        }
+        const same = await request('GET', `${ctx.base}/api/session`, { headers: { 'Sec-Fetch-Site': 'same-origin', Authorization: `Bearer ${token}` } })
+        expect(same.status).toBe(200)
+        expect((await request('GET', `${ctx.base}/api/session`, { headers: { 'Sec-Fetch-Site': 'same-site', Authorization: `Bearer ${token}` } })).status).toBe(403)
+    })
+})
+
+describe('M2: pairing answers are uniform', () => {
+    it('no code / wrong code / locked all return the same 401 body; a new code on the Mac unlocks', async () => {
+        await ctx.host.stop()
+        ctx = await makeHost(new FailureLimiter(100, 60_000, 60_000))
+        const post = (code: string) => request('POST', `${ctx.base}/api/pair`, { body: { code } })
+        const none = await post('123456')
+        const { code } = ctx.pairing.generate()
+        const wrong = code === '000000' ? '111111' : '000000'
+        const invalid = await post(wrong)
+        for (let i = 0; i < 4; i++) {
+            await post(wrong)
+        }
+        const locked = await post(code)
+        for (const r of [none, invalid, locked]) {
+            expect(r.status).toBe(401)
+            expect(r.body).toEqual({ error: PAIR_FAILED })
+        }
+        const fresh = ctx.pairing.generate()
+        expect((await post(fresh.code)).status).toBe(200)
+    })
+})
+
+describe('M3: effective size is reported for the Mac renderer', () => {
+    it('onEffectiveSize gets the cap while a browser is smaller, then null', async () => {
+        await ctx.host.stop()
+        const caps: [string, unknown][] = []
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gt-remote-cap-'))
+        const backend = new FakeBackend()
+        backend.live.add('p1')
+        const devices = new DeviceStore(path.join(dir, 'd.json'))
+        const pairing = new PairingManager()
+        const host = new RemoteHost({
+            backend, devices, pairing, assets: {}, addresses: [{ address: '127.0.0.1', kind: 'loopback' }], port: 0,
+            onEffectiveSize: (id, size) => caps.push([id, size]),
+        })
+        await host.start()
+        try {
+            ctx = { host, backend, devices, pairing, base: `http://127.0.0.1:${host.port}`, origin: `http://127.0.0.1:${host.port}`, dir }
+            host.reportMiniSize('p1', 200, 50)
+            caps.length = 0
+            const token = await pair(ctx)
+            const c = connect(ctx, token)
+            await c.opened()
+            await c.nextOf('hello')
+            c.send({ t: 'visible', visible: true })
+            c.send({ t: 'open', pty: 'p1', cols: 100, rows: 30 })
+            await c.nextOf('snapshot')
+            expect(caps).toEqual([['p1', { cols: 100, rows: 30 }]])
+            c.send({ t: 'visible', visible: false })
+            await tick()
+            expect(caps[caps.length - 1]).toEqual(['p1', null])
+            c.ws.close()
+        } finally {
+            await host.stop()
+            fs.rmSync(dir, { recursive: true, force: true })
             ctx = await makeHost()
         }
     })

@@ -58,13 +58,14 @@ export class PairingManager {
         this.lockoutMs = opts.lockoutMs ?? 5 * 60_000
     }
 
-    /** Issue a fresh code (replacing any previous one). Allowed during a
-     *  lockout — the person at the mini is trusted — but attempts are still
-     *  refused until the lockout expires. */
+    /** Issue a fresh code (replacing any previous one). The person at the
+     *  Mac is trusted, so this also clears a lockout — otherwise a guesser on
+     *  the network could keep pairing locked forever. */
     generate (): PairingCode {
         const code = crypto.randomInt(0, 1_000_000).toString().padStart(6, '0')
         this.active = { code, expiresAt: this.now() + this.ttlMs }
         this.failures = 0
+        this.lockedUntil = 0
         return { ...this.active }
     }
 

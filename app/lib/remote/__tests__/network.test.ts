@@ -1,7 +1,10 @@
+import * as fs from 'fs'
 import * as os from 'os'
+import * as path from 'path'
+import { execFileSync } from 'child_process'
 import { describe, expect, it } from 'vitest'
 
-import { classifyAddress, endpointsFor, findServableAddresses, isPrivateIPv4, isTailscaleIPv4, sameAddressSet, TlsMaterial } from '../network'
+import { classifyAddress, endpointsFor, findServableAddresses, isPrivateIPv4, isTailscaleIPv4, loadTls, sameAddressSet, TlsMaterial } from '../network'
 
 function v4 (address: string, internal = false): os.NetworkInterfaceInfo {
     return { address, family: 'IPv4', internal, netmask: '255.255.255.0', mac: '00:00:00:00:00:00', cidr: null }
@@ -87,5 +90,32 @@ describe('endpointsFor', () => {
             { url: 'http://192.168.1.20:7681/', kind: 'lan', iface: 'en0', secure: false },
             { url: 'https://mini.tail1234.ts.net:7681/', kind: 'tailscale', iface: 'utun4', secure: true },
         ])
+    })
+})
+
+describe('L3: loadTls', () => {
+    it('reports a certificate / key mismatch instead of failing later', (t) => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gt-tls-'))
+        try {
+            const mk = (name: string) => execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2',
+                '-subj', `/CN=${name}`, '-addext', `subjectAltName=DNS:${name}`,
+                '-keyout', path.join(dir, `${name}.key`), '-out', path.join(dir, `${name}.crt`)], { stdio: 'ignore' })
+            try {
+                mk('a.ts.net')
+                mk('b.ts.net')
+            } catch {
+                t.skip()
+                return
+            }
+            const ok = loadTls(path.join(dir, 'a.ts.net.crt'), path.join(dir, 'a.ts.net.key'))
+            expect(ok.problem).toBeNull()
+            const bad = loadTls(path.join(dir, 'a.ts.net.crt'), path.join(dir, 'b.ts.net.key'))
+            expect(bad.tls).toBeNull()
+            expect(bad.problem).toMatch(/do not match/)
+            fs.writeFileSync(path.join(dir, 'junk.key'), 'not a key')
+            expect(loadTls(path.join(dir, 'a.ts.net.crt'), path.join(dir, 'junk.key')).problem).toMatch(/not a readable private key/)
+        } finally {
+            fs.rmSync(dir, { recursive: true, force: true })
+        }
     })
 })

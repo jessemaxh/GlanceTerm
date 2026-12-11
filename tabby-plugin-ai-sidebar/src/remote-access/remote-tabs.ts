@@ -70,3 +70,59 @@ export function toRemoteTabs (
         }
     })
 }
+
+interface RemoteCapableFrontend {
+    setGridCap?: (cap: { cols: number, rows: number } | null) => void
+    serializeForRemote?: () => string
+}
+
+function frontendOf (innerTab: unknown): RemoteCapableFrontend | null {
+    const f = (innerTab as { frontend?: RemoteCapableFrontend } | null)?.frontend
+    return f && typeof f === 'object' ? f : null
+}
+
+/**
+ * Main told us the PTY's actual size (smallest visible viewer) — or null
+ * when it is back to this view's own size. Draw the Mac's grid at that size
+ * so the shell's line wrapping matches (M3). Returns how many tabs it hit.
+ */
+export function applyGridCap (
+    innerTabs: unknown[],
+    ptyId: string,
+    cap: { cols: number, rows: number } | null,
+    getPtyId: (innerTab: unknown) => string | null = ptyIdOf,
+): number {
+    let n = 0
+    for (const t of innerTabs) {
+        if (getPtyId(t) !== ptyId) {
+            continue
+        }
+        const f = frontendOf(t)
+        if (typeof f?.setGridCap === 'function') {
+            try {
+                f.setGridCap(cap)
+                n++
+            } catch { /* frontend not attached yet */ }
+        }
+    }
+    return n
+}
+
+/** Serialized screens of every local tab, to seed main's mirrors. */
+export function collectSeeds (
+    innerTabs: unknown[],
+    getPtyId: (innerTab: unknown) => string | null = ptyIdOf,
+): { ptyId: string, data: string }[] {
+    const out: { ptyId: string, data: string }[] = []
+    for (const t of innerTabs) {
+        const ptyId = getPtyId(t)
+        const f = frontendOf(t)
+        if (!ptyId || typeof f?.serializeForRemote !== 'function') {
+            continue
+        }
+        try {
+            out.push({ ptyId, data: f.serializeForRemote() })
+        } catch { /* frontend not attached yet */ }
+    }
+    return out
+}

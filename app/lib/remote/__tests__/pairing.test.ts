@@ -52,6 +52,19 @@ describe('PairingManager', () => {
         expect(p.attempt(fresh.code)).toBe('ok')
     })
 
+    it('M2: generating a new code on the Mac clears a lockout', () => {
+        const c = clock()
+        const p = new PairingManager({ now: c.now })
+        p.generate()
+        for (let i = 0; i < 5; i++) {
+            p.attempt('abcdef')
+        }
+        expect(p.lockedUntilMs()).not.toBeNull()
+        const { code } = p.generate()
+        expect(p.lockedUntilMs()).toBeNull()
+        expect(p.attempt(code)).toBe('ok')
+    })
+
     it('a fresh code resets the wrong-try counter', () => {
         const p = new PairingManager()
         p.generate()

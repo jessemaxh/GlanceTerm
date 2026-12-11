@@ -4,7 +4,7 @@ import { ipcMain } from 'electron'
 import { Application } from './app'
 import { UTF8Splitter } from './utfSplitter'
 import { Subject, debounceTime } from 'rxjs'
-import { routeResize, PtyObserver } from './remote/resizeRouting'
+import { routeResize, safely, PtyObserver } from './remote/resizeRouting'
 
 class PTYDataQueue {
     private buffers: Buffer[] = []
@@ -106,12 +106,22 @@ export class PTY {
         for (const key of ['close', 'exit']) {
             (this.pty as any).on(key, (...eventArgs) => this.emit(key, ...eventArgs))
         }
-        this.pty.onExit(() => this.observer()?.onPtyExit(this.id))
+        this.pty.onExit(() => {
+            const obs = this.observer()
+            if (obs) {
+                safely(() => obs.onPtyExit(this.id))
+            }
+        })
 
         this.outputQueue = new PTYDataQueue(this.pty, data => {
             // Remote access (when on) mirrors the exact bytes the renderer
             // gets into its headless screen. Null observer = feature off.
-            this.observer()?.onPtyData(this.id, data)
+            // Wrapped: nothing in remote access may cost the user's own
+            // terminal a chunk.
+            const obs = this.observer()
+            if (obs) {
+                safely(() => obs.onPtyData(this.id, data))
+            }
             setImmediate(() => this.emit('data', data))
         })
 
@@ -212,7 +222,8 @@ export class PTYManager {
 
     /** Apply an actual size, bypassing the mini's report (remote arbitration). */
     applySize (id: string, columns: number, rows: number): void {
-        this.ptys[id]?.resize(columns, rows)
+        // node-pty can throw (EBADF) on a PTY that is exiting.
+        safely(() => this.ptys[id]?.resize(columns, rows))
     }
 
     init (app: Application): void {
@@ -221,7 +232,10 @@ export class PTYManager {
             event.returnValue = id
             const pty = new PTY(id, app, () => this.observer, ...options)
             this.ptys[id] = pty
-            this.observer?.onPtySpawn(id, pty.miniCols, pty.miniRows)
+            const obs = this.observer
+            if (obs) {
+                safely(() => obs.onPtySpawn(id, pty.miniCols, pty.miniRows))
+            }
         })
 
         ipcMain.on('pty:exists', (event, id) => {

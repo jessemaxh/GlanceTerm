@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { ptyIdOf, toRemoteTabs, TabStateLike } from '../remote-access/remote-tabs'
+import { applyGridCap, collectSeeds, ptyIdOf, toRemoteTabs, TabStateLike } from '../remote-access/remote-tabs'
 
 function state (over: Partial<TabStateLike> = {}): TabStateLike {
     return {
@@ -45,5 +45,32 @@ describe('ptyIdOf', () => {
         expect(ptyIdOf({})).toBeNull()
         expect(ptyIdOf(null)).toBeNull()
         expect(ptyIdOf({ session: { getID: () => { throw new Error('x') } } })).toBeNull()
+    })
+})
+
+describe('applyGridCap (M3)', () => {
+    it('caps the frontend of the tab owning that PTY, and clears with null', () => {
+        const calls: unknown[] = []
+        const mine = { session: { getID: () => 'p1' }, frontend: { setGridCap: (c: unknown) => calls.push(c) } }
+        const other = { session: { getID: () => 'p2' }, frontend: { setGridCap: () => calls.push('WRONG') } }
+        const ssh = { frontend: { setGridCap: () => calls.push('WRONG') } }
+        expect(applyGridCap([mine, other, ssh], 'p1', { cols: 80, rows: 24 })).toBe(1)
+        expect(applyGridCap([mine, other, ssh], 'p1', null)).toBe(1)
+        expect(calls).toEqual([{ cols: 80, rows: 24 }, null])
+    })
+
+    it('tolerates frontends without the method or that throw', () => {
+        const noMethod = { session: { getID: () => 'p1' }, frontend: {} }
+        const throws = { session: { getID: () => 'p1' }, frontend: { setGridCap: () => { throw new Error('detached') } } }
+        expect(applyGridCap([noMethod, throws], 'p1', null)).toBe(0)
+    })
+})
+
+describe('collectSeeds (M4/M5)', () => {
+    it('serializes every local tab with a frontend', () => {
+        const a = { session: { getID: () => 'p1' }, frontend: { serializeForRemote: () => 'screen-1' } }
+        const b = { session: { getID: () => 'p2' }, frontend: { serializeForRemote: () => { throw new Error('x') } } }
+        const ssh = { frontend: { serializeForRemote: () => 'nope' } }
+        expect(collectSeeds([a, b, ssh])).toEqual([{ ptyId: 'p1', data: 'screen-1' }])
     })
 })

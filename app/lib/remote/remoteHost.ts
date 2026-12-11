@@ -48,6 +48,19 @@ export interface RemoteHostOptions {
     mirror?: MirrorOptions
     /** Something user-visible changed (clients, devices) — refresh settings. */
     onChange?: () => void
+    /** The size the arbiter applied to a PTY, or null once it is back at the
+     *  Mac's own size. Lets the Mac's renderer draw at the same grid (M3). */
+    onEffectiveSize?: (id: string, size: { cols: number, rows: number } | null) => void
+}
+
+/** Request path without query/fragment, parsed without `new URL` (which
+ *  throws on inputs like `//%`). Non-origin-form targets → ''. */
+export function requestPath (url: string | undefined): string {
+    if (typeof url !== 'string' || !url.startsWith('/')) {
+        return ''
+    }
+    const end = url.search(/[?#]/)
+    return end === -1 ? url : url.slice(0, end)
 }
 
 export interface ListenAddress {
@@ -63,6 +76,10 @@ export interface ListenerInfo extends ListenAddress {
 
 interface Listener extends ListenerInfo {
     server: http.Server | https.Server
+    /** Every raw TCP socket, including ones handed off by an upgrade —
+     *  `closeAllConnections` doesn't cover those, and an open one would keep
+     *  `server.close()` from ever completing. */
+    sockets: Set<import('net').Socket>
 }
 
 export interface ConnectedClient {
@@ -93,6 +110,12 @@ const AUTH_PREFIX = 'auth.'
 const MAX_INPUT = 64 * 1024
 const MAX_BUFFERED = 8 * 1024 * 1024
 const MAX_BODY = 4 * 1024
+export const PAIR_FAILED = 'Wrong or expired code — check the code shown on the Mac and try again'
+
+function bearerToken (req: http.IncomingMessage): string | null {
+    const m = /^Bearer\s+(\S+)$/i.exec(String(req.headers.authorization ?? ''))
+    return m ? m[1] : null
+}
 
 export class RemoteHost {
     private listeners = new Map<string, Listener>()
@@ -109,7 +132,7 @@ export class RemoteHost {
 
     constructor (private opts: RemoteHostOptions) {
         this.limiter = opts.limiter ?? new FailureLimiter()
-        this.arbiter = new SizeArbiter((id, size) => this.applySize(id, size.cols, size.rows))
+        this.arbiter = new SizeArbiter((id, size, mini) => this.applySize(id, size.cols, size.rows, mini))
     }
 
     get port (): number {
@@ -122,12 +145,18 @@ export class RemoteHost {
     }
 
     listening (): ListenerInfo[] {
-        return [...this.listeners.values()].map(({ server: _s, ...info }) => info)
+        return [...this.listeners.values()].map(({ server: _s, sockets: _k, ...info }) => info)
     }
 
     // ─── lifecycle ────────────────────────────────────────────────────────
 
-    async start (): Promise<void> {
+    /**
+     * Start the host. Listener failures (no address right now, port taken)
+     * are returned, not thrown: the host — and with it the PTY mirrors —
+     * stays alive and `setAddresses` is retried later, so a Wi-Fi drop never
+     * throws away screen state (M4).
+     */
+    async start (): Promise<{ address: string, error: Error }[]> {
         this.running = true
         this.wss = new WebSocketServer({
             noServer: true,
@@ -135,11 +164,7 @@ export class RemoteHost {
             handleProtocols: (protocols: Set<string>) => protocols.has(SUBPROTOCOL) ? SUBPROTOCOL : false,
         })
         this.pingTimer = setInterval(() => this.pingAll(), 20_000)
-        const failed = await this.setAddresses(this.opts.addresses)
-        if (!this.listeners.size) {
-            await this.stop()
-            throw failed[0]?.error ?? new Error('No address to listen on')
-        }
+        return this.setAddresses(this.opts.addresses)
     }
 
     /**
@@ -179,21 +204,43 @@ export class RemoteHost {
                 res.destroy()
                 return
             }
-            this.handleRequest(listener, req, res).catch(() => {
-                if (!res.headersSent) {
-                    this.json(res, 500, { error: 'internal error' })
+            const fail = () => {
+                try {
+                    if (!res.headersSent) {
+                        this.json(res, 500, { error: 'internal error' })
+                    } else {
+                        res.destroy()
+                    }
+                } catch {
+                    res.destroy()
                 }
-            })
+            }
+            try {
+                this.handleRequest(listener, req, res).catch(fail)
+            } catch {
+                fail()
+            }
         }
         const server = secure
             ? https.createServer({ cert: this.opts.tls!.cert, key: this.opts.tls!.key }, handler)
             : http.createServer(handler)
         server.headersTimeout = 15_000
         server.requestTimeout = 30_000
-        server.on('upgrade', (req, socket, head) => {
-            if (listener) {
+        const sockets = new Set<import('net').Socket>()
+        server.on('connection', (sock: import('net').Socket) => {
+            sockets.add(sock)
+            sock.once('close', () => sockets.delete(sock))
+        })
+        server.on('clientError', (_err, sock) => sock.destroy())
+        server.on('upgrade', (req, socket: Duplex, head) => {
+            // A raw socket no longer has the HTTP server's error handler.
+            socket.on('error', () => socket.destroy())
+            try {
+                if (!listener) {
+                    throw new Error('listener not ready')
+                }
                 this.handleUpgrade(listener, req, socket, head)
-            } else {
+            } catch {
                 socket.destroy()
             }
         })
@@ -208,7 +255,7 @@ export class RemoteHost {
                 const addr = server.address()
                 const bound = typeof addr === 'object' && addr ? addr.port : port
                 this.boundPort ||= bound
-                listener = { ...a, port: bound, secure, server }
+                listener = { ...a, port: bound, secure, server, sockets }
                 this.listeners.set(a.address, listener)
                 resolve()
             })
@@ -229,6 +276,10 @@ export class RemoteHost {
         await new Promise<void>(resolve => {
             l.server.close(() => resolve())
             ;(l.server as any).closeAllConnections?.()
+            for (const sock of l.sockets) {
+                sock.destroy()
+            }
+            l.sockets.clear()
         })
     }
 
@@ -244,12 +295,7 @@ export class RemoteHost {
             } catch { /* ignore */ }
         }
         this.clients.clear()
-        // Every PTY back to the mini's own size.
-        this.arbiter.releaseAll()
-        for (const m of this.mirrors.values()) {
-            m.dispose()
-        }
-        this.mirrors.clear()
+        this.stopMirroring()
         this.running = false
         this.wss?.close()
         this.wss = null
@@ -260,12 +306,50 @@ export class RemoteHost {
 
     // ─── PTY side (called by PTYManager) ─────────────────────────────────
 
-    /** A PTY exists with this actual size. Creates its mirror. */
-    trackPty (id: string, cols: number, rows: number): void {
+    /**
+     * A PTY exists with this actual size. Creates its mirror. `cold` = the
+     * PTY already had output before mirroring started, so the mirror is
+     * empty until the renderer seeds it with its own screen (`seedPty`).
+     */
+    trackPty (id: string, cols: number, rows: number, cold = false): void {
         if (!this.mirrors.has(id)) {
-            this.mirrors.set(id, new PtyMirror(cols, rows, this.opts.mirror))
+            this.mirrors.set(id, new PtyMirror(cols, rows, { ...this.opts.mirror, cold }))
         }
         this.arbiter.track(id, cols, rows)
+    }
+
+    /** Replace a cold mirror's screen with the Mac renderer's serialized
+     *  buffer. No-op for a mirror that was there from the PTY's start. */
+    seedPty (id: string, data: string): boolean {
+        const m = this.mirrors.get(id)
+        const ev = m && typeof data === 'string' ? m.seed(data) : null
+        if (ev) {
+            this.fanOut(id, ev)
+        }
+        return !!ev
+    }
+
+    hasMirror (id: string): boolean {
+        return this.mirrors.has(id)
+    }
+
+    /** Drop all mirrors and give every PTY back its Mac size. Used when the
+     *  last device is revoked (nothing to serve) and on stop. */
+    stopMirroring (): void {
+        for (const c of this.clients.values()) {
+            if (c.pty) {
+                this.send(c, { t: 'exit', pty: c.pty })
+                c.pty = null
+                c.live = false
+                c.openGen++
+            }
+        }
+        // Every PTY back to the mini's own size.
+        this.arbiter.releaseAll()
+        for (const m of this.mirrors.values()) {
+            m.dispose()
+        }
+        this.mirrors.clear()
     }
 
     onPtyData (id: string, data: Buffer | string): void {
@@ -306,8 +390,13 @@ export class RemoteHost {
         return this.arbiter.effective(id)
     }
 
-    private applySize (id: string, cols: number, rows: number): void {
-        this.opts.backend.resize(id, cols, rows)
+    private applySize (id: string, cols: number, rows: number, mini: { cols: number, rows: number }): void {
+        try {
+            this.opts.backend.resize(id, cols, rows)
+        } catch { /* PTY exiting — the size no longer matters */ }
+        try {
+            this.opts.onEffectiveSize?.(id, cols === mini.cols && rows === mini.rows ? null : { cols, rows })
+        } catch { /* never let the renderer notification break arbitration */ }
         const ev = this.mirrors.get(id)?.resize(cols, rows)
         if (ev) {
             this.fanOut(id, ev)
@@ -479,20 +568,13 @@ export class RemoteHost {
         })
     }
 
-    private authenticate (req: http.IncomingMessage): PublicDevice | null {
-        const h = req.headers.authorization ?? ''
-        const m = /^Bearer\s+(\S+)$/i.exec(h)
-        return m ? this.opts.devices.verify(m[1]) : null
-    }
-
     private async handleRequest (l: Listener, req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
         if (!this.hostAllowed(l, req.headers.host)) {
             res.writeHead(421, { 'Content-Type': 'text/plain' })
             res.end('Misdirected request')
             return
         }
-        const url = new URL(req.url ?? '/', 'http://local')
-        const pathname = url.pathname
+        const pathname = requestPath(req.url)
 
         if (!pathname.startsWith('/api/')) {
             if (req.method !== 'GET' && req.method !== 'HEAD') {
@@ -516,17 +598,24 @@ export class RemoteHost {
         }
 
         const ip = this.ipOf(req)
-        if (this.limiter.isBlocked(ip)) {
-            this.json(res, 429, { error: 'Too many failed attempts — try again in a minute' }, req)
+        // Cross-site requests are never legitimate here, and must not be
+        // able to cost the real device anything (no limiter accounting): a
+        // hostile page in the paired browser could otherwise lock it out.
+        const site = String(req.headers['sec-fetch-site'] ?? '')
+        if (site && site !== 'same-origin' && site !== 'none') {
+            this.json(res, 403, { error: 'Cross-site request refused' }, req)
             return
         }
-        // Cross-site requests are never legitimate here.
         if (!this.originOk(l, req, false)) {
             this.json(res, 403, { error: 'Bad origin' }, req)
             return
         }
 
         if (pathname === '/api/pair' && req.method === 'POST') {
+            if (this.limiter.isBlocked(ip)) {
+                this.json(res, 429, { error: 'Too many failed attempts — try again in a minute' }, req)
+                return
+            }
             const body: any = await this.readBody(req).catch(() => null)
             if (body === null) {
                 this.json(res, 413, { error: 'Request too large' }, req)
@@ -542,19 +631,25 @@ export class RemoteHost {
             }
             this.limiter.fail(ip)
             this.opts.onChange?.()
-            const message = {
-                invalid: 'Wrong code',
-                expired: 'Code expired — generate a new one on the Mac',
-                none: 'No pairing code is active — generate one in GlanceTerm settings',
-                locked: 'Too many wrong codes — pairing is locked for a few minutes',
-            }[result]
-            this.json(res, result === 'locked' ? 423 : 401, { error: message }, req)
+            // One uniform answer for none / invalid / expired / locked, so a
+            // guesser can't tell when a code is active (M2).
+            this.json(res, 401, { error: PAIR_FAILED }, req)
             return
         }
 
-        const device = this.authenticate(req)
+        // A valid token always works, even from a rate-limited address; only
+        // a token that was actually presented and is wrong counts as a
+        // failure (H4). No token at all is just "not paired".
+        const token = bearerToken(req)
+        const device = token ? this.opts.devices.verify(token) : null
         if (!device) {
-            this.limiter.fail(ip)
+            if (token) {
+                if (this.limiter.isBlocked(ip)) {
+                    this.json(res, 429, { error: 'Too many failed attempts — try again in a minute' }, req)
+                    return
+                }
+                this.limiter.fail(ip)
+            }
             this.json(res, 401, { error: 'Not paired' }, req)
             return
         }
@@ -586,8 +681,7 @@ export class RemoteHost {
             } catch { /* ignore */ }
             socket.destroy()
         }
-        const url = new URL(req.url ?? '/', 'http://local')
-        if (url.pathname !== '/ws' || !this.wss) {
+        if (requestPath(req.url) !== '/ws' || !this.wss) {
             reject(404, 'Not Found')
             return
         }
@@ -600,18 +694,22 @@ export class RemoteHost {
             return
         }
         const ip = this.ipOf(req)
-        if (this.limiter.isBlocked(ip)) {
-            reject(429, 'Too Many Requests')
-            return
-        }
         // Browsers can't set headers on a WebSocket, so the device token
         // rides in Sec-WebSocket-Protocol as `auth.<token>` next to the real
-        // subprotocol, and is verified BEFORE the upgrade completes.
+        // subprotocol, and is verified BEFORE the upgrade completes — and
+        // before the limiter, so a blocked address can't lock out a valid
+        // device (H4).
         const protos = String(req.headers['sec-websocket-protocol'] ?? '').split(',').map(s => s.trim())
         const token = protos.find(p => p.startsWith(AUTH_PREFIX))?.slice(AUTH_PREFIX.length)
-        const device = protos.includes(SUBPROTOCOL) ? this.opts.devices.verify(token) : null
+        const device = token && protos.includes(SUBPROTOCOL) ? this.opts.devices.verify(token) : null
         if (!device) {
-            this.limiter.fail(ip)
+            if (token) {
+                if (this.limiter.isBlocked(ip)) {
+                    reject(429, 'Too Many Requests')
+                    return
+                }
+                this.limiter.fail(ip)
+            }
             reject(401, 'Unauthorized')
             return
         }
@@ -650,7 +748,12 @@ export class RemoteHost {
                 return
             }
             client.alive = true
-            this.handleMessage(client, msg)
+            try {
+                this.handleMessage(client, msg)
+            } catch {
+                // A malformed message must never become an uncaught
+                // exception in the main process.
+            }
         })
         ws.on('close', () => this.dropClient(client))
         ws.on('error', () => this.dropClient(client))
@@ -700,7 +803,9 @@ export class RemoteHost {
                 this.opts.onChange?.()
                 return
             case 'open':
-                void this.open(c, msg)
+                this.open(c, msg).catch(() => {
+                    this.send(c, { t: 'error', message: 'Could not open this tab' })
+                })
                 return
             case 'size':
                 if (c.pty) {

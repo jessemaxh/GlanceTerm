@@ -18,16 +18,28 @@ export interface ResizablePty {
 }
 
 /**
+ * Run a remote-access hook so that it can never break the user's own
+ * terminal path: any throw is swallowed (and reported as false).
+ */
+export function safely (fn: () => void): boolean {
+    try {
+        fn()
+        return true
+    } catch {
+        return false
+    }
+}
+
+/**
  * The renderer's `pty:resize`. Feature off → resize the PTY directly, exactly
  * as before. Feature on → it is only the mini's size report; the observer
  * arbitrates. The mini size is recorded either way so that turning the
- * feature on/off later knows what the mini wants.
+ * feature on/off later knows what the mini wants. If the observer throws,
+ * the PTY is resized directly as if the feature were off.
  */
 export function routeResize (pty: ResizablePty, observer: PtyObserver | null, id: string, cols: number, rows: number): void {
     pty.setMiniSize(cols, rows)
-    if (observer) {
-        observer.reportMiniSize(id, cols, rows)
-    } else {
+    if (!observer || !safely(() => observer.reportMiniSize(id, cols, rows))) {
         pty.resize(cols, rows)
     }
 }

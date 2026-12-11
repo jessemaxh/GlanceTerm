@@ -178,12 +178,20 @@ export function loadTls (certPath: string, keyPath: string, dir = defaultTlsDir(
     try {
         const cert = fs.readFileSync(c)
         const key = fs.readFileSync(k)
+        const x = new crypto.X509Certificate(cert)
         const { names, validTo } = parseCert(cert)
         if (validTo <= now) {
             return { tls: null, problem: `Certificate expired ${new Date(validTo).toISOString().slice(0, 10)} — fetch a new one` }
         }
-        // Make sure the key actually matches before handing it to https.
-        crypto.createPrivateKey(key)
+        let privateKey: crypto.KeyObject | null = null
+        try {
+            privateKey = crypto.createPrivateKey(key)
+        } catch {
+            return { tls: null, problem: `The key file ${k} is not a readable private key` }
+        }
+        if (!x.checkPrivateKey(privateKey)) {
+            return { tls: null, problem: `Certificate ${c} and key ${k} do not match — serving plain HTTP` }
+        }
         return { tls: { cert, key, certPath: c, names, validTo }, problem: null }
     } catch (e: any) {
         return { tls: null, problem: `Could not load certificate: ${e?.message ?? e}` }

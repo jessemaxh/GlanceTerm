@@ -140,9 +140,16 @@
             macOptionIsMeta: true,
             allowProposedApi: true,
             theme: { background: '#000000' },
+            linkHandler: window.GlanceTermSafety.makeLinkHandler(href => window.open(href, '_blank', 'noopener,noreferrer')),
         })
+        // The Mac answers terminal queries; the browser must not (see
+        // term-safety.js).
+        window.GlanceTermSafety.silenceQueries(term)
         term.open($('term'))
         term.onData(data => {
+            if (window.GlanceTermSafety.isSuppressedInput(data)) {
+                return
+            }
             if (current && ws && ws.readyState === WebSocket.OPEN) {
                 // The host caps one input message at 64 KB; split big pastes.
                 for (let i = 0; i < data.length; i += 16384) {

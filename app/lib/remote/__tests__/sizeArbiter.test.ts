@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 
 import { SizeArbiter, MIN_VIEWER_COLS, MIN_VIEWER_ROWS } from '../sizeArbiter'
-import { routeResize, PtyObserver } from '../resizeRouting'
+import { routeResize, safely, PtyObserver } from '../resizeRouting'
 
 function make () {
     const applied: [string, number, number][] = []
@@ -101,5 +101,31 @@ describe('routeResize', () => {
         expect(p.resize).not.toHaveBeenCalled()
         expect(obs.reportMiniSize).toHaveBeenCalledWith('id', 120, 40)
         expect(p.setMiniSize).toHaveBeenCalledWith(120, 40)
+    })
+
+    it('L1: a throwing observer never stops the PTY from being resized', () => {
+        const p = pty()
+        const obs: PtyObserver = { onPtySpawn: vi.fn(), onPtyData: vi.fn(), onPtyExit: vi.fn(), reportMiniSize: () => { throw new Error('EBADF') } }
+        expect(() => routeResize(p, obs, 'id', 90, 30)).not.toThrow()
+        expect(p.resize).toHaveBeenCalledWith(90, 30)
+    })
+
+    it('L1: safely() swallows throws', () => {
+        expect(safely(() => { throw new Error('x') })).toBe(false)
+        expect(safely(() => undefined)).toBe(true)
+    })
+})
+
+describe('SizeArbiter apply carries the mini size (M3)', () => {
+    it('passes the mini size so the host can tell "capped" from "back to normal"', () => {
+        const calls: unknown[] = []
+        const a = new SizeArbiter((id, size, mini) => calls.push([id, size, mini]))
+        a.track('p', 200, 50)
+        a.setViewer('p', 'v', 100, 30, true)
+        a.removeViewer('v')
+        expect(calls).toEqual([
+            ['p', { cols: 100, rows: 30 }, { cols: 200, rows: 50 }],
+            ['p', { cols: 200, rows: 50 }, { cols: 200, rows: 50 }],
+        ])
     })
 })

@@ -71,6 +71,8 @@ export interface Snapshot {
 export interface MirrorOptions {
     scrollback?: number
     ringBytes?: number
+    /** Created for a PTY that already had output: empty until `seed`. */
+    cold?: boolean
 }
 
 /**
@@ -92,9 +94,12 @@ export class PtyMirror {
     private term: Terminal
     private serializer = new SerializeAddon()
     private disposed = false
+    /** True until seeded — see MirrorOptions.cold. */
+    cold: boolean
 
     constructor (public cols: number, public rows: number, opts: MirrorOptions = {}) {
         this.ring = new StreamRing(opts.ringBytes)
+        this.cold = !!opts.cold
         this.term = new Terminal({
             cols,
             rows,
@@ -149,6 +154,28 @@ export class PtyMirror {
                 resolve({ epoch: this.epoch, seq, cols: this.term.cols, rows: this.term.rows, data })
             })
         })
+    }
+
+    /**
+     * Seed a cold mirror with a serialized screen from the Mac's renderer
+     * (which has the PTY's full history). Replaces whatever the mirror built
+     * since it was created — the renderer's buffer already contains those
+     * bytes. Bumps the seq with a full-redraw event so a client that resumes
+     * across the seed is sent a fresh snapshot instead (its ring gap).
+     */
+    seed (data: string): StreamEvent | null {
+        if (!this.cold || this.disposed) {
+            return null
+        }
+        this.cold = false
+        this.term.write('', () => {
+            if (!this.disposed) {
+                this.term.reset()
+            }
+        })
+        this.term.write(data)
+        // Anyone live gets the same bytes: a full clear + the seed.
+        return this.ring.pushData('\x1b[H\x1b[2J\x1b[3J' + data)
     }
 
     /** Events after (epoch, seq), or null → client needs a snapshot. */

@@ -75,6 +75,9 @@ export class XTermFrontend extends Frontend {
     private search = new SearchAddon()
     private searchState: SearchState = { resultCount: 0 }
     private fitAddon = new FitAddon()
+    /** GlanceTerm remote access — see setGridCap. Always null when off. */
+    private gridCap: { cols: number, rows: number } | null = null
+    private naturalSize: { cols: number, rows: number } | null = null
     private serializeAddon = new SerializeAddon()
     private ligaturesAddon?: LigaturesAddon
     private webGLAddon?: WebglAddon
@@ -117,6 +120,13 @@ export class XTermFrontend extends Frontend {
             this.input.next(Buffer.from(data, 'utf-8'))
         })
         this.xterm.onResize(({ cols, rows }) => {
+            // GlanceTerm remote access: while the grid is capped, the size we
+            // report is the natural (fitted) one — emitted by resizeHandler —
+            // not the capped grid. Uncapped (always, with the feature off)
+            // this is exactly upstream's behaviour.
+            if (this.gridCap) {
+                return
+            }
             this.resize.next({ rows, columns: cols })
         })
         this.xterm.onTitleChange(title => {
@@ -212,7 +222,11 @@ export class XTermFrontend extends Frontend {
                     const savedPinned = this.pinnedToBottom
                     const savedViewportY = this.xterm.buffer.active.viewportY
 
-                    this.fitAddon.fit()
+                    if (this.gridCap) {
+                        this.fitToCap(this.gridCap)
+                    } else {
+                        this.fitAddon.fit()
+                    }
                     this.xtermCore.viewport._refresh()
 
                     if (savedPinned) {
@@ -578,6 +592,48 @@ export class XTermFrontend extends Frontend {
     cancelSearch (): void {
         this.search.clearDecorations()
         this.focus()
+    }
+
+    /**
+     * GlanceTerm remote access (tmux-style smallest size): while a browser
+     * is viewing this PTY at a smaller size, draw the grid at `cap` (the
+     * PTY's actual size) with blank padding instead of the fitted size, so
+     * line wrapping matches the program. The size still REPORTED to the PTY
+     * layer stays the natural fitted size — that is this view's vote in the
+     * arbitration. `null` returns to normal fitting. Never called while the
+     * feature is off.
+     */
+    setGridCap (cap: { cols: number, rows: number } | null): void {
+        const prev = this.gridCap
+        this.gridCap = cap ? { cols: Math.max(1, cap.cols), rows: Math.max(1, cap.rows) } : null
+        if (!this.gridCap && prev && this.naturalSize) {
+            // Leaving the cap: the fit below emits onResize if the grid
+            // changes; if it already matches, nothing needs reporting.
+            this.naturalSize = null
+        }
+        this.resizeHandler()
+    }
+
+    private fitToCap (cap: { cols: number, rows: number }): void {
+        const dims = this.fitAddon.proposeDimensions()
+        if (!dims || !Number.isFinite(dims.cols) || !Number.isFinite(dims.rows)) {
+            return
+        }
+        const cols = Math.min(dims.cols, cap.cols)
+        const rows = Math.min(dims.rows, cap.rows)
+        if (cols !== this.xterm.cols || rows !== this.xterm.rows) {
+            this.xterm.resize(cols, rows)
+        }
+        if (!this.naturalSize || this.naturalSize.cols !== dims.cols || this.naturalSize.rows !== dims.rows) {
+            this.naturalSize = { cols: dims.cols, rows: dims.rows }
+            this.resize.next({ columns: dims.cols, rows: dims.rows })
+        }
+    }
+
+    /** Full serialized screen (incl. alt buffer + modes), used to seed the
+     *  remote-access mirror of a PTY that predates mirroring. */
+    serializeForRemote (): string {
+        return this.serializeAddon.serialize({ scrollback: 1000 })
     }
 
     saveState (): any {

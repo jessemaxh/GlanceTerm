@@ -114,6 +114,9 @@ import { RemoteAccessConfig, RemoteBridgeService, RemoteStatus } from './remote-
                     Too many wrong codes — pairing is locked for {{ remaining(s.pairingLockedUntil) }}.
                 </div>
                 <div *ngIf="!cfg.enabled" class="small text-muted mt-1">Enable remote access first.</div>
+                <div *ngIf="cfg.enabled && !s.devices.length" class="small text-muted mt-1">
+                    Tab screens start being mirrored for browsers once the first device is paired.
+                </div>
             </div>
 
             <div class="border rounded p-3" *ngIf="status as s">

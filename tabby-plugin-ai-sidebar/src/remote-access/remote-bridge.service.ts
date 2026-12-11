@@ -5,7 +5,7 @@ import { AppService, ConfigService } from 'tabby-core'
 
 import { TabMonitor } from '../tab-monitor'
 import { UnreadService } from '../unread.service'
-import { toRemoteTabs } from './remote-tabs'
+import { applyGridCap, collectSeeds, toRemoteTabs } from './remote-tabs'
 
 /** Mirrors app/lib/remote/controller.ts `RemoteStatus`. */
 export interface RemoteStatus {
@@ -20,6 +20,7 @@ export interface RemoteStatus {
     tlsProblem: string | null
     pairing: { code: string, expiresAt: number } | null
     pairingLockedUntil: number | null
+    mirroring: boolean
     devices: { id: string, name: string, userAgent: string, createdAt: number, lastSeenAt: number }[]
     connected: { deviceId: string, name: string, visible: boolean, pty: string | null }[]
 }
@@ -59,6 +60,17 @@ export class RemoteBridgeService implements OnDestroy {
             return
         }
         this.ipc.on('remote:status-changed', (_e: unknown, s: RemoteStatus) => this.zone.run(() => this.status$.next(s)))
+        // Main only sends these while remote access is on and a device is
+        // paired; with the feature off nothing here ever runs.
+        this.ipc.on('remote:grid-cap', (_e: unknown, ptyId: string, cap: { cols: number, rows: number } | null) => {
+            applyGridCap(this.innerTabs(), ptyId, cap)
+        })
+        this.ipc.on('remote:request-seed', () => {
+            const seeds = collectSeeds(this.innerTabs())
+            if (seeds.length) {
+                this.ipc.send('remote:seed', seeds)
+            }
+        })
         void firstValueFrom(this.config.ready$).then(() => {
             this.sync()
             this.configSub = this.config.changed$.subscribe(() => this.sync())
@@ -135,6 +147,10 @@ export class RemoteBridgeService implements OnDestroy {
             this.tabsSub.unsubscribe()
             this.tabsSub = undefined
         }
+    }
+
+    private innerTabs (): unknown[] {
+        return this.monitor.current.map(s => s.innerTab)
     }
 
     private pushTabs (states: Parameters<typeof toRemoteTabs>[0]): void {
