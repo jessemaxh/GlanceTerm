@@ -57,56 +57,167 @@ export interface NetworkCandidate {
     recommended: boolean
 }
 
-// ─── tailscale CLI ────────────────────────────────────────────────────────
-// Used for the 30 s Tailscale check (`tailscale ip -4`, only while remote
-// access is on) and for `tailscale cert` (only on an explicit click).
+// ─── command runner ───────────────────────────────────────────────────────
+// Every external command goes through `runner` so tests can prove which
+// binaries each code path spawns. The Tailscale CLI is NEVER run implicitly:
+// on macOS the app's bundled CLI starts an interactive browser login when the
+// app is logged out. Only the explicit "Get certificate from Tailscale"
+// action (fetchTailscaleCert) may run it, and only after a read-only check
+// that Tailscale is connected.
+
+export interface RunResult {
+    stdout: string
+    stderr: string
+}
+export type CommandRunner = (file: string, args: string[], opts: { timeoutMs: number, input?: string }) => Promise<RunResult>
+
+const defaultRunner: CommandRunner = (file, args, opts) => new Promise((resolve, reject) => {
+    const child = execFile(file, args, { timeout: opts.timeoutMs, maxBuffer: 8 * 1024 * 1024 }, (err, stdout, stderr) => {
+        if (err) {
+            const e: any = err
+            e.stderr = String(stderr)
+            reject(e)
+            return
+        }
+        resolve({ stdout: String(stdout), stderr: String(stderr) })
+    })
+    if (opts.input !== undefined) {
+        child.stdin?.end(opts.input)
+    }
+})
+
+let runner: CommandRunner = defaultRunner
+
+/** Tests: swap the command runner; returns the previous one. */
+export function setCommandRunner (r: CommandRunner | null): CommandRunner {
+    const prev = runner
+    runner = r ?? defaultRunner
+    return prev
+}
+
+function run (file: string, args: string[], timeoutMs: number, input?: string): Promise<RunResult> {
+    return runner(file, args, { timeoutMs, input })
+}
 
 const TAILSCALE_CANDIDATES = [
     '/Applications/Tailscale.app/Contents/MacOS/Tailscale',
     '/opt/homebrew/bin/tailscale',
     '/usr/local/bin/tailscale',
     '/usr/bin/tailscale',
-    'tailscale',
 ]
 
-function run (file: string, args: string[], timeoutMs: number): Promise<{ stdout: string, stderr: string }> {
-    return new Promise((resolve, reject) => {
-        execFile(file, args, { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 }, (err, stdout, stderr) => {
-            if (err) {
-                const e: any = err
-                e.stderr = String(stderr)
-                reject(e)
-                return
-            }
-            resolve({ stdout: String(stdout), stderr: String(stderr) })
-        })
-    })
-}
-
-async function probeTailscaleCli (): Promise<string | null> {
+/** Locate the CLI by file existence only — never by executing it. */
+function findTailscaleCli (): string | null {
     for (const c of TAILSCALE_CANDIDATES) {
-        if (c.includes('/') && !fs.existsSync(c)) {
-            continue
-        }
-        try {
-            await run(c, ['version'], 5000)
+        if (fs.existsSync(c)) {
             return c
-        } catch { /* try next */ }
+        }
+    }
+    for (const dir of String(process.env.PATH ?? '').split(path.delimiter)) {
+        if (dir && fs.existsSync(path.join(dir, 'tailscale'))) {
+            return path.join(dir, 'tailscale')
+        }
     }
     return null
 }
 
-let cliCache: { path: string | null, at: number } | null = null
+// ─── Tailscale detection (read-only, no CLI) ──────────────────────────────
 
-async function findTailscaleCli (): Promise<string | null> {
-    // Re-probe at most every 10 minutes (Tailscale may be installed later).
-    if (cliCache && Date.now() - cliCache.at < 600_000) {
-        return cliCache.path
-    }
-    cliCache = { path: await probeTailscaleCli(), at: Date.now() }
-    return cliCache.path
+export interface TailscaleState {
+    /** Tunnel interfaces of a connected Tailscale VPN service. */
+    ifaces: Set<string>
+    /** The service's IPv4 addresses (present only while logged in + up). */
+    ips: Set<string>
 }
 
+/** `scutil --nc list` lines of Tailscale VPN services (io.tailscale.ipn.*,
+ *  App Store and standalone builds): service id + connected flag. */
+export function parseNcList (out: string): { id: string, connected: boolean }[] {
+    const res: { id: string, connected: boolean }[] = []
+    for (const line of out.split('\n')) {
+        if (!/\bio\.tailscale\.ipn\b/.test(line)) {
+            continue
+        }
+        const m = /\(([^)]+)\)\s+([0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12})/i.exec(line)
+        if (m) {
+            res.push({ id: m[2], connected: m[1].trim().toLowerCase() === 'connected' })
+        }
+    }
+    return res
+}
+
+/** Parse `scutil` `show State:/Network/Service/<id>/IPv4` output. */
+export function parseScutilIPv4 (out: string): { iface: string | null, addresses: string[] } {
+    if (out.includes('No such key') && !out.includes('InterfaceName')) {
+        return { iface: null, addresses: [] }
+    }
+    const iface = /InterfaceName\s*:\s*(\S+)/.exec(out)?.[1] ?? null
+    const addrBlock = /Addresses\s*:\s*<array>\s*\{([^}]*)\}/.exec(out)?.[1] ?? ''
+    const addresses = [...addrBlock.matchAll(/\d+\s*:\s*(\d{1,3}(?:\.\d{1,3}){3})/g)].map(m => m[1])
+    return { iface, addresses }
+}
+
+/**
+ * Which addresses belong to Tailscale — from the operating system's own
+ * network configuration, never the Tailscale CLI. macOS: the Tailscale
+ * network-extension VPN service (`scutil --nc list`, read-only) and its
+ * live IPv4 state in the SystemConfiguration store (tunnel interface +
+ * addresses; absent while logged out). Other platforms: null — a
+ * `tailscale*` interface name identifies it there (see detectNetworks).
+ */
+async function probeTailscaleState (): Promise<TailscaleState | null> {
+    if (process.platform !== 'darwin') {
+        return null
+    }
+    const { stdout } = await run('/usr/sbin/scutil', ['--nc', 'list'], 5000)
+    const services = parseNcList(stdout).filter(sv => sv.connected)
+    const state: TailscaleState = { ifaces: new Set(), ips: new Set() }
+    for (const sv of services) {
+        const r = await run('/usr/sbin/scutil', [], 5000, `show State:/Network/Service/${sv.id}/IPv4\nquit\n`)
+        const v4 = parseScutilIPv4(r.stdout)
+        if (v4.iface && v4.addresses.some(isCgnatIPv4)) {
+            state.ifaces.add(v4.iface)
+            v4.addresses.filter(isCgnatIPv4).forEach(ip => state.ips.add(ip))
+        }
+    }
+    return state
+}
+
+/**
+ * Keeps the last good Tailscale state for `holdMs` when a probe fails or
+ * momentarily reports nothing, so the Tailscale listener isn't demoted to
+ * "CGNAT" (and closed) by one bad probe.
+ */
+export class TailscaleStateCache {
+    private last: { state: TailscaleState, at: number } | null = null
+
+    constructor (private holdMs = 10 * 60_000) { }
+
+    update (result: TailscaleState | null, now = Date.now()): TailscaleState | null {
+        if (result?.ips.size) {
+            this.last = { state: result, at: now }
+            return result
+        }
+        if (this.last && now - this.last.at < this.holdMs) {
+            return this.last.state
+        }
+        this.last = null
+        return result
+    }
+}
+
+const tailscaleCache = new TailscaleStateCache()
+
+/** Current Tailscale state (read-only), last good one held for 10 min. */
+export async function readTailscaleState (): Promise<TailscaleState | null> {
+    let probed: TailscaleState | null = null
+    try {
+        probed = await probeTailscaleState()
+    } catch {
+        probed = null
+    }
+    return tailscaleCache.update(probed)
+}
 
 function prefixFromNetmask (mask: string): number {
     const o = ipv4Octets(mask)
@@ -148,7 +259,7 @@ function ifaceClass (iface: string): 'physical' | 'vpn' | 'bridge' | 'tailscale'
  */
 export function detectNetworks (
     ifaces: Record<string, os.NetworkInterfaceInfo[] | undefined>,
-    tailscaleIps: Set<string> | null,
+    tailscale: TailscaleState | null,
 ): NetworkCandidate[] {
     const out: NetworkCandidate[] = []
     const seen = new Set<string>()
@@ -166,7 +277,10 @@ export function detectNetworks (
             const prefix = info.cidr ? Number(info.cidr.split('/')[1]) : prefixFromNetmask(info.netmask)
             const subnet = subnetOf(addr, Number.isFinite(prefix) ? prefix : 32)
             const cls = ifaceClass(iface)
-            const isTailscale = !!tailscaleIps?.has(addr) || cls === 'tailscale' && isCgnatIPv4(addr)
+            // Tailscale only when the OS says so (address of the connected
+            // Tailscale VPN service / its tunnel) or the interface is named
+            // tailscale*; a bare 100.64/10 address is carrier-grade NAT.
+            const isTailscale = isCgnatIPv4(addr) && (!!tailscale?.ips.has(addr) || !!tailscale?.ifaces.has(iface) || cls === 'tailscale')
             const kind: NetworkKind = isTailscale ? 'tailscale'
                 : isCgnatIPv4(addr) ? 'cgnat'
                     : cls === 'physical' ? 'lan'
@@ -242,53 +356,9 @@ export function peersFor (a: { kind: string, subnet?: string }): string[] {
 
 /** This machine's Tailscale IPv4 addresses from the CLI, or null if the CLI
  *  isn't available / Tailscale isn't running. */
-/**
- * Keeps the last good Tailscale address set for `holdMs` when the CLI is
- * slow / fails / momentarily reports nothing, so the Tailscale listener
- * isn't demoted to "CGNAT" (and closed) by one bad probe.
- */
-export class TailscaleIpCache {
-    private last: { ips: Set<string>, at: number } | null = null
-
-    constructor (private holdMs = 10 * 60_000) { }
-
-    update (result: Set<string> | null, now = Date.now()): Set<string> | null {
-        if (result?.size) {
-            this.last = { ips: result, at: now }
-            return result
-        }
-        if (this.last && now - this.last.at < this.holdMs) {
-            return this.last.ips
-        }
-        this.last = null
-        return result
-    }
-}
-
-const tailscaleCache = new TailscaleIpCache()
-
-async function probeTailscaleIps (): Promise<Set<string> | null> {
-    const cli = await findTailscaleCli()
-    if (!cli) {
-        return null
-    }
-    try {
-        const { stdout } = await run(cli, ['ip', '-4'], 5000)
-        return new Set(stdout.split(/\s+/).filter(x => isCgnatIPv4(x)))
-    } catch {
-        return null
-    }
-}
-
-/** This machine's Tailscale IPv4 addresses from the CLI (last good set held
- *  for 10 min across failed probes), or null if unknown. */
-export async function readTailscaleIps (): Promise<Set<string> | null> {
-    return tailscaleCache.update(await probeTailscaleIps())
-}
-
-/** Detect candidates on this machine (os + Tailscale CLI). */
+/** Detect candidates on this machine (os + read-only Tailscale state). */
 export async function detectLocalNetworks (): Promise<NetworkCandidate[]> {
-    return detectNetworks(os.networkInterfaces(), await readTailscaleIps())
+    return detectNetworks(os.networkInterfaces(), await readTailscaleState())
 }
 
 /** One listener per approved candidate. */
@@ -444,14 +514,32 @@ export function loadTls (certPath: string, keyPath: string, dir = defaultTlsDir(
  * DNS → HTTPS Certificates).
  */
 export async function fetchTailscaleCert (dir = defaultTlsDir()): Promise<{ ok: boolean, message: string }> {
-    const cli = await findTailscaleCli()
+    // 1. Read-only: is Tailscale connected (logged in, with an address)?
+    //    Never run the CLI otherwise — on a logged-out Mac it starts a login.
+    let connected = false
+    if (process.platform === 'darwin') {
+        const st = await probeTailscaleState().catch(() => null)
+        connected = !!st?.ips.size
+    } else {
+        connected = Object.entries(os.networkInterfaces()).some(([n, l]) =>
+            n.toLowerCase().startsWith('tailscale') && (l ?? []).some(i => isCgnatIPv4(i.address)))
+    }
+    if (!connected) {
+        return { ok: false, message: 'Tailscale is not connected on this Mac (logged out or turned off). Open the Tailscale app and log in first — GlanceTerm never starts a Tailscale login.' }
+    }
+    const cli = findTailscaleCli()
     if (!cli) {
         return { ok: false, message: 'tailscale CLI not found. Install Tailscale, or run `tailscale cert` yourself (see the help text).' }
     }
+    // 2. Explicit user action + confirmed connected: now the CLI may run.
     let dnsName = ''
     try {
         const { stdout } = await run(cli, ['status', '--json'], 10_000)
-        dnsName = String(JSON.parse(stdout)?.Self?.DNSName ?? '').replace(/\.$/, '')
+        const st = JSON.parse(stdout)
+        if (st?.BackendState && st.BackendState !== 'Running') {
+            return { ok: false, message: `Tailscale is not running (state: ${st.BackendState}). Log in from the Tailscale app first.` }
+        }
+        dnsName = String(st?.Self?.DNSName ?? '').replace(/\.$/, '')
     } catch (e: any) {
         return { ok: false, message: `tailscale status failed: ${e?.stderr || e?.message || e}` }
     }

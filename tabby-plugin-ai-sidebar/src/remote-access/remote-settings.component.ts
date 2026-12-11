@@ -145,6 +145,8 @@ import { RemoteAccessConfig, RemoteBridgeService, RemoteNetwork, RemoteStatus } 
                 <div class="small text-muted">
                     With HTTPS certificates enabled for your tailnet, the Tailscale address is served under its
                     <code>*.ts.net</code> name with a publicly trusted certificate — no CA install needed there.
+                    Tailscale must already be connected (logged in); GlanceTerm never starts a Tailscale login and only
+                    runs the Tailscale command when you click this button.
                 </div>
                 <div class="small text-warning" *ngIf="s.tlsProblem">{{ s.tlsProblem }}</div>
                 <div class="small" [class.text-danger]="!certResult.ok" [class.text-success]="certResult.ok" *ngIf="certResult">{{ certResult.message }}</div>

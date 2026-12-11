@@ -4,13 +4,17 @@ import * as path from 'path'
 import { execFileSync } from 'child_process'
 import { describe, expect, it } from 'vitest'
 
-import { detectNetworks, endpointsFor, inSubnet, isCgnatIPv4, isPrivateIPv4, loadTls, peerAllowed, peersFor, sameAddressSet, servableFrom, subnetOf, TailscaleIpCache, TlsMaterial } from '../network'
+import { detectNetworks, endpointsFor, inSubnet, isCgnatIPv4, isPrivateIPv4, loadTls, peerAllowed, peersFor, sameAddressSet, servableFrom, subnetOf, TailscaleStateCache, TailscaleState, TlsMaterial, parseNcList, parseScutilIPv4 } from '../network'
 
 function v4 (address: string, internal = false, cidr: string | null = null): os.NetworkInterfaceInfo {
     return { address, family: 'IPv4', internal, netmask: '255.255.255.0', mac: '00:00:00:00:00:00', cidr }
 }
 function v6 (address: string, internal = false): os.NetworkInterfaceInfo {
     return { address, family: 'IPv6', internal, netmask: 'ffff:ffff:ffff:ffff::', mac: '00:00:00:00:00:00', cidr: null, scopeid: 0 }
+}
+
+function ts (ips: string[], ifaces: string[] = []): TailscaleState {
+    return { ips: new Set(ips), ifaces: new Set(ifaces) }
 }
 
 describe('address ranges', () => {
@@ -46,7 +50,7 @@ describe('detectNetworks: Tailscale vs CGNAT vs LAN / VPN / bridge', () => {
     }
 
     it('Tailscale is identified by the Tailscale state, not by the 100.64/10 range', () => {
-        const nets = detectNetworks(ifaces, new Set(['100.101.102.103']))
+        const nets = detectNetworks(ifaces, ts(['100.101.102.103']))
         const by = Object.fromEntries(nets.map(n => [n.iface, n]))
         expect(Object.keys(by).sort()).toEqual(['bridge100', 'en0', 'en5', 'utun4', 'utun7', 'utun9', 'weird0'])
         expect(by.utun4).toMatchObject({ kind: 'tailscale', key: 'tailscale', recommended: true })
@@ -76,7 +80,7 @@ describe('detectNetworks: Tailscale vs CGNAT vs LAN / VPN / bridge', () => {
     })
 
     it('only approved keys are served', () => {
-        const nets = detectNetworks(ifaces, new Set(['100.101.102.103']))
+        const nets = detectNetworks(ifaces, ts(['100.101.102.103']))
         expect(servableFrom(nets, [])).toEqual([])
         const served = servableFrom(nets, ['en0|192.168.1.0/24', 'tailscale'])
         expect(served.map(a => [a.address, a.kind])).toEqual([['192.168.1.20', 'lan'], ['100.101.102.103', 'tailscale']])
@@ -87,7 +91,7 @@ describe('detectNetworks: Tailscale vs CGNAT vs LAN / VPN / bridge', () => {
     })
 
     it('sameAddressSet detects a Wi-Fi switch / Tailscale going away', () => {
-        const a = servableFrom(detectNetworks({ en0: [v4('192.168.1.20')], utun4: [v4('100.100.1.1')] }, new Set(['100.100.1.1'])), ['en0|192.168.1.0/24', 'tailscale'])
+        const a = servableFrom(detectNetworks({ en0: [v4('192.168.1.20')], utun4: [v4('100.100.1.1')] }, ts(['100.100.1.1'])), ['en0|192.168.1.0/24', 'tailscale'])
         const b = servableFrom(detectNetworks({ en0: [v4('192.168.1.20')] }, null), ['en0|192.168.1.0/24', 'tailscale'])
         expect(sameAddressSet(a, a)).toBe(true)
         expect(sameAddressSet(a, b)).toBe(false)
@@ -158,24 +162,66 @@ describe('peer filter (review r2)', () => {
         const nets = detectNetworks({
             en0: [v4('192.168.1.20', false, '192.168.1.20/24')],
             utun4: [v4('100.101.102.103', false, '100.101.102.103/32')],
-        }, new Set(['100.101.102.103']))
+        }, ts(['100.101.102.103']))
         const served = servableFrom(nets, nets.map(n => n.key))
         expect(served.map(a => a.peers)).toEqual([['192.168.1.0/24'], ['100.64.0.0/10']])
         expect(peersFor({ kind: 'lan', subnet: '10.0.0.0/8' })).toEqual(['10.0.0.0/8'])
     })
 })
 
-describe('Tailscale IP cache (review r2)', () => {
-    it('holds the last good set for 10 minutes across failed/empty probes', () => {
-        const c = new TailscaleIpCache(600_000)
-        const good = new Set(['100.101.102.103'])
+describe('Tailscale state cache (review r2)', () => {
+    it('holds the last good state for 10 minutes across failed/empty probes', () => {
+        const c = new TailscaleStateCache(600_000)
+        const good = ts(['100.101.102.103'], ['utun7'])
         expect(c.update(good, 0)).toBe(good)
         expect(c.update(null, 60_000)).toBe(good)
-        expect(c.update(new Set(), 599_999)).toBe(good)
+        expect(c.update(ts([]), 599_999)).toBe(good)
         expect(c.update(null, 600_000)).toBeNull()
-        // Once dropped, a failed probe stays failed.
         expect(c.update(null, 600_001)).toBeNull()
-        const next = new Set(['100.90.1.1'])
+        const next = ts(['100.90.1.1'])
         expect(c.update(next, 700_000)).toBe(next)
+    })
+})
+
+describe('read-only Tailscale detection from SystemConfiguration', () => {
+    const NC_LIST = `Available network connection services in the current set (*=enabled):
+* (Disconnected)   7E01F61E-6297-47AC-A12F-0B70F4F27DBA PPP --> MT65xx Preloader "MT65xx Preloader 3"             [PPP:Modem]
+* (Connected)      6968A653-4CAA-4784-927D-B5AEB57EC17B VPN (io.tailscale.ipn.macsys) "Tailscale"                      [VPN:io.tailscale.ipn.macsys]
+* (Disconnected)   11111111-2222-3333-4444-555555555555 VPN (io.tailscale.ipn.macos) "Tailscale"                      [VPN:io.tailscale.ipn.macos]
+* (Connected)      AAAAAAAA-2222-3333-4444-555555555555 VPN (com.wireguard.macos) "Work"                      [VPN:com.wireguard.macos]
+`
+    it('finds Tailscale VPN services (standalone + App Store) and their state', () => {
+        expect(parseNcList(NC_LIST)).toEqual([
+            { id: '6968A653-4CAA-4784-927D-B5AEB57EC17B', connected: true },
+            { id: '11111111-2222-3333-4444-555555555555', connected: false },
+        ])
+        expect(parseNcList('')).toEqual([])
+    })
+
+    it('reads the tunnel interface + addresses; logged out = no IPv4 state', () => {
+        const loggedIn = `<dictionary> {
+  Addresses : <array> {
+    0 : 100.101.102.103
+  }
+  InterfaceName : utun7
+  NetworkSignature : VPN.RemoteAddress=Tailscale
+  SubnetMasks : <array> {
+    0 : 255.255.255.255
+  }
+}`
+        expect(parseScutilIPv4(loggedIn)).toEqual({ iface: 'utun7', addresses: ['100.101.102.103'] })
+        expect(parseScutilIPv4('  No such key')).toEqual({ iface: null, addresses: [] })
+    })
+
+    it('the utun of a connected Tailscale service is Tailscale; another utun with 100.64/10 is CGNAT', () => {
+        const ifaces = {
+            utun7: [v4('100.101.102.103', false, '100.101.102.103/32')],
+            utun9: [v4('100.70.1.2', false, '100.70.1.2/32')],
+        }
+        const nets = detectNetworks(ifaces, ts([], ['utun7']))
+        expect(nets.find(n => n.iface === 'utun7')?.kind).toBe('tailscale')
+        expect(nets.find(n => n.iface === 'utun9')?.kind).toBe('cgnat')
+        // A non-CGNAT address on the Tailscale tunnel is never "Tailscale".
+        expect(detectNetworks({ utun7: [v4('10.1.1.1', false, '10.1.1.1/24')] }, ts([], ['utun7']))[0].kind).toBe('vpn')
     })
 })
