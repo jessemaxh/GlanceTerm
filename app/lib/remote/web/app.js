@@ -1,0 +1,688 @@
+/* GlanceTerm remote web client. Plain browser JS, no build step; served by
+ * the Mac's RemoteHost (app/lib/remote/remoteHost.ts). Protocol types live
+ * in app/lib/remote/protocol.ts. */
+(function () {
+    'use strict'
+
+    const TOKEN_KEY = 'glanceterm.remote.token'
+    const NAME_KEY = 'glanceterm.remote.name'
+    const BASE_FONT = 14
+    const FONT_FAMILY = 'Menlo, "SF Mono", Monaco, "DejaVu Sans Mono", Consolas, monospace'
+    const STATUS_LABEL = { working: 'working', done: 'done', idle: 'idle', needs_permission: 'needs you', no_ai: '' }
+    const STATUS_RANK = { needs_permission: 0, done: 1 }
+    const NOTIFY_COOLDOWN_MS = 8000
+
+    const $ = id => document.getElementById(id)
+
+    // ─── state ──────────────────────────────────────────────────────────
+    let token = localStorage.getItem(TOKEN_KEY)
+    let ws = null
+    let backoff = 0
+    let reconnectTimer = null
+    let pingTimer = null
+    let lastPong = 0
+    let tabs = []
+    let prevStatus = null // Map ptyId → status, null until the first tab list after connect
+    const lastNotified = new Map()
+    let unseen = 0
+    let current = null // { pty, epoch, seq, cols, rows }
+    let lastReportedCap = null
+    let term = null
+    let cell = null // base-font cell size { w, h }
+
+    // ─── helpers ────────────────────────────────────────────────────────
+    function show (id) {
+        for (const s of ['pair', 'main']) {
+            $(s).classList.toggle('hidden', s !== id)
+        }
+    }
+
+    function defaultDeviceName () {
+        const ua = navigator.userAgent
+        const browser = /Edg\//.test(ua) ? 'Edge' : /Chrome\//.test(ua) ? 'Chrome' : /Firefox\//.test(ua) ? 'Firefox' : /Safari\//.test(ua) ? 'Safari' : 'Browser'
+        const osName = /iPhone|iPad/.test(ua) ? 'iOS' : /Mac OS X/.test(ua) ? 'Mac' : /Android/.test(ua) ? 'Android' : /Windows/.test(ua) ? 'Windows' : /Linux/.test(ua) ? 'Linux' : ''
+        return osName ? `${browser} on ${osName}` : browser
+    }
+
+    async function api (method, path, body) {
+        const headers = { 'Content-Type': 'application/json' }
+        if (token) {
+            headers.Authorization = `Bearer ${token}`
+        }
+        const res = await fetch(path, { method, headers, body: body ? JSON.stringify(body) : undefined, cache: 'no-store' })
+        let data = {}
+        try {
+            data = await res.json()
+        } catch (_) { /* empty */ }
+        return { status: res.status, data }
+    }
+
+    function fmtTokens (n) {
+        if (n == null) {
+            return ''
+        }
+        if (n >= 1e9) {
+            return (n / 1e9).toFixed(1) + 'b'
+        }
+        if (n >= 1e6) {
+            return (n / 1e6).toFixed(1) + 'm'
+        }
+        if (n >= 1e3) {
+            return Math.round(n / 1e3) + 'k'
+        }
+        return String(n)
+    }
+
+    function forgetToken (message) {
+        token = null
+        localStorage.removeItem(TOKEN_KEY)
+        disconnect()
+        current = null
+        show('pair')
+        $('pair-error').textContent = message || ''
+    }
+
+    // ─── pairing ────────────────────────────────────────────────────────
+    $('pair-name').value = localStorage.getItem(NAME_KEY) || defaultDeviceName()
+    $('pair-form').addEventListener('submit', async ev => {
+        ev.preventDefault()
+        const code = $('pair-code').value.trim()
+        const name = $('pair-name').value.trim()
+        $('pair-error').textContent = ''
+        $('pair-submit').disabled = true
+        try {
+            token = null
+            const { status, data } = await api('POST', '/api/pair', { code, name })
+            if (status === 200 && data.token) {
+                token = data.token
+                localStorage.setItem(TOKEN_KEY, token)
+                localStorage.setItem(NAME_KEY, name)
+                $('pair-code').value = ''
+                startMain()
+            } else {
+                $('pair-error').textContent = data.error || `Pairing failed (${status})`
+            }
+        } catch (e) {
+            $('pair-error').textContent = 'Could not reach GlanceTerm'
+        } finally {
+            $('pair-submit').disabled = false
+        }
+    })
+
+    // ─── terminal ───────────────────────────────────────────────────────
+    function measureCell () {
+        // Prefer xterm's own measurement (scaled back to the base size).
+        try {
+            const dims = term && term._core._renderService.dimensions
+            const f = term && term.options.fontSize
+            if (dims && dims.css.cell.width > 0 && f) {
+                return { w: dims.css.cell.width * BASE_FONT / f, h: dims.css.cell.height * BASE_FONT / f }
+            }
+        } catch (_) { /* internal API changed: fall back */ }
+        const span = document.createElement('span')
+        span.style.cssText = `position:absolute;visibility:hidden;white-space:pre;font-family:${FONT_FAMILY};font-size:${BASE_FONT}px;line-height:normal`
+        span.textContent = 'W'.repeat(100)
+        document.body.appendChild(span)
+        const rect = span.getBoundingClientRect()
+        span.remove()
+        return { w: rect.width / 100, h: Math.ceil(rect.height) }
+    }
+
+    function ensureTerm () {
+        if (term) {
+            return
+        }
+        term = new window.Terminal({
+            fontFamily: FONT_FAMILY,
+            fontSize: BASE_FONT,
+            scrollback: 1000,
+            cursorBlink: true,
+            macOptionIsMeta: true,
+            allowProposedApi: true,
+            theme: { background: '#000000' },
+        })
+        term.open($('term'))
+        term.onData(data => {
+            if (current && ws && ws.readyState === WebSocket.OPEN) {
+                // The host caps one input message at 64 KB; split big pastes.
+                for (let i = 0; i < data.length; i += 16384) {
+                    send({ t: 'input', pty: current.pty, data: data.slice(i, i + 16384) })
+                }
+            }
+        })
+        cell = measureCell()
+    }
+
+    /** cols × rows this window could show at the base font size. */
+    function capacity () {
+        const wrap = $('term-wrap')
+        const w = wrap.clientWidth - 8
+        const h = wrap.clientHeight - 8
+        if (!cell) {
+            cell = measureCell()
+        }
+        return {
+            cols: Math.max(20, Math.floor(w / cell.w)),
+            rows: Math.max(5, Math.floor(h / cell.h)),
+        }
+    }
+
+    /** The PTY may be smaller than this window (smallest-viewer rule): scale
+     *  the font so its grid fills the pane, then shrink until it fits. */
+    function fitFont () {
+        if (!term || !current) {
+            return
+        }
+        const wrap = $('term-wrap')
+        const w = wrap.clientWidth - 8
+        const h = wrap.clientHeight - 8
+        const scale = Math.min(w / (current.cols * cell.w), h / (current.rows * cell.h))
+        let size = Math.max(6, Math.min(BASE_FONT * 3, Math.floor(BASE_FONT * scale * 2) / 2))
+        term.options.fontSize = size
+        const screen = $('term').querySelector('.xterm-screen')
+        for (let i = 0; i < 12 && screen && size > 6; i++) {
+            if (screen.offsetWidth <= w && screen.offsetHeight <= h) {
+                break
+            }
+            size -= 0.5
+            term.options.fontSize = size
+        }
+        $('pane-size').textContent = `${current.cols}×${current.rows}`
+    }
+
+    function reportSize (force) {
+        if (!current || !ws || ws.readyState !== WebSocket.OPEN) {
+            return
+        }
+        const cap = capacity()
+        if (!force && lastReportedCap && cap.cols === lastReportedCap.cols && cap.rows === lastReportedCap.rows) {
+            return
+        }
+        lastReportedCap = cap
+        send({ t: 'size', cols: cap.cols, rows: cap.rows })
+    }
+
+    let resizeTimer = null
+    window.addEventListener('resize', () => {
+        clearTimeout(resizeTimer)
+        resizeTimer = setTimeout(() => {
+            cell = measureCell()
+            reportSize(false)
+            fitFont()
+        }, 120)
+    })
+
+    // ─── tabs list ──────────────────────────────────────────────────────
+    function sortedTabs () {
+        return tabs
+            .map((t, i) => ({ t, i }))
+            .sort((a, b) => {
+                const ra = STATUS_RANK[a.t.status] ?? 2
+                const rb = STATUS_RANK[b.t.status] ?? 2
+                return ra - rb || a.i - b.i
+            })
+            .map(x => x.t)
+    }
+
+    function renderTabs () {
+        const ul = $('tabs')
+        ul.textContent = ''
+        $('no-tabs').classList.toggle('hidden', tabs.length > 0)
+        for (const t of sortedTabs()) {
+            const li = document.createElement('li')
+            li.dataset.status = t.status
+            if (!t.ptyId) {
+                li.classList.add('disabled')
+                li.title = 'Not a local terminal — cannot be opened remotely'
+            }
+            if (current && t.ptyId === current.pty) {
+                li.classList.add('selected')
+            }
+            const dot = document.createElement('span')
+            dot.className = 'dot'
+            const body = document.createElement('div')
+            body.className = 'body'
+            const title = document.createElement('div')
+            title.className = 'title'
+            title.textContent = t.title || '(tab)'
+            const meta = document.createElement('div')
+            meta.className = 'meta'
+            const parts = []
+            if (t.agent) {
+                const a = document.createElement('span')
+                a.className = 'agent'
+                a.dataset.agent = t.agent
+                a.textContent = t.agent
+                meta.appendChild(a)
+                if (t.model) {
+                    parts.push(t.model)
+                }
+            }
+            if (STATUS_LABEL[t.status]) {
+                const s = document.createElement('span')
+                s.className = 'status-label'
+                s.textContent = (t.agent ? ' · ' : '') + STATUS_LABEL[t.status]
+                meta.appendChild(s)
+            }
+            if (t.subagents > 0) {
+                parts.push(`${t.subagents} agent${t.subagents === 1 ? '' : 's'}`)
+            }
+            if (t.tokensIn != null || t.tokensOut != null) {
+                parts.push(`${fmtTokens(t.tokensIn)} in ${fmtTokens(t.tokensOut)} out`)
+            }
+            if (parts.length) {
+                meta.appendChild(document.createTextNode(' · ' + parts.join(' · ')))
+            }
+            if (t.cwd) {
+                li.title = t.cwd
+            }
+            body.append(title, meta)
+            li.append(dot, body)
+            if (t.ptyId) {
+                li.addEventListener('click', () => openTab(t.ptyId))
+            }
+            ul.appendChild(li)
+        }
+        const cur = current && tabs.find(t => t.ptyId === current.pty)
+        $('pane-title').textContent = cur ? cur.title : ''
+        updateTitle()
+    }
+
+    function openTab (pty) {
+        if (!pty) {
+            return
+        }
+        ensureTerm()
+        $('main').classList.add('viewing')
+        $('pane-empty').classList.add('hidden')
+        if (!current || current.pty !== pty) {
+            current = { pty, epoch: null, seq: null, cols: 80, rows: 24 }
+            term.reset()
+        }
+        lastReportedCap = capacity()
+        send({ t: 'open', pty, cols: lastReportedCap.cols, rows: lastReportedCap.rows, epoch: current.epoch || undefined, seq: current.seq ?? undefined })
+        renderTabs()
+        term.focus()
+    }
+
+    function closeTab () {
+        current = null
+        $('main').classList.remove('viewing')
+        $('pane-empty').classList.remove('hidden')
+        $('pane-empty').textContent = 'Pick a tab on the left.'
+        send({ t: 'close' })
+        renderTabs()
+    }
+    $('btn-back').addEventListener('click', closeTab)
+
+    // ─── notifications ──────────────────────────────────────────────────
+    let audioCtx = null
+    function beep () {
+        try {
+            audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)()
+            const o = audioCtx.createOscillator()
+            const g = audioCtx.createGain()
+            o.frequency.value = 880
+            g.gain.setValueAtTime(0.0001, audioCtx.currentTime)
+            g.gain.exponentialRampToValueAtTime(0.2, audioCtx.currentTime + 0.02)
+            g.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + 0.35)
+            o.connect(g).connect(audioCtx.destination)
+            o.start()
+            o.stop(audioCtx.currentTime + 0.4)
+        } catch (_) { /* no audio */ }
+    }
+
+    function canSystemNotify () {
+        return window.isSecureContext && 'Notification' in window && Notification.permission === 'granted'
+    }
+
+    function updateNotifyHint () {
+        const hint = $('notify-hint')
+        if (!window.isSecureContext) {
+            hint.textContent = 'Plain HTTP: system notifications need HTTPS (see Remote Access settings on the Mac). Using sound + title badge instead.'
+            hint.classList.remove('hidden')
+            $('btn-notify').title = 'System notifications need HTTPS'
+        } else if (!('Notification' in window)) {
+            hint.classList.add('hidden')
+        } else if (Notification.permission === 'default') {
+            hint.textContent = 'Click 🔔 to get a notification when an agent finishes or needs you.'
+            hint.classList.remove('hidden')
+        } else {
+            hint.classList.add('hidden')
+        }
+    }
+
+    $('btn-notify').addEventListener('click', async () => {
+        // A click is also the user gesture browsers want before audio plays.
+        beep()
+        if (window.isSecureContext && 'Notification' in window && Notification.permission === 'default') {
+            await Notification.requestPermission()
+        }
+        updateNotifyHint()
+    })
+
+    async function notify (tab, kind) {
+        const title = kind === 'permission' ? 'Needs permission' : 'Agent finished'
+        const body = tab.title || '(tab)'
+        if (canSystemNotify()) {
+            const opts = { body, tag: `gt-${tab.ptyId}`, data: { pty: tab.ptyId }, icon: '/icon-256.png' }
+            try {
+                const reg = navigator.serviceWorker && await navigator.serviceWorker.getRegistration()
+                if (reg) {
+                    await reg.showNotification(title, opts)
+                    return
+                }
+            } catch (_) { /* fall through */ }
+            const n = new Notification(title, opts)
+            n.onclick = () => {
+                window.focus()
+                openTab(tab.ptyId)
+                n.close()
+            }
+            return
+        }
+        beep()
+        if (document.visibilityState !== 'visible') {
+            unseen++
+            updateTitle()
+        }
+    }
+
+    function updateTitle () {
+        const attention = tabs.filter(t => t.status === 'needs_permission' || t.status === 'done').length
+        const badge = unseen || attention
+        document.title = badge ? `(${badge}) GlanceTerm` : 'GlanceTerm'
+    }
+
+    function checkTransitions (next) {
+        const map = new Map()
+        for (const t of next) {
+            if (t.ptyId) {
+                map.set(t.ptyId, t.status)
+            }
+        }
+        if (prevStatus) {
+            for (const t of next) {
+                if (!t.ptyId) {
+                    continue
+                }
+                const before = prevStatus.get(t.ptyId)
+                if (before === t.status) {
+                    continue
+                }
+                const kind = t.status === 'needs_permission' ? 'permission' : t.status === 'done' ? 'ready' : null
+                if (!kind) {
+                    continue
+                }
+                // Looking right at it — no need to ping.
+                if (document.visibilityState === 'visible' && document.hasFocus() && current && current.pty === t.ptyId) {
+                    continue
+                }
+                const last = lastNotified.get(t.ptyId) || 0
+                if (Date.now() - last < NOTIFY_COOLDOWN_MS) {
+                    continue
+                }
+                lastNotified.set(t.ptyId, Date.now())
+                void notify(t, kind)
+            }
+        }
+        prevStatus = map
+    }
+
+    // ─── websocket ──────────────────────────────────────────────────────
+    function send (msg) {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify(msg))
+        }
+    }
+
+    function setConn (state) {
+        const el = $('conn')
+        el.className = 'conn ' + (state === 'up' ? 'up' : state === 'down' ? 'down' : '')
+        el.title = state === 'up' ? 'Connected' : state === 'down' ? 'Disconnected — reconnecting…' : 'Connecting…'
+    }
+
+    function disconnect () {
+        clearTimeout(reconnectTimer)
+        clearInterval(pingTimer)
+        if (ws) {
+            ws.onclose = null
+            try {
+                ws.close()
+            } catch (_) { /* ignore */ }
+            ws = null
+        }
+    }
+
+    function scheduleReconnect () {
+        clearTimeout(reconnectTimer)
+        const delays = [500, 1000, 2000, 4000, 8000, 15000]
+        const d = delays[Math.min(backoff, delays.length - 1)] * (0.75 + Math.random() * 0.5)
+        backoff++
+        reconnectTimer = setTimeout(connect, d)
+    }
+
+    async function connect () {
+        disconnect()
+        if (!token) {
+            show('pair')
+            return
+        }
+        setConn('connecting')
+        const proto = location.protocol === 'https:' ? 'wss' : 'ws'
+        let opened = false
+        const sock = new WebSocket(`${proto}://${location.host}/ws`, ['glanceterm.v1', `auth.${token}`])
+        ws = sock
+        sock.onopen = () => {
+            opened = true
+            lastPong = Date.now()
+            clearInterval(pingTimer)
+            pingTimer = setInterval(() => {
+                if (Date.now() - lastPong > 45000) {
+                    // Server went silent (Mac asleep, network changed).
+                    sock.close()
+                    return
+                }
+                send({ t: 'ping' })
+            }, 15000)
+        }
+        sock.onmessage = ev => {
+            lastPong = Date.now()
+            let msg
+            try {
+                msg = JSON.parse(ev.data)
+            } catch (_) {
+                return
+            }
+            onMessage(msg)
+        }
+        sock.onclose = async ev => {
+            clearInterval(pingTimer)
+            if (ws !== sock) {
+                return
+            }
+            ws = null
+            setConn('down')
+            if (ev.code === 4001) {
+                forgetToken('This device was revoked on the Mac. Pair again to reconnect.')
+                return
+            }
+            if (!opened) {
+                // The upgrade was refused — find out whether the token is bad.
+                try {
+                    const { status } = await api('GET', '/api/session')
+                    if (status === 401) {
+                        forgetToken('This device is no longer paired. Enter a new code.')
+                        return
+                    }
+                } catch (_) { /* host unreachable: keep retrying */ }
+            }
+            scheduleReconnect()
+        }
+    }
+
+    function onMessage (msg) {
+        switch (msg.t) {
+            case 'hello':
+                backoff = 0
+                setConn('up')
+                $('host-name').textContent = msg.host || 'GlanceTerm'
+                tabs = msg.tabs || []
+                prevStatus = null
+                checkTransitions(tabs)
+                renderTabs()
+                send({ t: 'visible', visible: document.visibilityState === 'visible' })
+                if (current) {
+                    openTab(current.pty)
+                }
+                break
+            case 'tabs':
+                checkTransitions(msg.tabs || [])
+                tabs = msg.tabs || []
+                renderTabs()
+                break
+            case 'snapshot':
+                if (!current || msg.pty !== current.pty) {
+                    return
+                }
+                current.epoch = msg.epoch
+                current.seq = msg.seq
+                current.cols = msg.cols
+                current.rows = msg.rows
+                term.reset()
+                term.resize(msg.cols, msg.rows)
+                term.write(msg.data)
+                fitFont()
+                break
+            case 'data':
+            case 'resize':
+                if (!current || msg.pty !== current.pty || current.seq == null) {
+                    return
+                }
+                if (msg.seq <= current.seq) {
+                    return
+                }
+                if (msg.seq !== current.seq + 1) {
+                    // Gap: ask the host to resume from what we have (once —
+                    // the rest of the in-flight stream will gap too).
+                    if (!current.resyncAt || Date.now() - current.resyncAt > 2000) {
+                        current.resyncAt = Date.now()
+                        openTab(current.pty)
+                    }
+                    return
+                }
+                current.seq = msg.seq
+                if (msg.t === 'data') {
+                    term.write(msg.data)
+                } else {
+                    current.cols = msg.cols
+                    current.rows = msg.rows
+                    term.resize(msg.cols, msg.rows)
+                    fitFont()
+                }
+                break
+            case 'exit':
+                if (current && msg.pty === current.pty) {
+                    current = null
+                    $('pane-empty').textContent = 'This tab was closed on the Mac.'
+                    $('pane-empty').classList.remove('hidden')
+                    renderTabs()
+                }
+                break
+            case 'error':
+                console.warn('[glanceterm]', msg.message)
+                break
+            default:
+        }
+    }
+
+    document.addEventListener('visibilitychange', () => {
+        const visible = document.visibilityState === 'visible'
+        // Hidden pages drop out of the smallest-size rule on the host.
+        send({ t: 'visible', visible })
+        if (visible) {
+            unseen = 0
+            updateTitle()
+            if (!ws && token) {
+                backoff = 0
+                connect()
+            }
+            reportSize(true)
+        }
+    })
+
+    // ─── devices modal ──────────────────────────────────────────────────
+    async function showDevices () {
+        const { status, data } = await api('GET', '/api/devices')
+        if (status === 401) {
+            forgetToken('This device is no longer paired.')
+            return
+        }
+        const ul = $('device-list')
+        ul.textContent = ''
+        for (const d of data.devices || []) {
+            const li = document.createElement('li')
+            const info = document.createElement('div')
+            info.className = 'info'
+            const name = document.createElement('div')
+            name.textContent = d.name + (d.id === data.self ? ' (this device)' : '')
+            const sub = document.createElement('div')
+            sub.className = 'sub'
+            sub.textContent = `paired ${new Date(d.createdAt).toLocaleDateString()} · last seen ${new Date(d.lastSeenAt).toLocaleString()}`
+            sub.title = d.userAgent
+            info.append(name, sub)
+            const btn = document.createElement('button')
+            btn.className = 'danger'
+            btn.textContent = 'Revoke'
+            btn.addEventListener('click', async () => {
+                if (!confirm(`Revoke "${d.name}"? It will have to pair again.`)) {
+                    return
+                }
+                await api('DELETE', `/api/devices/${d.id}`)
+                if (d.id === data.self) {
+                    $('devices').classList.add('hidden')
+                    forgetToken('This device was revoked.')
+                } else {
+                    showDevices()
+                }
+            })
+            li.append(info, btn)
+            ul.appendChild(li)
+        }
+        $('btn-forget').onclick = async () => {
+            if (!confirm('Forget this device? You will need a new pairing code.')) {
+                return
+            }
+            await api('DELETE', `/api/devices/${data.self}`)
+            $('devices').classList.add('hidden')
+            forgetToken('')
+        }
+        $('devices').classList.remove('hidden')
+    }
+    $('btn-devices').addEventListener('click', () => void showDevices())
+    $('btn-devices-close').addEventListener('click', () => $('devices').classList.add('hidden'))
+
+    // ─── boot ───────────────────────────────────────────────────────────
+    function startMain () {
+        show('main')
+        ensureTerm()
+        updateNotifyHint()
+        backoff = 0
+        connect()
+    }
+
+    if ('serviceWorker' in navigator && window.isSecureContext) {
+        navigator.serviceWorker.register('/sw.js').catch(() => { /* PWA install just won't be offered */ })
+        navigator.serviceWorker.addEventListener('message', ev => {
+            if (ev.data && ev.data.type === 'open' && ev.data.pty) {
+                openTab(ev.data.pty)
+            }
+        })
+    }
+
+    if (token) {
+        startMain()
+    } else {
+        show('pair')
+    }
+})()
