@@ -1,7 +1,7 @@
 name: CI
 
 # Quality gate for every pull request and every push to main: the plugin unit
-# suites (ai-sidebar + mobile-bridge).
+# suites (ai-sidebar + mobile-bridge) and the app's main-process tests.
 #
 # NOT gated here, deliberately:
 #   - lint: the fork predates Tabby's strict eslint config and carries ~1.2k
@@ -61,4 +61,10 @@ jobs:
 
       - name: Test — mobile-bridge
         working-directory: tabby-plugin-mobile-bridge
+        run: yarn test
+
+      # Main-process remote-access host (app/lib/remote): unit tests plus an
+      # in-process HTTP/WebSocket integration test on 127.0.0.1.
+      - name: Test — app (remote access)
+        working-directory: app
         run: yarn test
