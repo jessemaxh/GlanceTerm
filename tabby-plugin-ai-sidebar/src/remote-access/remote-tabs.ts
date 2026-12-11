@@ -126,3 +126,99 @@ export function collectSeeds (
     }
     return out
 }
+
+// Terminal-generated replies that reach the frontend's input stream but are
+// not the user typing: DA1/DA2/DA3, CPR/DSR, DECRQM, focus in/out, window
+// reports, OSC and DCS replies. Mouse reports and every key still count.
+const TERMINAL_REPLY = /^\x1b(?:\[[?>=]?[\d;]*[cRnIOt]|\[[?]?[\d;]*\$y|\][\s\S]*|P[\s\S]*)$/
+
+/** True for local input that should re-activate the Mac's size vote:
+ *  keystrokes, mouse, paste (`null`) — not terminal replies. */
+export function isUserInput (data: Buffer | string | null | undefined): boolean {
+    if (data === null) {
+        return true // paste
+    }
+    if (data === undefined) {
+        return false
+    }
+    const text = typeof data === 'string' ? data : data.toString('utf8')
+    return text.length > 0 && !TERMINAL_REPLY.test(text)
+}
+
+/** Leading-edge throttle per key: the first event passes at once, then at
+ *  most one per `intervalMs`. */
+export class PerKeyThrottle {
+    private last = new Map<string, number>()
+
+    constructor (private intervalMs = 1000, private now: () => number = Date.now) { }
+
+    pass (key: string): boolean {
+        const t = this.now()
+        const prev = this.last.get(key)
+        if (prev !== undefined && t - prev < this.intervalMs) {
+            return false
+        }
+        this.last.set(key, t)
+        if (this.last.size > 500) {
+            for (const [k, v] of this.last) {
+                if (t - v > this.intervalMs) {
+                    this.last.delete(k)
+                }
+            }
+        }
+        return true
+    }
+}
+
+interface InputSource {
+    subscribe: (fn: (d: Buffer | string | null) => void) => { unsubscribe: () => void }
+}
+
+/**
+ * Watches the user-input stream (`localInput$`) of every local terminal tab
+ * and reports activity per PTY (throttled, leading edge). Programmatic
+ * writes (`sendInput` from auto-resume etc.) never reach that stream, and
+ * terminal replies are filtered, so only real keystrokes / mouse / paste on
+ * the Mac count. Used only while remote access is enabled.
+ */
+export class LocalInputWatcher {
+    private subs = new Map<unknown, { unsubscribe: () => void }>()
+
+    constructor (
+        private report: (ptyId: string) => void,
+        private throttle = new PerKeyThrottle(1000),
+        private getPtyId: (innerTab: unknown) => string | null = ptyIdOf,
+    ) { }
+
+    update (innerTabs: unknown[]): void {
+        const live = new Set(innerTabs)
+        for (const [tab, sub] of this.subs) {
+            if (!live.has(tab)) {
+                sub.unsubscribe()
+                this.subs.delete(tab)
+            }
+        }
+        for (const tab of innerTabs) {
+            const input$ = (tab as { localInput$?: InputSource } | null)?.localInput$
+            if (this.subs.has(tab) || !input$ || typeof input$.subscribe !== 'function') {
+                continue
+            }
+            this.subs.set(tab, input$.subscribe(data => {
+                if (!isUserInput(data)) {
+                    return
+                }
+                const ptyId = this.getPtyId(tab)
+                if (ptyId && this.throttle.pass(ptyId)) {
+                    this.report(ptyId)
+                }
+            }))
+        }
+    }
+
+    dispose (): void {
+        for (const sub of this.subs.values()) {
+            sub.unsubscribe()
+        }
+        this.subs.clear()
+    }
+}

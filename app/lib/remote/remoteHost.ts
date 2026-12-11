@@ -55,9 +55,11 @@ export interface RemoteHostOptions {
     mirror?: MirrorOptions
     /** Something user-visible changed (clients, devices) — refresh settings. */
     onChange?: () => void
-    /** The size the arbiter applied to a PTY, or null once it is back at the
-     *  Mac's own size. Lets the Mac's renderer draw at the same grid (M3). */
+    /** The grid the Mac's renderer must draw for a PTY (its actual size
+     *  whenever that differs from the Mac's own size), or null. */
     onEffectiveSize?: (id: string, size: { cols: number, rows: number } | null) => void
+    /** Clock (tests). */
+    now?: () => number
 }
 
 /** Request path without query/fragment, parsed without `new URL` (which
@@ -160,7 +162,14 @@ export class RemoteHost {
 
     constructor (private opts: RemoteHostOptions) {
         this.limiter = opts.limiter ?? new FailureLimiter()
-        this.arbiter = new SizeArbiter((id, size, mini) => this.applySize(id, size.cols, size.rows, mini))
+        this.arbiter = new SizeArbiter((id, size) => this.applySize(id, size.cols, size.rows), {
+            now: opts.now,
+            onCap: (id, cap) => {
+                try {
+                    this.opts.onEffectiveSize?.(id, cap)
+                } catch { /* never let the renderer notification break arbitration */ }
+            },
+        })
     }
 
     get port (): number {
@@ -558,17 +567,19 @@ export class RemoteHost {
         this.arbiter.setMini(id, cols, rows)
     }
 
+    /** Local keyboard input / paste on the Mac into this PTY's tab. */
+    noteMiniInput (id: string): void {
+        this.arbiter.noteMiniInput(id)
+    }
+
     effectiveSize (id: string): { cols: number, rows: number } | null {
         return this.arbiter.effective(id)
     }
 
-    private applySize (id: string, cols: number, rows: number, mini: { cols: number, rows: number }): void {
+    private applySize (id: string, cols: number, rows: number): void {
         try {
             this.opts.backend.resize(id, cols, rows)
         } catch { /* PTY exiting — the size no longer matters */ }
-        try {
-            this.opts.onEffectiveSize?.(id, cols === mini.cols && rows === mini.rows ? null : { cols, rows })
-        } catch { /* never let the renderer notification break arbitration */ }
         const ev = this.mirrors.get(id)?.resize(cols, rows)
         if (ev) {
             this.fanOut(id, ev)

@@ -606,27 +606,53 @@ export class XTermFrontend extends Frontend {
     setGridCap (cap: { cols: number, rows: number } | null): void {
         const prev = this.gridCap
         this.gridCap = cap ? { cols: Math.max(1, cap.cols), rows: Math.max(1, cap.rows) } : null
-        if (!this.gridCap && prev && this.naturalSize) {
-            // Leaving the cap: the fit below emits onResize if the grid
-            // changes; if it already matches, nothing needs reporting.
+        if (!this.gridCap && prev) {
+            // Leaving the cap: back to the configured font and a normal fit
+            // (which emits onResize if the grid changes).
             this.naturalSize = null
+            this.setFontSize()
+            return
         }
         this.resizeHandler()
     }
 
+    /**
+     * Draw exactly the PTY's grid. Smaller than this view → blank padding at
+     * the configured font. LARGER (the Mac isn't voting, a bigger browser
+     * is) → the font is scaled down until the whole grid fits, so nothing
+     * wraps or garbles; it returns to normal as soon as the cap is lifted.
+     * The size reported upstream stays this view's natural fit at the
+     * configured font — its vote in the arbitration.
+     */
     private fitToCap (cap: { cols: number, rows: number }): void {
+        const base = this.configuredFontSize * Math.pow(1.1, this.zoom)
+        if (this.xterm.options.fontSize !== base) {
+            this.xterm.options.fontSize = base
+        }
         const dims = this.fitAddon.proposeDimensions()
         if (!dims || !Number.isFinite(dims.cols) || !Number.isFinite(dims.rows)) {
             return
         }
-        const cols = Math.min(dims.cols, cap.cols)
-        const rows = Math.min(dims.rows, cap.rows)
-        if (cols !== this.xterm.cols || rows !== this.xterm.rows) {
-            this.xterm.resize(cols, rows)
-        }
         if (!this.naturalSize || this.naturalSize.cols !== dims.cols || this.naturalSize.rows !== dims.rows) {
             this.naturalSize = { cols: dims.cols, rows: dims.rows }
             this.resize.next({ columns: dims.cols, rows: dims.rows })
+        }
+        if (cap.cols > dims.cols || cap.rows > dims.rows) {
+            const minFont = 4
+            const scale = Math.min(dims.cols / cap.cols, dims.rows / cap.rows)
+            let size = Math.max(minFont, Math.floor(base * scale * 2) / 2)
+            this.xterm.options.fontSize = size
+            for (let i = 0; i < 40 && size > minFont; i++) {
+                const d = this.fitAddon.proposeDimensions()
+                if (!d || d.cols >= cap.cols && d.rows >= cap.rows) {
+                    break
+                }
+                size -= 0.5
+                this.xterm.options.fontSize = size
+            }
+        }
+        if (cap.cols !== this.xterm.cols || cap.rows !== this.xterm.rows) {
+            this.xterm.resize(cap.cols, cap.rows)
         }
     }
 

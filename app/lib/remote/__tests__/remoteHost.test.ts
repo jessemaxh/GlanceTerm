@@ -383,10 +383,13 @@ describe('streaming', () => {
         expect(rz).toMatchObject({ cols: 90, rows: 40 })
         expect(ctx.backend.sizes.get('p1')).toEqual([90, 40])
 
-        // The mini's own report still participates.
+        // The Mac's own size only counts while someone is typing on it.
         ctx.host.reportMiniSize('p1', 100, 30)
+        expect(ctx.backend.sizes.get('p1')).toEqual([90, 40])
+        ctx.host.noteMiniInput('p1')
         expect(ctx.backend.sizes.get('p1')).toEqual([90, 30])
         ctx.host.reportMiniSize('p1', 200, 50)
+        expect(ctx.backend.sizes.get('p1')).toEqual([90, 40])
 
         a.send({ t: 'visible', visible: false })
         await tick()

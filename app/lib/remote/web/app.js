@@ -207,18 +207,39 @@
         const wrap = $('term-wrap')
         const w = wrap.clientWidth - 8
         const h = wrap.clientHeight - 8
-        const scale = Math.min(w / (current.cols * cell.w), h / (current.rows * cell.h))
-        let size = Math.max(6, Math.min(BASE_FONT * 3, Math.floor(BASE_FONT * scale * 2) / 2))
+        // Leave room for xterm's scrollbar (~15 px) beside the grid.
+        const scale = Math.min((w - 16) / (current.cols * cell.w), h / (current.rows * cell.h))
+        const size = Math.max(6, Math.min(BASE_FONT * 3, Math.floor(BASE_FONT * scale * 2) / 2))
         term.options.fontSize = size
-        const screen = $('term').querySelector('.xterm-screen')
-        for (let i = 0; i < 12 && screen && size > 6; i++) {
-            if (screen.offsetWidth <= w && screen.offsetHeight <= h) {
-                break
-            }
-            size -= 0.5
-            term.options.fontSize = size
-        }
+        // xterm re-measures and re-lays out on the next frame; settle there.
+        settleLayout(w, h, 24)
         $('pane-size').textContent = `${current.cols}×${current.rows}`
+    }
+
+    /**
+     * After a font change: shrink the font while the grid (+ scrollbar)
+     * overflows the pane, then shrink-wrap the terminal element to exactly
+     * the grid + its scrollbar, so the grid is centred and the scrollbar
+     * sits flush with the text rather than at the far edge of the pane.
+     */
+    function settleLayout (w, h, triesLeft) {
+        requestAnimationFrame(() => {
+            const termEl = $('term')
+            const screen = termEl.querySelector('.xterm-screen')
+            const viewport = termEl.querySelector('.xterm-viewport')
+            if (!term || !screen) {
+                return
+            }
+            const sb = viewport ? Math.max(0, viewport.offsetWidth - viewport.clientWidth) : 0
+            const size = term.options.fontSize
+            if ((screen.offsetWidth + sb > w || screen.offsetHeight > h) && size > 6 && triesLeft > 0) {
+                term.options.fontSize = size - 0.5
+                settleLayout(w, h, triesLeft - 1)
+                return
+            }
+            termEl.style.width = `${screen.offsetWidth + sb}px`
+            termEl.style.height = `${screen.offsetHeight}px`
+        })
     }
 
     function reportSize (force) {

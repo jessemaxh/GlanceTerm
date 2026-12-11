@@ -49,6 +49,11 @@ export class RemoteController {
             svc.configure(raw).catch(() => undefined)
         })
         ipcMain.on('remote:tabs', (e, tabs) => this.onTabs(e.sender, tabs))
+        ipcMain.on('remote:local-input', (_e, ptyId) => {
+            try {
+                svc.localInput(ptyId)
+            } catch { /* activity hint only */ }
+        })
         ipcMain.on('remote:seed', (_e, items) => {
             try {
                 svc.seed(items)

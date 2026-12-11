@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { SizeArbiter, MIN_VIEWER_COLS, MIN_VIEWER_ROWS } from '../sizeArbiter'
 import { routeResize, safely, PtyObserver } from '../resizeRouting'
@@ -10,15 +10,23 @@ function make () {
 }
 
 describe('SizeArbiter', () => {
-    it('effective size = min over the mini and every VISIBLE viewer', () => {
+    it('effective size = min over every VISIBLE viewer (Mac idle: its size does not count)', () => {
         const { a, applied } = make()
         a.track('p', 200, 50)
         expect(applied).toEqual([])
         a.setViewer('p', 'v1', 120, 60, true)
-        expect(a.effective('p')).toEqual({ cols: 120, rows: 50 })
+        expect(a.effective('p')).toEqual({ cols: 120, rows: 60 })
         a.setViewer('p', 'v2', 150, 40, true)
         expect(a.effective('p')).toEqual({ cols: 120, rows: 40 })
-        expect(applied).toEqual([['p', 120, 50], ['p', 120, 40]])
+        expect(applied).toEqual([['p', 120, 60], ['p', 120, 40]])
+    })
+
+    it('while the Mac is active its size joins the minimum', () => {
+        const { a } = make()
+        a.track('p', 200, 50)
+        a.setViewer('p', 'v1', 120, 60, true)
+        a.noteMiniInput('p')
+        expect(a.effective('p')).toEqual({ cols: 120, rows: 50 })
     })
 
     it('hidden viewers drop out; no visible viewer → back to the mini size', () => {
@@ -40,6 +48,7 @@ describe('SizeArbiter', () => {
         const { a, applied } = make()
         a.track('p', 200, 50)
         a.setViewer('p', 'v', 100, 30, true)
+        a.noteMiniInput('p')
         a.setMini('p', 90, 40)
         expect(a.effective('p')).toEqual({ cols: 90, rows: 30 })
         const n = applied.length
@@ -127,5 +136,70 @@ describe('SizeArbiter apply carries the mini size (M3)', () => {
             ['p', { cols: 100, rows: 30 }, { cols: 200, rows: 50 }],
             ['p', { cols: 200, rows: 50 }, { cols: 200, rows: 50 }],
         ])
+    })
+})
+
+describe('decision 4 revision: the Mac votes only while active', () => {
+    function arb () {
+        let t = 1_000_000
+        const applied: [string, number, number][] = []
+        const caps: [string, unknown][] = []
+        const a = new SizeArbiter((id, s) => applied.push([id, s.cols, s.rows]), {
+            now: () => t,
+            onCap: (id, cap) => caps.push([id, cap]),
+        })
+        return { a, applied, caps, advance: (ms: number) => { t += ms; vi.advanceTimersByTime(ms) } }
+    }
+
+    beforeEach(() => {
+        vi.useFakeTimers()
+    })
+    afterEach(() => {
+        vi.useRealTimers()
+    })
+
+    it('Mac inactive → PTY = browser size, even when larger than the Mac (the real-app 800×600 case)', () => {
+        const { a, caps } = arb()
+        a.track('p', 40, 33)
+        a.setViewer('p', 'browser', 300, 55, true)
+        expect(a.effective('p')).toEqual({ cols: 300, rows: 55 })
+        // The Mac must draw the larger grid (scaled down): cap reported.
+        expect(caps).toEqual([['p', { cols: 300, rows: 55 }]])
+    })
+
+    it('Mac input → min(Mac, browser) at once; 5 min later back to the browser size', () => {
+        const { a, applied, advance } = arb()
+        a.track('p', 40, 33)
+        a.setViewer('p', 'browser', 300, 55, true)
+        a.noteMiniInput('p')
+        expect(applied[applied.length - 1]).toEqual(['p', 40, 33])
+        advance(4 * 60_000)
+        a.noteMiniInput('p') // typing again restarts the 5 minutes
+        advance(4 * 60_000)
+        expect(a.miniActive('p')).toBe(true)
+        expect(applied[applied.length - 1]).toEqual(['p', 40, 33])
+        advance(60_000 + 20)
+        expect(a.miniActive('p')).toBe(false)
+        expect(applied[applied.length - 1]).toEqual(['p', 300, 55])
+    })
+
+    it('no visible browser → exactly the Mac size, active or not; cap cleared', () => {
+        const { a, caps } = arb()
+        a.track('p', 40, 33)
+        a.setViewer('p', 'browser', 300, 55, true)
+        a.setViewerVisible('browser', false)
+        expect(a.effective('p')).toEqual({ cols: 40, rows: 33 })
+        expect(caps[caps.length - 1]).toEqual(['p', null])
+    })
+
+    it('a Mac window resize alone re-sends the cap so its grid keeps matching the PTY', () => {
+        const { a, caps, applied } = arb()
+        a.track('p', 100, 30)
+        a.setViewer('p', 'browser', 100, 30, true)
+        expect(caps).toEqual([])
+        const n = applied.length
+        a.setMini('p', 80, 24)
+        expect(applied.length).toBe(n) // PTY unchanged (Mac idle)
+        expect(caps).toEqual([['p', { cols: 100, rows: 30 }]])
     })
 })

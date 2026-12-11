@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
+import { Subject } from 'rxjs'
 
-import { applyGridCap, collectSeeds, ptyIdOf, toRemoteTabs, TabStateLike } from '../remote-access/remote-tabs'
+import { applyGridCap, collectSeeds, isUserInput, LocalInputWatcher, PerKeyThrottle, ptyIdOf, toRemoteTabs, TabStateLike } from '../remote-access/remote-tabs'
 
 function state (over: Partial<TabStateLike> = {}): TabStateLike {
     return {
@@ -72,5 +73,69 @@ describe('collectSeeds (M4/M5)', () => {
         const b = { session: { getID: () => 'p2' }, frontend: { serializeForRemote: () => { throw new Error('x') } } }
         const ssh = { frontend: { serializeForRemote: () => 'nope' } }
         expect(collectSeeds([a, b, ssh])).toEqual([{ ptyId: 'p1', data: 'screen-1' }])
+    })
+})
+
+describe('local input activity (decision 4 revision)', () => {
+    it('isUserInput: keys, mouse and paste count; terminal replies do not', () => {
+        for (const d of ['a', '\r', '\x1b[A', '\x1b[1;5D', '\x1b[15~', '\x03', '\x1b[<0;10;5M', '\x1b[M !!', Buffer.from('ls\r')]) {
+            expect(isUserInput(d as any)).toBe(true)
+        }
+        expect(isUserInput(null)).toBe(true) // paste
+        for (const d of ['\x1b[?1;2c', '\x1b[>0;276;0c', '\x1b[12;40R', '\x1b[0n', '\x1b[?2004;2$y', '\x1b[I', '\x1b[O', '\x1b]11;rgb:0000/0000/0000\x07', '\x1bP1$r0m\x1b\\', '\x1b[8;24;80t', '']) {
+            expect(isUserInput(d)).toBe(false)
+        }
+        expect(isUserInput(undefined)).toBe(false)
+    })
+
+    it('PerKeyThrottle: leading edge per key, then one per interval', () => {
+        let t = 0
+        const th = new PerKeyThrottle(1000, () => t)
+        expect(th.pass('a')).toBe(true)
+        expect(th.pass('b')).toBe(true)
+        t = 999
+        expect(th.pass('a')).toBe(false)
+        t = 1000
+        expect(th.pass('a')).toBe(true)
+    })
+
+    it('LocalInputWatcher reports user input per PTY; programmatic writes and replies never count', () => {
+        const reports: string[] = []
+        let t = 0
+        const w = new LocalInputWatcher(id => reports.push(id), new PerKeyThrottle(1000, () => t))
+        const sent: string[] = []
+        const mk = (id: string) => {
+            const localInput$ = new Subject<string | null>()
+            return {
+                session: { getID: () => id },
+                localInput$,
+                // What auto-resume / seeds use — must not count.
+                sendInput: (d: string) => { sent.push(d) },
+            }
+        }
+        const a = mk('pty-a')
+        const b = mk('pty-b')
+        w.update([a, b])
+        a.sendInput('claude --resume x\r')
+        b.sendInput('anything')
+        expect(reports).toEqual([])
+        a.localInput$.next('\x1b[12;40R') // CPR reply from the terminal
+        expect(reports).toEqual([])
+        a.localInput$.next('h')
+        a.localInput$.next('i')            // throttled
+        b.localInput$.next(null)           // paste
+        expect(reports).toEqual(['pty-a', 'pty-b'])
+        t = 1500
+        a.localInput$.next('!')
+        expect(reports).toEqual(['pty-a', 'pty-b', 'pty-a'])
+        // Closed tabs are unsubscribed; dispose stops everything.
+        w.update([b])
+        t = 5000
+        a.localInput$.next('x')
+        expect(reports).toHaveLength(3)
+        w.dispose()
+        b.localInput$.next('y')
+        expect(reports).toHaveLength(3)
+        expect(sent).toHaveLength(2)
     })
 })

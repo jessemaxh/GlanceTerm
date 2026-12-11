@@ -266,6 +266,13 @@ export class RemoteService {
         return this.status()
     }
 
+    /** Local keyboard input / paste on the Mac into this PTY's tab. */
+    localInput (ptyId: unknown): void {
+        if (typeof ptyId === 'string' && ptyId.length < 100) {
+            this.host?.noteMiniInput(ptyId)
+        }
+    }
+
     setTabs (source: number, tabs: RemoteTab[]): void {
         if (!Array.isArray(tabs)) {
             return

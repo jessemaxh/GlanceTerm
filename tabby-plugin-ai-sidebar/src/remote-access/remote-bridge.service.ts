@@ -5,7 +5,7 @@ import { AppService, ConfigService } from 'tabby-core'
 
 import { TabMonitor } from '../tab-monitor'
 import { UnreadService } from '../unread.service'
-import { applyGridCap, collectSeeds, toRemoteTabs } from './remote-tabs'
+import { applyGridCap, collectSeeds, LocalInputWatcher, toRemoteTabs } from './remote-tabs'
 
 export interface RemoteNetwork {
     key: string
@@ -61,6 +61,8 @@ export class RemoteBridgeService implements OnDestroy {
     private ipc: any | null = null
     private configSub?: Subscription
     private tabsSub?: Subscription
+    /** Local keyboard/paste activity → main (only while enabled). */
+    private inputWatcher = new LocalInputWatcher(ptyId => this.ipc?.send('remote:local-input', ptyId))
     private lastConfig = ''
     private lastTabs = ''
 
@@ -217,10 +219,14 @@ export class RemoteBridgeService implements OnDestroy {
             this.lastTabs = ''
             this.tabsSub = combineLatest([this.monitor.states$, this.unread.count$])
                 .pipe(debounceTime(250))
-                .subscribe(([states]) => this.pushTabs(states))
+                .subscribe(([states]) => {
+                    this.pushTabs(states)
+                    this.inputWatcher.update(states.map(st => st.innerTab))
+                })
         } else if (!cfg.enabled && this.tabsSub) {
             this.tabsSub.unsubscribe()
             this.tabsSub = undefined
+            this.inputWatcher.dispose()
         }
     }
 
@@ -241,5 +247,6 @@ export class RemoteBridgeService implements OnDestroy {
     ngOnDestroy (): void {
         this.configSub?.unsubscribe()
         this.tabsSub?.unsubscribe()
+        this.inputWatcher.dispose()
     }
 }
