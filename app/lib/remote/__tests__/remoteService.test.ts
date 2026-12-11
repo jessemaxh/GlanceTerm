@@ -44,6 +44,7 @@ let events: unknown[][] = []
 let svc: RemoteService | null = null
 let devices: DeviceStore | null = null
 let creds: CredentialStore | null = null
+let notes: [string, string][] = []
 
 function makeService (): RemoteService {
     devices = new DeviceStore(path.join(dir, 'devices.json'))
@@ -61,6 +62,10 @@ function makeService (): RemoteService {
         hostName: 'test',
         retryMs: 60_000,
         bindAddressFor: a => a.address in BIND ? BIND[a.address] : a.address,
+        // Loopback stands in for the networks, so the peer filter (tested in
+        // remoteHost.test.ts) is off here.
+        peersFor: () => undefined,
+        notify: (title, body) => notes.push([title, body]),
     })
 }
 
@@ -115,6 +120,7 @@ beforeEach(() => {
     ptys = new FakePtys()
     candidates = [LAN]
     events = []
+    notes = []
 })
 afterEach(async () => {
     await svc?.shutdown()
@@ -281,5 +287,78 @@ describe('L3: bind failures are reported precisely', () => {
             svc = null
             await new Promise(r => blocker.close(r))
         }
+    })
+})
+
+describe('busy chain recovers from failures (review r2)', () => {
+    it('a CA write error becomes an error state, later configures work, shutdown resolves, nothing rejects', async () => {
+        const ro = path.join(dir, 'ro')
+        fs.mkdirSync(ro)
+        fs.chmodSync(ro, 0o500)
+        const unhandled: unknown[] = []
+        const onUnhandled = (e: unknown) => unhandled.push(e)
+        process.on('unhandledRejection', onUnhandled)
+        try {
+            devices = new DeviceStore(path.join(dir, 'devices.json'))
+            creds = new CredentialStore(path.join(dir, 'account.json'))
+            await creds.set(USER, PASSWORD)
+            svc = new RemoteService({
+                ptys, broadcast: () => undefined, devices: () => devices!, credentials: () => creds!,
+                caDir: path.join(ro, 'ca'), assets: () => ({}), detectNetworks: () => Promise.resolve([LAN]),
+                loadTls: () => ({ tls: null, problem: null }), retryMs: 60_000,
+                bindAddressFor: a => a.address in BIND ? BIND[a.address] : a.address, peersFor: () => undefined,
+            })
+            await expect(svc.configure({ enabled: true, port: 0, approvedNetworks: [LAN.key] })).resolves.toBeUndefined()
+            expect(svc.status().state).toBe('error')
+            expect(svc.status().message).toMatch(/EACCES|permission/i)
+            fs.chmodSync(ro, 0o700)
+            await expect(svc.configure({ enabled: false, port: 0, approvedNetworks: [] })).resolves.toBeUndefined()
+            expect(svc.status().state).toBe('off')
+            await expect(svc.configure({ enabled: true, port: 0, approvedNetworks: [LAN.key] })).resolves.toBeUndefined()
+            expect(svc.status().state).toBe('listening')
+            await expect(svc.recheckNow()).resolves.toBeUndefined()
+            await expect(svc.shutdown()).resolves.toBeUndefined()
+            svc = null
+            await new Promise(r => setTimeout(r, 20))
+            expect(unhandled).toEqual([])
+        } finally {
+            fs.chmodSync(ro, 0o700)
+            process.off('unhandledRejection', onUnhandled)
+        }
+    })
+
+    it('set-password reports success once the password changed, even if a later step fails', async () => {
+        const s = await start([LAN.key])
+        await login(s)
+        const orig = devices!.revokeAll.bind(devices!)
+        devices!.revokeAll = () => { throw new Error('disk full') }
+        try {
+            const r = await s.setPassword(USER, 'another long password')
+            expect(r.warning).toMatch(/disk full/)
+            expect(await creds!.verify(USER, 'another long password')).toBe(true)
+        } finally {
+            devices!.revokeAll = orig
+        }
+    })
+})
+
+describe('login lockout notifies the owner once (review r2)', () => {
+    it('posts one Mac notification per lockout', async () => {
+        svc = makeService()
+        await creds!.set(USER, PASSWORD)
+        const deps: any = (svc as any).deps
+        deps.loginGate = { baseDelayMs: 0, globalMax: 3 }
+        await svc.configure({ enabled: true, port: 0, approvedNetworks: [LAN.key] })
+        for (let i = 0; i < 6; i++) {
+            await req(svc, 'POST', '127.0.0.1', LAN.address, '/api/login', { username: USER, password: 'wrong wrong' })
+        }
+        expect(notes).toHaveLength(1)
+        expect(notes[0][0]).toMatch(/logins paused/)
+        expect(svc.status().loginLockedUntil).not.toBeNull()
+        svc.unlockLogin()
+        for (let i = 0; i < 3; i++) {
+            await req(svc, 'POST', '127.0.0.1', LAN.address, '/api/login', { username: USER, password: 'wrong wrong' })
+        }
+        expect(notes).toHaveLength(2)
     })
 })

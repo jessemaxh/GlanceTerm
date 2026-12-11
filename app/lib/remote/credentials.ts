@@ -113,30 +113,42 @@ export class CredentialStore {
 
 export interface LoginGateOptions {
     now?: Clock
-    /** Per-IP: delay after the n-th failure = min(base · 2^(n−1), max). */
+    /** Per-IP: delay after the n-th attempt = min(base · 2^(n−1), max). */
     baseDelayMs?: number
     maxDelayMs?: number
     /** Global: this many failures (all IPs) within the window lock logins. */
     globalMax?: number
     globalWindowMs?: number
     globalLockMs?: number
+    /** Password checks running at once, across all IPs (scrypt uses the
+     *  libuv threadpool — keep it free for everything else). */
+    maxInFlight?: number
+    /** Called once each time the global lockout engages. */
+    onLock?: (until: number) => void
 }
 
 /**
  * Brute-force protection for the login form.
- *   - Per IP: exponential backoff. An attempt inside the backoff window is
- *     refused without checking the password and without counting.
+ *
+ * Every check happens SYNCHRONOUSLY before the (async) password hash, and
+ * the attempt is reserved up front: it is counted as a failure, sets the
+ * per-IP backoff and enters the global window before scrypt starts. A
+ * success then refunds it. So a burst of simultaneous requests cannot slip
+ * past the backoff or the lockout while earlier hashes are still running.
+ *   - At most one check per IP and `maxInFlight` overall run at a time;
+ *     anything beyond that fails immediately (uniform answer, no hashing).
+ *   - Per IP: exponential backoff; inside the window → refused, not hashed.
  *   - Global: after `globalMax` failures in `globalWindowMs`, every login is
  *     refused for `globalLockMs` (the owner can lift it in settings, and a
- *     password change lifts it too).
+ *     password change lifts it too). `onLock` fires once per lockout.
  * A hostile page in the owner's browser can't feed this: cross-site requests
  * are rejected before they reach the gate (RemoteHost), and already
  * logged-in devices authenticate with their token, which is never blocked.
- * Every failure — wrong user, wrong password, backoff, lockout — returns the
- * same answer.
  */
 export class LoginGate {
     private perIp = new Map<string, { failures: number, nextAt: number }>()
+    private inFlightIps = new Set<string>()
+    private inFlight = 0
     private global: number[] = []
     private lockedUntil = 0
     private readonly now: Clock
@@ -145,18 +157,25 @@ export class LoginGate {
     private readonly globalMax: number
     private readonly globalWindow: number
     private readonly globalLock: number
+    private readonly maxInFlight: number
 
-    constructor (private store: CredentialStore, opts: LoginGateOptions = {}) {
+    constructor (private store: CredentialStore, private opts: LoginGateOptions = {}) {
         this.now = opts.now ?? Date.now
         this.base = opts.baseDelayMs ?? 1000
         this.max = opts.maxDelayMs ?? 5 * 60_000
         this.globalMax = opts.globalMax ?? 20
         this.globalWindow = opts.globalWindowMs ?? 15 * 60_000
         this.globalLock = opts.globalLockMs ?? 15 * 60_000
+        this.maxInFlight = opts.maxInFlight ?? 2
     }
 
     globalLockedUntil (): number | null {
         return this.lockedUntil > this.now() ? this.lockedUntil : null
+    }
+
+    /** Password checks currently running (tests / diagnostics). */
+    get running (): number {
+        return this.inFlight
     }
 
     unlock (): void {
@@ -166,32 +185,62 @@ export class LoginGate {
     }
 
     async attempt (ip: string, username: unknown, password: unknown): Promise<'ok' | 'fail'> {
+        // ── everything up to `await` is synchronous: no interleaving ──
         const now = this.now()
         if (this.lockedUntil > now) {
             return 'fail'
         }
-        const e = this.perIp.get(ip)
-        if (e && now < e.nextAt) {
+        if (this.inFlightIps.has(ip) || this.inFlight >= this.maxInFlight) {
             return 'fail'
         }
-        if (await this.store.verify(username, password)) {
+        const prev = this.perIp.get(ip)
+        if (prev && now < prev.nextAt) {
+            return 'fail'
+        }
+        // Reserve: count as a failure now; refunded on success.
+        const rec = prev ? { ...prev } : { failures: 0, nextAt: 0 }
+        rec.failures++
+        rec.nextAt = now + Math.min(this.base * 2 ** (rec.failures - 1), this.max)
+        this.perIp.set(ip, rec)
+        this.global = this.global.filter(t => now - t < this.globalWindow)
+        this.global.push(now)
+        let lockedHere = false
+        if (this.global.length >= this.globalMax) {
+            this.lockedUntil = now + this.globalLock
+            this.global = []
+            lockedHere = true
+        }
+        this.inFlightIps.add(ip)
+        this.inFlight++
+        let ok = false
+        try {
+            ok = await this.store.verify(username, password)
+        } catch {
+            ok = false
+        } finally {
+            this.inFlightIps.delete(ip)
+            this.inFlight--
+        }
+        if (ok) {
+            // Refund the reservation.
             this.perIp.delete(ip)
+            const i = this.global.lastIndexOf(now)
+            if (i >= 0) {
+                this.global.splice(i, 1)
+            }
+            if (lockedHere) {
+                this.lockedUntil = 0
+            }
             return 'ok'
         }
-        const after = this.now()
-        const rec = this.perIp.get(ip) ?? { failures: 0, nextAt: 0 }
-        rec.failures++
-        rec.nextAt = after + Math.min(this.base * 2 ** (rec.failures - 1), this.max)
-        this.perIp.set(ip, rec)
-        this.global = this.global.filter(t => after - t < this.globalWindow)
-        this.global.push(after)
-        if (this.global.length >= this.globalMax) {
-            this.lockedUntil = after + this.globalLock
-            this.global = []
+        if (lockedHere) {
+            try {
+                this.opts.onLock?.(this.lockedUntil)
+            } catch { /* notification only */ }
         }
         if (this.perIp.size > 1000) {
             for (const [k, v] of this.perIp) {
-                if (v.nextAt < after - this.max) {
+                if (v.nextAt < now - this.max) {
                     this.perIp.delete(k)
                 }
             }

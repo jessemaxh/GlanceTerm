@@ -120,8 +120,10 @@ import { RemoteAccessConfig, RemoteBridgeService, RemoteNetwork, RemoteStatus } 
                     each device you log in from (the login page has a download link and step-by-step instructions) and
                     check that its fingerprint matches this one. A browser that hasn't trusted it shows a certificate
                     warning — install the CA instead of clicking through. The CA is restricted to private-network IP
-                    addresses, so it can't vouch for any website.
+                    addresses, so it can't vouch for any website. On macOS, in Keychain Access set <b>only</b>
+                    “Secure Sockets Layer (SSL)” to <i>Always Trust</i> — not “When using this certificate”.
                 </p>
+                <div class="alert alert-warning small py-2" *ngIf="s.caNotice">{{ s.caNotice }}</div>
                 <div class="small" *ngIf="s.ca">
                     SHA-256 fingerprint:<br>
                     <code class="user-select-all gt-fp">{{ s.ca.fingerprint }}</code>
@@ -238,7 +240,7 @@ export class RemoteSettingsComponent implements OnInit, OnDestroy {
         try {
             const r = await this.bridge.setPassword(this.username, this.password)
             this.passwordResult = r?.ok
-                ? { ok: true, message: s.account.set ? 'Password changed — all devices signed out' : 'Password set' }
+                ? { ok: !r.message, message: r.message ?? (s.account.set ? 'Password changed — all devices signed out' : 'Password set') }
                 : { ok: false, message: r?.message ?? 'Failed' }
             if (r?.ok) {
                 this.password = ''

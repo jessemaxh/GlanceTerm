@@ -30,6 +30,7 @@ export interface RemoteStatus {
     account: { username: string | null, set: boolean, changedAt: number | null }
     loginLockedUntil: number | null
     ca: { fingerprint: string, path: string } | null
+    caNotice: string | null
     tlsNames: string[]
     tlsValidTo: number | null
     tlsProblem: string | null

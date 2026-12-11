@@ -16,7 +16,9 @@
     <li><a href="/ca.crt" download="GlanceTerm-Local-CA.crt">Download the GlanceTerm CA</a>.</li>
     <li>This page is plain HTTP, so <b>verify the file</b>: in Keychain Access compare its SHA-256 fingerprint
       with the one shown on the Mac (AI sidebar gear → Remote Access). Don't trust it if they differ.</li>
-    <li>macOS: drag it into the <b>login</b> keychain, double-click it, Trust → <b>Always Trust</b>.</li>
+    <li>macOS: drag it into the <b>login</b> keychain, double-click it, expand Trust and set <b>only</b>
+      “Secure Sockets Layer (SSL)” to <b>Always Trust</b> (leave “When using this certificate” on
+      <i>Use System Defaults</i>).</li>
     <li>Restart the browser and open the HTTPS address above.</li>
   </ol>
   <p class="muted">Nothing else is served here — no login, no terminal.</p>

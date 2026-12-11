@@ -48,11 +48,43 @@ export const LEAF_RENEW_MS = 30 * 24 * 3600_000
 const DAY = 24 * 3600_000
 const HOUR = 3600_000
 
-function name (cn: string): x509.Name {
-    const rdn = (type: string, value: string) => new x509.RelativeDistinguishedName([
+function rdn (type: string, value: string): x509.RelativeDistinguishedName {
+    return new x509.RelativeDistinguishedName([
         new x509.AttributeTypeAndValue({ type, value: new x509.AttributeValue({ utf8String: value }) }),
     ])
+}
+
+/** `O=GlanceTerm` — the permitted directoryName subtree. Every subject this
+ *  CA issues starts with it (same encoding), so it stays inside. */
+function orgName (): x509.Name {
+    return new x509.Name([rdn(OID_O, 'GlanceTerm')])
+}
+
+function name (cn: string): x509.Name {
     return new x509.Name([rdn(OID_O, 'GlanceTerm'), rdn(OID_CN, cn)])
+}
+
+/** Name forms the CA's nameConstraints must cover (GeneralName CHOICE tags). */
+export const CONSTRAINED_FORMS = ['rfc822Name', 'dNSName', 'directoryName', 'uniformResourceIdentifier', 'iPAddress'] as const
+
+/** Which of CONSTRAINED_FORMS a CA certificate's permitted subtrees cover;
+ *  an older CA missing some must be regenerated. */
+export function constrainedForms (certPem: string): string[] {
+    const cert = AsnConvert.parse(new crypto.X509Certificate(certPem).raw, x509.Certificate)
+    const nc = cert.tbsCertificate.extensions?.find(e => e.extnID === x509.id_ce_nameConstraints)
+    if (!nc?.critical) {
+        return []
+    }
+    const parsed = AsnConvert.parse(nc.extnValue.buffer, x509.NameConstraints)
+    const forms = new Set<string>()
+    for (const t of parsed.permittedSubtrees ?? []) {
+        for (const f of CONSTRAINED_FORMS) {
+            if ((t.base as any)[f] !== undefined) {
+                forms.add(f)
+            }
+        }
+    }
+    return CONSTRAINED_FORMS.filter(f => forms.has(f))
 }
 
 function ext (id: string, critical: boolean, value: unknown): x509.Extension {
@@ -148,6 +180,12 @@ export function createCa (now = Date.now()): IssuedCert {
         ...PERMITTED_IPV4.map(c => new x509.GeneralSubtree({ base: ipConstraint(c) })),
         new x509.GeneralSubtree({ base: ipConstraint(PERMITTED_IPV6) }),
         new x509.GeneralSubtree({ base: new x509.GeneralName({ dNSName: PERMITTED_DNS }) }),
+        // Every other name form a verifier might match is confined too, so a
+        // leaked key can't mint S/MIME (email), EAP (CN-only, matched as a
+        // directoryName) or other certificates a trusting device accepts.
+        new x509.GeneralSubtree({ base: new x509.GeneralName({ rfc822Name: PERMITTED_DNS }) }),
+        new x509.GeneralSubtree({ base: new x509.GeneralName({ uniformResourceIdentifier: PERMITTED_DNS }) }),
+        new x509.GeneralSubtree({ base: new x509.GeneralName({ directoryName: orgName() }) }),
     ]
     const tbs = new x509.TBSCertificate({
         version: x509.Version.v3,
@@ -231,6 +269,9 @@ export interface LocalCaFiles {
     certPem: string
     keyPem: string
     certPath: string
+    /** Set when an existing CA was replaced automatically (e.g. it predates
+     *  the full name constraints) — devices must trust the new one. */
+    replacedReason?: string
 }
 
 /**
@@ -240,18 +281,25 @@ export interface LocalCaFiles {
 export function loadOrCreateCa (dir: string, regenerate = false, now = Date.now()): LocalCaFiles {
     const certPath = path.join(dir, 'ca.crt')
     const keyPath = path.join(dir, 'ca.key')
+    let replacedReason: string | undefined = undefined
     if (!regenerate) {
         try {
             const certPem = fs.readFileSync(certPath, 'utf8')
             const keyPem = fs.readFileSync(keyPath, 'utf8')
             const x = new crypto.X509Certificate(certPem)
+            const complete = constrainedForms(certPem).length === CONSTRAINED_FORMS.length
             if (x.checkPrivateKey(crypto.createPrivateKey(keyPem)) && Date.parse(x.validTo) > now + 30 * DAY) {
-                return { certPem, keyPem, certPath }
+                if (complete) {
+                    return { certPem, keyPem, certPath }
+                }
+                replacedReason = 'The certificate authority was upgraded to stricter name constraints. Install and trust the new CA on each device.'
+            } else {
+                replacedReason = 'The certificate authority was unusable or about to expire and was replaced. Install and trust the new CA on each device.'
             }
         } catch { /* missing or unusable → create */ }
     }
     const ca = createCa(now)
     writeSecret(keyPath, ca.keyPem, 0o600)
     writeSecret(certPath, ca.certPem, 0o644)
-    return { certPem: ca.certPem, keyPem: ca.keyPem, certPath }
+    return { certPem: ca.certPem, keyPem: ca.keyPem, certPath, replacedReason }
 }

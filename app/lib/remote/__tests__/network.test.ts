@@ -4,7 +4,7 @@ import * as path from 'path'
 import { execFileSync } from 'child_process'
 import { describe, expect, it } from 'vitest'
 
-import { detectNetworks, endpointsFor, isCgnatIPv4, isPrivateIPv4, loadTls, sameAddressSet, servableFrom, subnetOf, TlsMaterial } from '../network'
+import { detectNetworks, endpointsFor, inSubnet, isCgnatIPv4, isPrivateIPv4, loadTls, peerAllowed, peersFor, sameAddressSet, servableFrom, subnetOf, TailscaleIpCache, TlsMaterial } from '../network'
 
 function v4 (address: string, internal = false, cidr: string | null = null): os.NetworkInterfaceInfo {
     return { address, family: 'IPv4', internal, netmask: '255.255.255.0', mac: '00:00:00:00:00:00', cidr }
@@ -135,5 +135,47 @@ describe('L3: loadTls', () => {
         } finally {
             fs.rmSync(dir, { recursive: true, force: true })
         }
+    })
+})
+
+describe('peer filter (review r2)', () => {
+    it('inSubnet / peerAllowed, incl. IPv4-mapped IPv6 sources', () => {
+        expect(inSubnet('192.168.1.77', '192.168.1.0/24')).toBe(true)
+        expect(inSubnet('192.168.2.1', '192.168.1.0/24')).toBe(false)
+        expect(inSubnet('100.101.1.1', '100.64.0.0/10')).toBe(true)
+        expect(inSubnet('100.128.0.1', '100.64.0.0/10')).toBe(false)
+        expect(peerAllowed('::ffff:192.168.1.77', ['192.168.1.0/24'])).toBe(true)
+        expect(peerAllowed('::FFFF:192.168.64.2', ['192.168.1.0/24'])).toBe(false)
+        // A VM on bridge100 / an Internet Sharing client reaching the en0 address:
+        expect(peerAllowed('192.168.64.5', ['192.168.1.0/24'])).toBe(false)
+        expect(peerAllowed('fe80::1', ['192.168.1.0/24'])).toBe(false)
+        expect(peerAllowed('', ['192.168.1.0/24'])).toBe(false)
+        expect(peerAllowed(undefined, ['192.168.1.0/24'])).toBe(false)
+        expect(peerAllowed('1.2.3.4', undefined)).toBe(true)
+    })
+
+    it('each served network allows only its own subnet; Tailscale the tailnet range', () => {
+        const nets = detectNetworks({
+            en0: [v4('192.168.1.20', false, '192.168.1.20/24')],
+            utun4: [v4('100.101.102.103', false, '100.101.102.103/32')],
+        }, new Set(['100.101.102.103']))
+        const served = servableFrom(nets, nets.map(n => n.key))
+        expect(served.map(a => a.peers)).toEqual([['192.168.1.0/24'], ['100.64.0.0/10']])
+        expect(peersFor({ kind: 'lan', subnet: '10.0.0.0/8' })).toEqual(['10.0.0.0/8'])
+    })
+})
+
+describe('Tailscale IP cache (review r2)', () => {
+    it('holds the last good set for 10 minutes across failed/empty probes', () => {
+        const c = new TailscaleIpCache(600_000)
+        const good = new Set(['100.101.102.103'])
+        expect(c.update(good, 0)).toBe(good)
+        expect(c.update(null, 60_000)).toBe(good)
+        expect(c.update(new Set(), 599_999)).toBe(good)
+        expect(c.update(null, 600_000)).toBeNull()
+        // Once dropped, a failed probe stays failed.
+        expect(c.update(null, 600_001)).toBeNull()
+        const next = new Set(['100.90.1.1'])
+        expect(c.update(next, 700_000)).toBe(next)
     })
 })

@@ -1,6 +1,6 @@
 import * as os from 'os'
 import * as path from 'path'
-import { ipcMain, shell, WebContents } from 'electron'
+import { ipcMain, Notification, shell, WebContents } from 'electron'
 
 import { PTYManager } from '../pty'
 import { DeviceStore } from './devices'
@@ -37,16 +37,28 @@ export class RemoteController {
                 return this.credentials
             },
             caDir: defaultCaDir(),
+            notify: (title, body) => {
+                if (Notification.isSupported()) {
+                    new Notification({ title, body }).show()
+                }
+            },
             assets: webAssets,
         })
         const svc = this.service
-        ipcMain.on('remote:configure', (_e, raw) => void svc.configure(raw))
+        ipcMain.on('remote:configure', (_e, raw) => {
+            svc.configure(raw).catch(() => undefined)
+        })
         ipcMain.on('remote:tabs', (e, tabs) => this.onTabs(e.sender, tabs))
-        ipcMain.on('remote:seed', (_e, items) => svc.seed(items))
+        ipcMain.on('remote:seed', (_e, items) => {
+            try {
+                svc.seed(items)
+            } catch { /* a bad seed must not throw out of IPC */ }
+        })
         ipcMain.handle('remote:status', () => svc.statusFresh())
         ipcMain.handle('remote:set-password', async (_e, username: unknown, password: unknown) => {
             try {
-                return { ok: true, status: await svc.setPassword(String(username ?? ''), String(password ?? '')) }
+                const r = await svc.setPassword(String(username ?? ''), String(password ?? ''))
+                return { ok: true, message: r.warning ?? undefined, status: r.status }
             } catch (e: any) {
                 return { ok: false, message: String(e?.message ?? e), status: svc.status() }
             }
@@ -61,7 +73,8 @@ export class RemoteController {
         })
         ipcMain.handle('remote:revoke', (_e, id: string) => svc.revoke(String(id)))
         ipcMain.handle('remote:fetch-cert', async () => {
-            const result = await fetchTailscaleCert()
+            const result: { ok: boolean, message: string } = await fetchTailscaleCert()
+                .catch((e: any) => ({ ok: false, message: String(e?.message ?? e) }))
             if (result.ok && svc.status().enabled) {
                 await svc.restart()
             }

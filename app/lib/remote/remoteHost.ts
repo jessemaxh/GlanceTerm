@@ -6,6 +6,7 @@ import { WebSocketServer, WebSocket } from 'ws'
 
 import { CloseCode, ClientMessage, HostMessage, RemoteTab, RemoteTabWithWindow } from './protocol'
 import { DeviceStore, FailureLimiter, PublicDevice } from './devices'
+import { peerAllowed } from './network'
 import { MirrorOptions, PtyMirror, StreamEvent } from './screenMirror'
 import { SizeArbiter } from './sizeArbiter'
 
@@ -75,6 +76,9 @@ export interface ListenAddress {
     iface?: string
     label?: string
     networkKey?: string
+    /** CIDRs a connection's source must be in (network.peerAllowed).
+     *  Undefined = no filter — loopback tests only. */
+    peers?: string[]
 }
 
 export interface ListenerTls {
@@ -129,6 +133,10 @@ const AUTH_PREFIX = 'auth.'
 const MAX_INPUT = 64 * 1024
 const MAX_BUFFERED = 8 * 1024 * 1024
 const MAX_BODY = 4 * 1024
+/** Per listener (net.Server.maxConnections). */
+export const MAX_CONNECTIONS = 128
+/** Per source address, across all listeners. */
+export const MAX_PER_IP = 16
 export const LOGIN_FAILED = 'Login failed. Check the username and password set in GlanceTerm → Remote Access on the Mac. After repeated failures logins pause for a while.'
 
 function bearerToken (req: http.IncomingMessage): string | null {
@@ -148,6 +156,7 @@ export class RemoteHost {
     private limiter: FailureLimiter
     private boundPort = 0
     private running = false
+    private perIpSockets = new Map<string, number>()
 
     constructor (private opts: RemoteHostOptions) {
         this.limiter = opts.limiter ?? new FailureLimiter()
@@ -244,13 +253,9 @@ export class RemoteHost {
         const server = tls
             ? https.createServer({ cert: tls.cert, key: tls.key, minVersion: 'TLSv1.2' }, handler)
             : http.createServer(handler)
-        server.headersTimeout = 15_000
-        server.requestTimeout = 30_000
+        this.limitServer(server)
         const sockets = new Set<import('net').Socket>()
-        server.on('connection', (sock: import('net').Socket) => {
-            sockets.add(sock)
-            sock.once('close', () => sockets.delete(sock))
-        })
+        server.on('connection', (sock: import('net').Socket) => this.admit(sock, a, sockets))
         server.on('clientError', (_err, sock) => sock.destroy())
         server.on('upgrade', (req, socket: Duplex, head) => {
             // A raw socket no longer has the HTTP server's error handler.
@@ -283,6 +288,44 @@ export class RemoteHost {
         })
     }
 
+    /** Connection limits shared by every listener (setup included). */
+    private limitServer (server: http.Server | https.Server): void {
+        server.maxConnections = MAX_CONNECTIONS
+        server.headersTimeout = 10_000
+        server.requestTimeout = 15_000
+        server.keepAliveTimeout = 5_000
+        server.timeout = 120_000
+    }
+
+    /**
+     * Gate every raw TCP connection before TLS / HTTP: the source must be in
+     * the listener's approved subnet(s), and one address may hold at most
+     * MAX_PER_IP sockets across all listeners.
+     */
+    private admit (sock: import('net').Socket, a: ListenAddress, sockets: Set<import('net').Socket>): void {
+        const remote = sock.remoteAddress ?? ''
+        if (!peerAllowed(remote, a.peers)) {
+            sock.destroy()
+            return
+        }
+        const n = this.perIpSockets.get(remote) ?? 0
+        if (n >= MAX_PER_IP) {
+            sock.destroy()
+            return
+        }
+        this.perIpSockets.set(remote, n + 1)
+        sockets.add(sock)
+        sock.once('close', () => {
+            sockets.delete(sock)
+            const left = (this.perIpSockets.get(remote) ?? 1) - 1
+            if (left <= 0) {
+                this.perIpSockets.delete(remote)
+            } else {
+                this.perIpSockets.set(remote, left)
+            }
+        })
+    }
+
     /**
      * Plain-HTTP setup page next to an HTTPS listener: explains to use
      * https:// and offers the CA certificate. Never the app or the API. A
@@ -300,12 +343,8 @@ export class RemoteHost {
                 res.destroy()
             }
         })
-        server.headersTimeout = 15_000
-        server.requestTimeout = 30_000
-        server.on('connection', (sock: import('net').Socket) => {
-            l.sockets.add(sock)
-            sock.once('close', () => l.sockets.delete(sock))
-        })
+        this.limitServer(server)
+        server.on('connection', (sock: import('net').Socket) => this.admit(sock, l, l.sockets))
         server.on('clientError', (_err, sock) => sock.destroy())
         server.on('upgrade', (_req, socket: Duplex) => socket.destroy())
         return new Promise(resolve => {

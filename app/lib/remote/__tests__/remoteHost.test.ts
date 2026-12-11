@@ -7,7 +7,7 @@ import * as path from 'path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { WebSocket } from 'ws'
 
-import { RemoteHost, PtyBackend, LOGIN_FAILED, requestPath } from '../remoteHost'
+import { RemoteHost, PtyBackend, LOGIN_FAILED, MAX_PER_IP, requestPath } from '../remoteHost'
 import * as net from 'net'
 import { DeviceStore, FailureLimiter } from '../devices'
 import { CredentialStore, LoginGate, LoginGateOptions } from '../credentials'
@@ -787,6 +787,107 @@ describe('plain-HTTP setup listener', () => {
             }
             expect((await request('POST', `${base}/api/login`, { body: { username: USER, password: PASSWORD } })).status).toBe(405)
             expect((await request('GET', `${base}/`, { headers: { Host: 'evil.example' } })).status).toBe(421)
+        } finally {
+            await host.stop()
+            fs.rmSync(dir, { recursive: true, force: true })
+        }
+    })
+})
+
+describe('peer filter and connection caps (review r2)', () => {
+    async function hostWith (peers: string[] | undefined, setupPort?: number): Promise<{ host: RemoteHost, dir: string }> {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gt-remote-peer-'))
+        const host = new RemoteHost({
+            backend: new FakeBackend(),
+            devices: new DeviceStore(path.join(dir, 'd.json')),
+            login: await makeGate(dir),
+            assets: { '/index.html': { type: 'text/html', body: 'hi' }, '/setup.html': { type: 'text/html', body: 'setup' } },
+            addresses: [{ address: '127.0.0.1', kind: 'lan', peers }],
+            port: 0,
+            setupPort,
+            allowLoopback: true,
+        })
+        await host.start()
+        return { host, dir }
+    }
+
+    /** Resolves 'closed' if the server drops the TCP connection, else 'open'. */
+    function probe (port: number): Promise<'open' | 'closed'> {
+        return new Promise(resolve => {
+            const sock = net.connect(port, '127.0.0.1')
+            const t = setTimeout(() => {
+                sock.destroy()
+                resolve('open')
+            }, 200)
+            sock.on('error', () => undefined)
+            sock.on('close', () => {
+                clearTimeout(t)
+                resolve('closed')
+            })
+        })
+    }
+
+    it('drops connections whose source is outside the listener\'s approved subnet (bound address alone is not enough)', async () => {
+        const blocked = await hostWith(['10.0.0.0/8'])
+        const allowed = await hostWith(['127.0.0.0/8'])
+        try {
+            expect(await probe(blocked.host.port)).toBe('closed')
+            await expect(request('GET', `http://127.0.0.1:${blocked.host.port}/`)).rejects.toThrow()
+            expect(await probe(allowed.host.port)).toBe('open')
+            expect((await request('GET', `http://127.0.0.1:${allowed.host.port}/`)).status).toBe(200)
+        } finally {
+            for (const h of [blocked, allowed]) {
+                await h.host.stop()
+                fs.rmSync(h.dir, { recursive: true, force: true })
+            }
+        }
+    })
+
+    it('caps sockets per source address', async () => {
+        const { host, dir } = await hostWith(undefined)
+        const socks: net.Socket[] = []
+        try {
+            for (let i = 0; i < MAX_PER_IP + 6; i++) {
+                const s = net.connect(host.port, '127.0.0.1')
+                s.on('error', () => undefined)
+                socks.push(s)
+            }
+            await tick(200)
+            const open = socks.filter(s => !s.destroyed && s.readyState === 'open').length
+            expect(open).toBe(MAX_PER_IP)
+            // Closing some frees slots again.
+            socks.slice(0, 4).forEach(s => s.destroy())
+            await tick(100)
+            expect(await probe(host.port)).toBe('open')
+        } finally {
+            socks.forEach(s => s.destroy())
+            await host.stop()
+            fs.rmSync(dir, { recursive: true, force: true })
+        }
+    })
+})
+
+describe('setup listener obeys the peer filter too', () => {
+    it('drops out-of-subnet sources on the plain-HTTP setup port', async () => {
+        const { createCa, issueLeaf } = await import('../localCa')
+        const ca = createCa()
+        const leaf = issueLeaf(ca, ['10.9.9.9'])
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gt-remote-setup-peer-'))
+        const srv = net.createServer()
+        await new Promise<void>(r => srv.listen(0, '127.0.0.1', () => r()))
+        const setupPort = (srv.address() as net.AddressInfo).port
+        await new Promise(r => srv.close(r))
+        const host = new RemoteHost({
+            backend: new FakeBackend(), devices: new DeviceStore(path.join(dir, 'd.json')), login: await makeGate(dir),
+            assets: { '/setup.html': { type: 'text/html', body: 'SETUP' } },
+            addresses: [{ address: '127.0.0.1', kind: 'lan', peers: ['10.0.0.0/8'] }],
+            port: 0, setupPort,
+            tlsFor: () => ({ cert: leaf.certPem, key: leaf.keyPem }), caCertPem: () => ca.certPem,
+        })
+        await host.start()
+        try {
+            expect(host.listening()[0].setupPort).toBe(setupPort)
+            await expect(request('GET', `http://127.0.0.1:${setupPort}/`)).rejects.toThrow()
         } finally {
             await host.stop()
             fs.rmSync(dir, { recursive: true, force: true })

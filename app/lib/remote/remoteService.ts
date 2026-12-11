@@ -42,6 +42,8 @@ export interface RemoteStatus {
     account: { username: string | null, set: boolean, changedAt: number | null }
     loginLockedUntil: number | null
     ca: { fingerprint: string, path: string } | null
+    /** Set when the CA was replaced automatically — devices must re-trust. */
+    caNotice: string | null
     tlsNames: string[]
     tlsValidTo: number | null
     tlsProblem: string | null
@@ -78,6 +80,10 @@ export interface RemoteServiceDeps {
     allowLoopback?: boolean
     /** Tests: map a candidate to the address actually bound (e.g. loopback). */
     bindAddressFor?: (a: ServableAddress) => string
+    /** Tests: override the peer filter (undefined = no filter). */
+    peersFor?: (a: ServableAddress) => string[] | undefined
+    /** Show a system notification on the Mac (login lockout). */
+    notify?: (title: string, body: string) => void
     now?: () => number
 }
 
@@ -134,6 +140,7 @@ export class RemoteService {
     private statusTimer: ReturnType<typeof setTimeout> | null = null
     private mirroring = false
     private busy: Promise<void> = Promise.resolve()
+    private caNotice: string | null = null
 
     constructor (private deps: RemoteServiceDeps) { }
 
@@ -141,8 +148,44 @@ export class RemoteService {
         return (this.deps.now ?? Date.now)()
     }
 
+    /** Run lifecycle work strictly in order. The chain never stays
+     *  rejected: a failure becomes an 'error' state (and a retry), never a
+     *  poisoned queue or an unhandled rejection. */
+    private enqueue (fn: () => Promise<void>): Promise<void> {
+        this.busy = this.busy.catch(() => undefined).then(fn).catch((e: any) => {
+            this.setState('error', `Remote access failed: ${e?.message ?? e} — retrying every 30 s`)
+            this.scheduleRestart(this.generation)
+        })
+        return this.busy
+    }
+
+    private onLoginLocked (until: number): void {
+        const time = new Date(until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+        try {
+            this.deps.notify?.('GlanceTerm Remote Access: logins paused',
+                `Too many wrong passwords. Remote logins are paused until ${time}. Signed-in devices keep working; you can allow logins again in Remote Access settings.`)
+        } catch { /* notification only */ }
+        this.changed()
+    }
+
+    private loadCa (regenerate: boolean): LocalCaFiles {
+        const ca = loadOrCreateCa(this.deps.caDir, regenerate, this.now())
+        if (ca.replacedReason) {
+            this.caNotice = ca.replacedReason
+        } else if (regenerate) {
+            this.caNotice = null
+        }
+        return ca
+    }
+
     private loginGate (): LoginGate {
-        this.gate ??= new LoginGate(this.deps.credentials(), this.deps.loginGate)
+        this.gate ??= new LoginGate(this.deps.credentials(), {
+            ...this.deps.loginGate,
+            onLock: until => {
+                this.deps.loginGate?.onLock?.(until)
+                this.onLoginLocked(until)
+            },
+        })
         return this.gate
     }
 
@@ -156,20 +199,31 @@ export class RemoteService {
         if (sameExceptNetworks && (cfg.enabled ? this.state !== 'off' : this.state === 'off')) {
             // Only the approvals changed: converge listeners, no restart.
             if (this.host && JSON.stringify(prev.approvedNetworks) !== JSON.stringify(cfg.approvedNetworks)) {
-                this.busy = this.busy.then(() => this.checkAddresses(this.generation, false))
+                const gen = this.generation
+                return this.enqueue(() => this.checkAddresses(gen, false))
             }
-            return this.busy
+            return this.busy.catch(() => undefined)
         }
         return this.restart()
     }
 
-    async setPassword (username: string, password: string): Promise<RemoteStatus> {
+    /**
+     * Throws only if the password could NOT be changed. Once it is changed,
+     * follow-up problems are reported in `warning` (and the state), never as
+     * a failure of the change itself.
+     */
+    async setPassword (username: string, password: string): Promise<{ status: RemoteStatus, warning: string | null }> {
         await this.deps.credentials().set(username, password)
+        let warning: string | null = null
         // A new password signs out every device and lifts any lockout.
-        if (this.host) {
-            this.host.revokeAll()
-        } else {
-            this.deps.devices().revokeAll()
+        try {
+            if (this.host) {
+                this.host.revokeAll()
+            } else {
+                this.deps.devices().revokeAll()
+            }
+        } catch (e: any) {
+            warning = `Password changed, but signing devices out failed: ${e?.message ?? e}`
         }
         this.loginGate().unlock()
         this.updateMirroring()
@@ -177,7 +231,7 @@ export class RemoteService {
             await this.restart()
         }
         this.changed()
-        return this.status()
+        return { status: this.status(), warning }
     }
 
     unlockLogin (): RemoteStatus {
@@ -187,11 +241,15 @@ export class RemoteService {
     }
 
     async regenerateCa (): Promise<RemoteStatus> {
-        this.ca = loadOrCreateCa(this.deps.caDir, true, this.now())
-        this.leaf = null
-        if (this.host) {
-            this.ensureLeaf()
-            this.host.refreshTls()
+        try {
+            this.ca = this.loadCa(true)
+            this.leaf = null
+            if (this.host) {
+                this.ensureLeaf()
+                this.host.refreshTls()
+            }
+        } catch (e: any) {
+            this.setState('error', `Could not create a new certificate authority: ${e?.message ?? e}`)
         }
         this.changed()
         return this.status()
@@ -253,7 +311,7 @@ export class RemoteService {
 
     restart (): Promise<void> {
         const gen = ++this.generation
-        this.busy = this.busy.then(async () => {
+        return this.enqueue(async () => {
             await this.stopHost()
             if (gen !== this.generation) {
                 return
@@ -268,13 +326,23 @@ export class RemoteService {
             }
             await this.start(gen)
         })
-        return this.busy
+    }
+
+    /** Retry a failed start later (e.g. the CA folder wasn't writable). */
+    private scheduleRestart (gen: number): void {
+        this.clearTimer()
+        this.timer = setTimeout(() => {
+            if (gen === this.generation && this.config.enabled) {
+                void this.restart()
+            }
+        }, this.deps.retryMs ?? 30_000)
     }
 
     async shutdown (): Promise<void> {
         this.generation++
-        await this.busy
-        await this.stopHost()
+        this.clearTimer()
+        await this.busy.catch(() => undefined)
+        await this.stopHost().catch(() => undefined)
         if (this.statusTimer) {
             clearTimeout(this.statusTimer)
             this.statusTimer = null
@@ -298,6 +366,7 @@ export class RemoteService {
             iface: a.iface,
             label: a.label,
             networkKey: a.networkKey,
+            peers: this.deps.peersFor ? this.deps.peersFor(a) : a.peers,
         }))
     }
 
@@ -331,7 +400,7 @@ export class RemoteService {
         const { tls, problem } = (this.deps.loadTls ?? loadTls)(this.config.tlsCertPath, this.config.tlsKeyPath)
         this.tlsProblem = problem
         this.tailnetTls = tls
-        this.ca = loadOrCreateCa(this.deps.caDir, false, this.now())
+        this.ca = this.loadCa(false)
         this.ensureLeaf()
         const host = new RemoteHost({
             backend: {
@@ -390,6 +459,20 @@ export class RemoteService {
     }
 
     private async checkAddresses (gen: number, reschedule = true): Promise<void> {
+        try {
+            await this.checkAddressesInner(gen)
+        } catch (e: any) {
+            // Keep the host (and its mirrors); report and try again later.
+            this.setState('error', `Could not update listeners: ${e?.message ?? e} — retrying every 30 s`)
+        }
+        if (reschedule || this.state === 'error') {
+            if (gen === this.generation && this.host) {
+                this.schedule(gen)
+            }
+        }
+    }
+
+    private async checkAddressesInner (gen: number): Promise<void> {
         const host = this.host
         if (gen !== this.generation || !host) {
             return
@@ -418,9 +501,6 @@ export class RemoteService {
             this.applyListenResult([])
         }
         this.changed()
-        if (reschedule) {
-            this.schedule(gen)
-        }
     }
 
     /** Mirror PTYs iff at least one device is logged in (see class doc). */
@@ -472,7 +552,7 @@ export class RemoteService {
         this.clearTimer()
         this.timer = setTimeout(() => {
             if (gen === this.generation) {
-                this.busy = this.busy.then(() => this.checkAddresses(gen))
+                void this.enqueue(() => this.checkAddresses(gen))
             }
         }, this.deps.retryMs ?? 30_000)
     }
@@ -520,6 +600,7 @@ export class RemoteService {
             networks: this.candidates.map(c => ({ ...c, approved: approved.has(c.key) })),
             account: { username: creds.username(), set: creds.isSet(), changedAt: creds.changedAt() },
             loginLockedUntil: this.gate?.globalLockedUntil() ?? null,
+            caNotice: this.caNotice,
             ca: this.ca ? { fingerprint: fingerprint(this.ca.certPem), path: this.ca.certPath } : null,
             tlsNames: this.tailnetTls?.names ?? [],
             tlsValidTo: this.tailnetTls?.validTo ?? null,
@@ -536,7 +617,9 @@ export class RemoteService {
             await this.detect()
         }
         if (!this.ca && this.config.enabled) {
-            this.ca = loadOrCreateCa(this.deps.caDir, false, this.now())
+            try {
+                this.ca = this.loadCa(false)
+            } catch { /* reported when starting */ }
         }
         return this.status()
     }

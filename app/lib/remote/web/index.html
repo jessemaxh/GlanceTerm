@@ -41,8 +41,9 @@
       <li>Compare its SHA-256 fingerprint with the one shown on the Mac (Remote Access settings). macOS:
         open <b>Keychain Access</b>, drag the file into the <b>login</b> keychain, double-click
         “GlanceTerm Local CA”, and check the SHA-256 fingerprint under <i>Details</i>.</li>
-      <li>Only if they match: expand <b>Trust</b>, set “When using this certificate” to
-        <b>Always Trust</b>, close the window and enter your Mac password.</li>
+      <li>Only if they match: expand <b>Trust</b> and set <b>only</b> “Secure Sockets Layer (SSL)” to
+        <b>Always Trust</b>. Leave “When using this certificate” on <i>Use System Defaults</i> and every other
+        line unchanged — the CA is for this connection only. Close the window and enter your Mac password.</li>
       <li>Quit and reopen the browser, then open this page again.</li>
     </ol>
     <p class="muted small">The CA can only vouch for private-network IP addresses (it is name-constrained), so

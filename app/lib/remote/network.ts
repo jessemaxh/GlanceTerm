@@ -195,20 +195,95 @@ export function detectNetworks (
     return out.sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind) || a.address.localeCompare(b.address, undefined, { numeric: true }))
 }
 
+/** True if `cidr` (a.b.c.d/n) contains the IPv4 address. */
+export function inSubnet (addr: string, cidr: string): boolean {
+    const [base, bitsText] = cidr.split('/')
+    const bits = Number(bitsText)
+    const a = ipv4Octets(addr)
+    const b = ipv4Octets(base)
+    if (!a || !b || !Number.isInteger(bits) || bits < 0 || bits > 32) {
+        return false
+    }
+    const toInt = (o: number[]) => (o[0] << 24 >>> 0) + (o[1] << 16) + (o[2] << 8) + o[3]
+    const mask = bits === 0 ? 0 : ~0 << 32 - bits >>> 0
+    const na = (toInt(a) & mask) >>> 0
+    const nb = (toInt(b) & mask) >>> 0
+    return na === nb
+}
+
+/**
+ * Peer filter for a listener. macOS accepts packets for an address on one
+ * interface that arrive through another (weak host model, worse with IP
+ * forwarding on), so binding to an approved address alone does not keep a
+ * VM on bridge100 or an Internet-Sharing client out. Each connection's
+ * source must be inside the listener's own approved subnet(s). IPv4-mapped
+ * IPv6 sources (`::ffff:a.b.c.d`) are unwrapped; anything else is refused.
+ * `cidrs` undefined = no filter (loopback tests only).
+ */
+export function peerAllowed (remote: string | undefined, cidrs: string[] | undefined): boolean {
+    if (!cidrs) {
+        return true
+    }
+    if (!remote) {
+        return false
+    }
+    const v4 = remote.toLowerCase().startsWith('::ffff:') ? remote.slice(7) : remote
+    return cidrs.some(c => inSubnet(v4, c))
+}
+
+/** Allowed peers for a served network: its own subnet; for Tailscale the
+ *  whole tailnet range (peers' 100.x addresses). */
+export function peersFor (a: { kind: string, subnet?: string }): string[] {
+    if (a.kind === 'tailscale') {
+        return ['100.64.0.0/10']
+    }
+    return a.subnet ? [a.subnet] : []
+}
+
 /** This machine's Tailscale IPv4 addresses from the CLI, or null if the CLI
  *  isn't available / Tailscale isn't running. */
-export async function readTailscaleIps (): Promise<Set<string> | null> {
+/**
+ * Keeps the last good Tailscale address set for `holdMs` when the CLI is
+ * slow / fails / momentarily reports nothing, so the Tailscale listener
+ * isn't demoted to "CGNAT" (and closed) by one bad probe.
+ */
+export class TailscaleIpCache {
+    private last: { ips: Set<string>, at: number } | null = null
+
+    constructor (private holdMs = 10 * 60_000) { }
+
+    update (result: Set<string> | null, now = Date.now()): Set<string> | null {
+        if (result?.size) {
+            this.last = { ips: result, at: now }
+            return result
+        }
+        if (this.last && now - this.last.at < this.holdMs) {
+            return this.last.ips
+        }
+        this.last = null
+        return result
+    }
+}
+
+const tailscaleCache = new TailscaleIpCache()
+
+async function probeTailscaleIps (): Promise<Set<string> | null> {
     const cli = await findTailscaleCli()
     if (!cli) {
         return null
     }
     try {
         const { stdout } = await run(cli, ['ip', '-4'], 5000)
-        const ips = stdout.split(/\s+/).filter(x => isCgnatIPv4(x))
-        return new Set(ips)
+        return new Set(stdout.split(/\s+/).filter(x => isCgnatIPv4(x)))
     } catch {
         return null
     }
+}
+
+/** This machine's Tailscale IPv4 addresses from the CLI (last good set held
+ *  for 10 min across failed probes), or null if unknown. */
+export async function readTailscaleIps (): Promise<Set<string> | null> {
+    return tailscaleCache.update(await probeTailscaleIps())
 }
 
 /** Detect candidates on this machine (os + Tailscale CLI). */
@@ -223,6 +298,8 @@ export interface ServableAddress {
     iface: string
     networkKey: string
     label: string
+    /** Sources allowed to connect (see peerAllowed). */
+    peers: string[]
 }
 
 export function servableFrom (candidates: NetworkCandidate[], approved: string[]): ServableAddress[] {
@@ -233,6 +310,7 @@ export function servableFrom (candidates: NetworkCandidate[], approved: string[]
         iface: c.iface,
         networkKey: c.key,
         label: c.label,
+        peers: peersFor(c),
     }))
 }
 

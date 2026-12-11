@@ -112,3 +112,79 @@ describe('LoginGate', () => {
         expect(await g.attempt('d', 'owner', 'correct horse battery')).toBe('ok')
     })
 })
+
+describe('LoginGate: concurrent bursts (review r2 CRITICAL)', () => {
+    async function counted () {
+        const s = new CredentialStore(path.join(dir, 'b.json'))
+        await s.set('owner', 'correct horse battery')
+        let verifies = 0
+        let maxConcurrent = 0
+        let running = 0
+        const orig = s.verify.bind(s)
+        s.verify = async (u: unknown, p: unknown) => {
+            verifies++
+            running++
+            maxConcurrent = Math.max(maxConcurrent, running)
+            try {
+                const ok: boolean = await orig(u, p)
+                return ok
+            } finally {
+                running--
+            }
+        }
+        return { s, stats: () => ({ verifies, maxConcurrent }) }
+    }
+
+    it('200 simultaneous attempts from one IP: one reaches scrypt, the correct password at the end fails, the threadpool stays free', async () => {
+        const { s, stats } = await counted()
+        const g = new LoginGate(s) // production defaults
+        const N = 200
+        const ps: Promise<string>[] = []
+        for (let i = 0; i < N; i++) {
+            ps.push(g.attempt('192.168.1.66', 'owner', i === N - 1 ? 'correct horse battery' : `guess${i}`))
+        }
+        const t0 = Date.now()
+        await fs.promises.readFile(path.join(dir, 'b.json'))
+        const fsDelay = Date.now() - t0
+        const r = await Promise.all(ps)
+        expect(stats().verifies).toBe(1)
+        expect(r[N - 1]).toBe('fail')
+        expect(r.filter(x => x === 'ok')).toHaveLength(0)
+        expect(fsDelay).toBeLessThan(500)
+        // The per-IP backoff from that one counted failure is in force.
+        expect(await g.attempt('192.168.1.66', 'owner', 'correct horse battery')).toBe('fail')
+    })
+
+    it('a burst from many IPs hashes at most maxInFlight at once and cannot outrun the global lockout', async () => {
+        const { s, stats } = await counted()
+        const locks: number[] = []
+        const g = new LoginGate(s, { globalMax: 5, onLock: until => locks.push(until) })
+        const waves: Promise<string>[] = []
+        for (let wave = 0; wave < 10; wave++) {
+            const ps: Promise<string>[] = []
+            for (let i = 0; i < 50; i++) {
+                ps.push(g.attempt(`10.0.${wave}.${i}`, 'owner', `guess-${wave}-${i}`))
+            }
+            waves.push(...ps)
+            await Promise.all(ps)
+        }
+        await Promise.all(waves)
+        expect(stats().maxConcurrent).toBeLessThanOrEqual(2)
+        expect(stats().verifies).toBeLessThanOrEqual(5)
+        expect(g.globalLockedUntil()).not.toBeNull()
+        expect(locks).toHaveLength(1)
+        // Correct password inside the locked window fails, from a fresh IP.
+        expect(await g.attempt('10.9.9.9', 'owner', 'correct horse battery')).toBe('fail')
+        g.unlock()
+        expect(await g.attempt('10.9.9.9', 'owner', 'correct horse battery')).toBe('ok')
+    })
+
+    it('a successful login refunds its reservation (no backoff, no global count)', async () => {
+        const { s } = await counted()
+        const g = new LoginGate(s, { globalMax: 2 })
+        expect(await g.attempt('a', 'owner', 'correct horse battery')).toBe('ok')
+        expect(await g.attempt('a', 'owner', 'correct horse battery')).toBe('ok')
+        expect(await g.attempt('b', 'owner', 'correct horse battery')).toBe('ok')
+        expect(g.globalLockedUntil()).toBeNull()
+    })
+})
