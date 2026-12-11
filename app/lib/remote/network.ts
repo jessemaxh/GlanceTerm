@@ -4,35 +4,114 @@ import * as os from 'os'
 import * as path from 'path'
 import { execFile } from 'child_process'
 
-/** True for an IPv4 address in Tailscale's CGNAT range 100.64.0.0/10. */
-export function isTailscaleIPv4 (addr: string): boolean {
+import type { ListenerInfo } from './remoteHost'
+
+function ipv4Octets (addr: string): number[] | null {
     const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(addr)
     if (!m) {
+        return null
+    }
+    const o = m.slice(1).map(Number)
+    return o.every(n => n <= 255) ? o : null
+}
+
+/** True for an IPv4 address in Tailscale's CGNAT range 100.64.0.0/10. */
+export function isTailscaleIPv4 (addr: string): boolean {
+    const o = ipv4Octets(addr)
+    return !!o && o[0] === 100 && o[1] >= 64 && o[1] <= 127
+}
+
+/** True for an RFC 1918 private IPv4 address (10/8, 172.16/12, 192.168/16). */
+export function isPrivateIPv4 (addr: string): boolean {
+    const o = ipv4Octets(addr)
+    if (!o) {
         return false
     }
-    const a = Number(m[1])
-    const b = Number(m[2])
-    return a === 100 && b >= 64 && b <= 127
+    return o[0] === 10 || o[0] === 172 && o[1] >= 16 && o[1] <= 31 || o[0] === 192 && o[1] === 168
+}
+
+export type AddressKind = 'lan' | 'tailscale'
+
+export interface ServableAddress {
+    address: string
+    kind: AddressKind
+    /** Interface name (en0, utun4, bridge100 …), for display. */
+    iface: string
+}
+
+/** 'tailscale' for 100.64/10, 'lan' for RFC 1918, null for anything else. */
+export function classifyAddress (addr: string): AddressKind | null {
+    if (isTailscaleIPv4(addr)) {
+        return 'tailscale'
+    }
+    if (isPrivateIPv4(addr)) {
+        return 'lan'
+    }
+    return null
 }
 
 /**
- * The machine's Tailscale IPv4 address, or null. We bind ONLY to this — never
- * 0.0.0.0 — so the server is unreachable from the LAN / internet even if the
- * firewall is open. Interfaces named `tailscale*` are preferred (Linux); on
- * macOS Tailscale is a `utun*` device, recognised by the 100.64/10 address.
+ * Every address of this machine the remote host may listen on: private IPv4
+ * only (RFC 1918 LAN + Tailscale's 100.64/10). Public, loopback and all IPv6
+ * addresses are never served — see the PR for why IPv6 is left out (link-local
+ * needs zone ids browsers can't put in a URL; ULA adds a second address family
+ * to validate for little gain on a home LAN). One listener is bound per
+ * returned address, never a wildcard.
  */
-export function findTailscaleAddress (ifaces: Record<string, os.NetworkInterfaceInfo[] | undefined> = os.networkInterfaces()): string | null {
-    const candidates: { name: string, address: string }[] = []
-    for (const [name, list] of Object.entries(ifaces)) {
+export function findServableAddresses (ifaces: Record<string, os.NetworkInterfaceInfo[] | undefined> = os.networkInterfaces()): ServableAddress[] {
+    const out: ServableAddress[] = []
+    const seen = new Set<string>()
+    for (const [iface, list] of Object.entries(ifaces)) {
         for (const info of list ?? []) {
             const family = String(info.family)
-            if ((family === 'IPv4' || family === '4') && !info.internal && isTailscaleIPv4(info.address)) {
-                candidates.push({ name, address: info.address })
+            if (family !== 'IPv4' && family !== '4' || info.internal) {
+                continue
             }
+            const kind = classifyAddress(info.address)
+            if (!kind || seen.has(info.address)) {
+                continue
+            }
+            seen.add(info.address)
+            out.push({ address: info.address, kind, iface })
         }
     }
-    candidates.sort((x, y) => Number(y.name.startsWith('tailscale')) - Number(x.name.startsWith('tailscale')))
-    return candidates[0]?.address ?? null
+    // Stable order: LAN first, then Tailscale; by address within a kind.
+    return out.sort((a, b) => a.kind.localeCompare(b.kind) || a.address.localeCompare(b.address, undefined, { numeric: true }))
+}
+
+export function sameAddressSet (a: ServableAddress[], b: ServableAddress[]): boolean {
+    const key = (l: ServableAddress[]) => l.map(x => `${x.kind}:${x.address}`).sort().join(',')
+    return key(a) === key(b)
+}
+
+/** A URL the settings panel offers for the browser. */
+export interface RemoteEndpoint {
+    url: string
+    kind: 'lan' | 'tailscale'
+    iface: string
+    secure: boolean
+}
+
+/**
+ * URLs for the served listeners. An HTTPS (tailnet-cert) listener is offered
+ * only under the certificate's DNS name — its bare IP has no valid cert.
+ */
+export function endpointsFor (listeners: ListenerInfo[], tls: TlsMaterial | null): RemoteEndpoint[] {
+    const out: RemoteEndpoint[] = []
+    for (const l of listeners) {
+        if (l.kind === 'loopback') {
+            continue
+        }
+        if (l.secure && tls) {
+            for (const n of tls.names.filter(x => !x.startsWith('*'))) {
+                out.push({ url: `https://${n}:${l.port}/`, kind: l.kind, iface: l.iface ?? '', secure: true })
+            }
+            // The IP itself has no valid certificate name — not offered.
+            continue
+        }
+        out.push({ url: `http://${l.address}:${l.port}/`, kind: l.kind, iface: l.iface ?? '', secure: false })
+    }
+    return out
 }
 
 // ─── TLS ──────────────────────────────────────────────────────────────────

@@ -17,9 +17,11 @@ import { RemoteAccessConfig, RemoteBridgeService, RemoteStatus } from './remote-
                 <button type="button" class="btn-close btn-close-white ms-auto" aria-label="Close" (click)="modal.dismiss()"></button>
             </div>
             <p class="text-muted small mb-3">
-                View and type into this Mac's tabs from a browser on another device in your
-                <b>Tailscale</b> network (e.g. your laptop on the road). The server listens only on
-                this Mac's Tailscale address, and every browser must be paired with a one-time code.
+                View and type into this Mac's tabs from a browser on another device — on the same
+                Wi-Fi / LAN, or anywhere through <b>Tailscale</b>. The server listens only on this Mac's
+                private addresses (home network and Tailscale), never on a public one. Anyone on the same
+                network can open the page, but they can't see or do anything without pairing with a
+                one-time code shown here.
             </p>
 
             <div *ngIf="!bridge.available" class="alert alert-warning small">Remote Access needs the desktop app.</div>
@@ -41,15 +43,21 @@ import { RemoteAccessConfig, RemoteBridgeService, RemoteStatus } from './remote-
                     <ng-container [ngSwitch]="s.state">
                         <span *ngSwitchCase="'off'" class="text-muted">Off</span>
                         <span *ngSwitchCase="'starting'">Starting…</span>
-                        <span *ngSwitchCase="'listening'">
-                            Listening{{ s.secure ? ' (HTTPS)' : ' (HTTP over Tailscale)' }} —
-                            <ng-container *ngFor="let u of s.urls; let last = last">
-                                <code class="user-select-all">{{ u }}</code>
-                                <button class="btn btn-link btn-sm p-0 ms-1 align-baseline" (click)="copy(u)">copy</button><span *ngIf="!last">, </span>
-                            </ng-container>
-                        </span>
+                        <span *ngSwitchCase="'listening'">Listening — open one of these on the other device:</span>
                         <span *ngSwitchDefault class="text-warning">{{ s.message }}</span>
                     </ng-container>
+                    <div *ngIf="s.state === 'listening' && s.message" class="text-warning">{{ s.message }}</div>
+                    <table *ngIf="s.state === 'listening'" class="mt-1 gt-endpoints">
+                        <tr *ngFor="let e of s.endpoints">
+                            <td class="text-muted pe-2">{{ e.kind === 'tailscale' ? 'Tailscale' : 'Wi-Fi / LAN' }}<span *ngIf="e.iface"> ({{ e.iface }})</span></td>
+                            <td><code class="user-select-all">{{ e.url }}</code></td>
+                            <td><button class="btn btn-link btn-sm p-0 ms-2 align-baseline" (click)="copy(e.url)">copy</button></td>
+                            <td class="text-muted ps-2">{{ e.secure ? 'HTTPS' : 'HTTP' }}</td>
+                        </tr>
+                    </table>
+                    <div *ngIf="s.state === 'listening'" class="text-muted mt-1">
+                        Wi-Fi / LAN addresses only work on the same network; use the Tailscale one when away.
+                    </div>
                     <div *ngIf="s.connected.length" class="text-muted mt-1">
                         {{ s.connected.length }} browser{{ s.connected.length === 1 ? '' : 's' }} connected
                         ({{ visibleCount(s) }} visible)
@@ -59,7 +67,7 @@ import { RemoteAccessConfig, RemoteBridgeService, RemoteStatus } from './remote-
 
             <div class="border rounded p-3 mb-3" *ngIf="status as s">
                 <div class="d-flex align-items-center mb-1">
-                    <strong>HTTPS</strong>
+                    <strong>HTTPS (optional, Tailscale only)</strong>
                     <span class="ms-2 small" *ngIf="s.secure">
                         ✓ {{ s.tlsNames.join(', ') }} · valid until {{ s.tlsValidTo | date:'mediumDate' }}
                     </span>
@@ -69,10 +77,13 @@ import { RemoteAccessConfig, RemoteBridgeService, RemoteStatus } from './remote-
                 </div>
                 <div class="small text-warning" *ngIf="s.tlsProblem">{{ s.tlsProblem }}</div>
                 <div class="small" [class.text-danger]="!certResult.ok" [class.text-success]="certResult.ok" *ngIf="certResult">{{ certResult.message }}</div>
-                <p class="small text-muted mb-1 mt-1" *ngIf="!s.secure">
-                    Without HTTPS everything still works (Tailscale encrypts the traffic), but the browser
-                    won't allow system notifications or "Install app" — you get an in-page sound and a
-                    title badge instead. To enable HTTPS, turn on <i>HTTPS Certificates</i> in the Tailscale
+                <p class="small text-muted mb-1 mt-1">
+                    Plain-network (Wi-Fi / LAN) addresses are always served over HTTP: everything works,
+                    but the browser won't allow system notifications or "Install app" there — you get an
+                    in-page sound and a title badge instead. On an untrusted Wi-Fi prefer Tailscale.
+                    With a Tailscale certificate, the Tailscale address is served over HTTPS under the
+                    certificate's name (notifications + Install app work). To get one, turn on
+                    <i>HTTPS Certificates</i> in the Tailscale
                     admin console (DNS page), then click the button above — or run
                     <code class="user-select-all">tailscale cert --cert-file ~/.glanceterm/remote-tls/HOST.crt --key-file ~/.glanceterm/remote-tls/HOST.key HOST</code>
                     with your machine's MagicDNS name as HOST. Certificates last 90 days.
@@ -125,11 +136,12 @@ import { RemoteAccessConfig, RemoteBridgeService, RemoteStatus } from './remote-
     `,
     styles: [`
         .gt-remote code { font-size: 0.9em; }
+        .gt-endpoints td { padding: 1px 0; vertical-align: baseline; }
         .gt-code { font: 600 2.2rem/1.2 ui-monospace, Menlo, monospace; letter-spacing: 0.25em; margin: 4px 0; }
         .gt-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; background: #6B7178; }
         .gt-dot[data-state="listening"] { background: #54D183; }
         .gt-dot[data-state="starting"] { background: #5B9EF5; }
-        .gt-dot[data-state="no-tailscale"], .gt-dot[data-state="error"] { background: #FF9F45; }
+        .gt-dot[data-state="no-lan-address"], .gt-dot[data-state="error"] { background: #FF9F45; }
     `],
 })
 export class RemoteSettingsComponent implements OnInit, OnDestroy {

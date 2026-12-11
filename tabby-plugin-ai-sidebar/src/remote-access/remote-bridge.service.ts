@@ -10,11 +10,10 @@ import { toRemoteTabs } from './remote-tabs'
 /** Mirrors app/lib/remote/controller.ts `RemoteStatus`. */
 export interface RemoteStatus {
     enabled: boolean
-    state: 'off' | 'starting' | 'listening' | 'no-tailscale' | 'error'
+    state: 'off' | 'starting' | 'listening' | 'no-lan-address' | 'error'
     message: string
-    address: string | null
     port: number
-    urls: string[]
+    endpoints: { url: string, kind: 'lan' | 'tailscale', iface: string, secure: boolean }[]
     secure: boolean
     tlsNames: string[]
     tlsValidTo: number | null

@@ -1,5 +1,7 @@
 import * as fs from 'fs'
 import * as http from 'http'
+import * as https from 'https'
+import { execFileSync } from 'child_process'
 import * as os from 'os'
 import * as path from 'path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -8,6 +10,7 @@ import { WebSocket } from 'ws'
 import { RemoteHost, PtyBackend } from '../remoteHost'
 import { DeviceStore, FailureLimiter, PairingManager } from '../pairing'
 import { RemoteTab } from '../protocol'
+import { loadTls } from '../network'
 
 /**
  * In-process integration: a real RemoteHost on 127.0.0.1 (ephemeral port)
@@ -48,7 +51,7 @@ async function makeHost (limiter?: FailureLimiter): Promise<Ctx> {
         pairing,
         limiter,
         assets: { '/index.html': { type: 'text/html', body: '<h1>hi</h1>' } },
-        bindAddress: '127.0.0.1',
+        addresses: [{ address: '127.0.0.1', kind: 'loopback' }],
         port: 0,
         allowLoopback: true,
         hostName: 'mini',
@@ -404,5 +407,120 @@ describe('streaming', () => {
         ctx.host.onPtyExit('p1')
         expect(await a.nextOf('exit')).toEqual({ t: 'exit', pty: 'p1' })
         a.ws.close()
+    })
+})
+
+describe('multiple listeners (one per served address)', () => {
+    // 127.0.0.1 and ::1 stand in for two LAN interfaces.
+    async function twoListeners () {
+        await ctx.host.stop()
+        const dir = ctx.dir
+        ctx = await makeHost()
+        fs.rmSync(dir, { recursive: true, force: true })
+        await ctx.host.setAddresses([{ address: '127.0.0.1', kind: 'loopback' }, { address: '::1', kind: 'loopback' }])
+        expect(ctx.host.listening().map(l => l.address).sort()).toEqual(['127.0.0.1', '::1'])
+        return { v4: `http://127.0.0.1:${ctx.host.port}`, v6: `http://[::1]:${ctx.host.port}` }
+    }
+
+    it('serves every address on the same port; Host must name the address the request arrived on', async () => {
+        const { v4, v6 } = await twoListeners()
+        expect((await request('GET', `${v4}/`)).status).toBe(200)
+        expect((await request('GET', `${v6}/`)).status).toBe(200)
+        // Host naming the OTHER served address, or a wrong port, is refused.
+        expect((await request('GET', `${v4}/`, { headers: { Host: `[::1]:${ctx.host.port}` } })).status).toBe(421)
+        expect((await request('GET', `${v6}/`, { headers: { Host: `127.0.0.1:${ctx.host.port}` } })).status).toBe(421)
+        expect((await request('GET', `${v4}/`, { headers: { Host: `127.0.0.1:${ctx.host.port + 1}` } })).status).toBe(421)
+        // MagicDNS-looking / arbitrary names are not accepted without a cert.
+        expect((await request('GET', `${v4}/`, { headers: { Host: `mini.tailnet.ts.net:${ctx.host.port}` } })).status).toBe(421)
+        expect((await request('GET', `${v4}/`, { headers: { Host: `mini:${ctx.host.port}` } })).status).toBe(421)
+    })
+
+    it('WebSocket Origin must be the origin of the listener it connects to', async () => {
+        const { v6 } = await twoListeners()
+        const token = await pair(ctx)
+        const ok = new WebSocket(`ws://[::1]:${ctx.host.port}/ws`, ['glanceterm.v1', `auth.${token}`], { headers: { Origin: v6 } })
+        await new Promise((resolve, reject) => { ok.once('open', resolve); ok.once('error', reject) })
+        ok.close()
+        const bad = new WebSocket(`ws://[::1]:${ctx.host.port}/ws`, ['glanceterm.v1', `auth.${token}`], { headers: { Origin: `http://127.0.0.1:${ctx.host.port}` } })
+        const status = await new Promise<number>(resolve => bad.once('unexpected-response', (_q, r) => resolve(r.statusCode ?? 0)))
+        expect(status).toBe(403)
+    })
+
+    it('a vanished address stops being served and its sockets are dropped', async () => {
+        const { v4, v6 } = await twoListeners()
+        const token = await pair(ctx)
+        const onV6 = new WebSocket(`ws://[::1]:${ctx.host.port}/ws`, ['glanceterm.v1', `auth.${token}`], { headers: { Origin: v6 } })
+        await new Promise(resolve => onV6.once('open', resolve))
+        const closed = new Promise<number>(resolve => onV6.once('close', code => resolve(code)))
+        const onV4 = connect(ctx, token)
+        await onV4.opened()
+        await onV4.nextOf('hello')
+
+        await ctx.host.setAddresses([{ address: '127.0.0.1', kind: 'loopback' }])
+        expect(ctx.host.listening().map(l => l.address)).toEqual(['127.0.0.1'])
+        expect(await closed).toBeGreaterThan(0)
+        await expect(request('GET', `${v6}/`)).rejects.toThrow()
+        // The surviving address keeps working, including its live socket.
+        expect((await request('GET', `${v4}/`)).status).toBe(200)
+        expect(onV4.ws.readyState).toBe(WebSocket.OPEN)
+        ctx.host.setTabs(1, [])
+        onV4.ws.close()
+    })
+})
+
+describe('tailnet certificate', () => {
+    function makeCert (dir: string): boolean {
+        try {
+            execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2',
+                '-subj', '/CN=mini.tail1234.ts.net', '-addext', 'subjectAltName=DNS:mini.tail1234.ts.net',
+                '-keyout', path.join(dir, 'mini.tail1234.ts.net.key'), '-out', path.join(dir, 'mini.tail1234.ts.net.crt')], { stdio: 'ignore' })
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    it('is served on the Tailscale listener only; LAN listeners stay HTTP', async (t) => {
+        const tlsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gt-remote-tls-'))
+        if (!makeCert(tlsDir)) {
+            fs.rmSync(tlsDir, { recursive: true, force: true })
+            t.skip()
+            return
+        }
+        const { tls, problem } = loadTls('', '', tlsDir)
+        expect(problem).toBeNull()
+        expect(tls?.names).toEqual(['mini.tail1234.ts.net'])
+        await ctx.host.stop()
+        const devices = new DeviceStore(path.join(tlsDir, 'devices.json'))
+        const host = new RemoteHost({
+            backend: new FakeBackend(), devices, pairing: new PairingManager(), assets: { '/index.html': { type: 'text/html', body: 'ok' } },
+            // 127.0.0.1 plays the Tailscale address, ::1 a LAN address.
+            addresses: [{ address: '127.0.0.1', kind: 'tailscale' }, { address: '::1', kind: 'lan' }],
+            port: 0, tls,
+        })
+        await host.start()
+        try {
+            expect(host.listening().map(l => [l.address, l.secure]).sort()).toEqual([['127.0.0.1', true], ['::1', false]])
+            const get = (proto: typeof http | typeof https, url: string, hostHeader: string) => new Promise<number>((resolve, reject) => {
+                const req = (proto as typeof https).request(url, { headers: { Host: hostHeader }, rejectUnauthorized: false }, res => {
+                    res.resume()
+                    resolve(res.statusCode ?? 0)
+                })
+                req.on('error', reject)
+                req.end()
+            })
+            const p = host.port
+            // HTTPS listener: the cert name and its own IP are accepted.
+            expect(await get(https, `https://127.0.0.1:${p}/`, `mini.tail1234.ts.net:${p}`)).toBe(200)
+            expect(await get(https, `https://127.0.0.1:${p}/`, `127.0.0.1:${p}`)).toBe(200)
+            expect(await get(https, `https://127.0.0.1:${p}/`, `evil.ts.net:${p}`)).toBe(421)
+            // Plain-HTTP LAN listener: the cert name is NOT a name for it.
+            expect(await get(http, `http://[::1]:${p}/`, `[::1]:${p}`)).toBe(200)
+            expect(await get(http, `http://[::1]:${p}/`, `mini.tail1234.ts.net:${p}`)).toBe(421)
+        } finally {
+            await host.stop()
+            fs.rmSync(tlsDir, { recursive: true, force: true })
+            ctx = await makeHost()
+        }
     })
 })

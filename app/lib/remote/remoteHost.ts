@@ -30,17 +30,39 @@ export interface RemoteHostOptions {
     pairing: PairingManager
     limiter?: FailureLimiter
     assets: Record<string, WebAsset>
-    /** Address to bind. Production passes the Tailscale IPv4 only. */
-    bindAddress: string
+    /** Addresses to listen on — one listener each, never a wildcard.
+     *  Production passes this Mac's private IPv4 addresses (see
+     *  network.findServableAddresses); tests pass loopback. Change later
+     *  with `setAddresses`. */
+    addresses: ListenAddress[]
+    /** Same port on every address. 0 = ephemeral (tests): the first
+     *  listener picks one and the rest reuse it. */
     port: number
+    /** Tailnet certificate. Used only on `tailscale` listeners — the only
+     *  addresses its `*.ts.net` name resolves to; LAN listeners stay HTTP. */
     tls?: TlsMaterial | null
-    /** Tests only: accept `localhost` / `127.0.0.1` Host headers. */
+    /** Tests only: also accept a `localhost` Host header. */
     allowLoopback?: boolean
     /** Display name of this machine (shown in the web app). */
     hostName?: string
     mirror?: MirrorOptions
     /** Something user-visible changed (clients, devices) — refresh settings. */
     onChange?: () => void
+}
+
+export interface ListenAddress {
+    address: string
+    kind: 'lan' | 'tailscale' | 'loopback'
+    iface?: string
+}
+
+export interface ListenerInfo extends ListenAddress {
+    port: number
+    secure: boolean
+}
+
+interface Listener extends ListenerInfo {
+    server: http.Server | https.Server
 }
 
 export interface ConnectedClient {
@@ -55,6 +77,8 @@ interface Client {
     ws: WebSocket
     device: PublicDevice
     ip: string
+    /** Local address of the listener this socket came in on. */
+    listener: string
     visible: boolean
     pty: string | null
     /** Bumped on every open/close so a slow snapshot for an old open is dropped. */
@@ -71,7 +95,7 @@ const MAX_BUFFERED = 8 * 1024 * 1024
 const MAX_BODY = 4 * 1024
 
 export class RemoteHost {
-    private server: http.Server | https.Server | null = null
+    private listeners = new Map<string, Listener>()
     private wss: WebSocketServer | null = null
     private clients = new Map<string, Client>()
     private mirrors = new Map<string, PtyMirror>()
@@ -81,6 +105,7 @@ export class RemoteHost {
     private pingTimer: ReturnType<typeof setInterval> | null = null
     private limiter: FailureLimiter
     private boundPort = 0
+    private running = false
 
     constructor (private opts: RemoteHostOptions) {
         this.limiter = opts.limiter ?? new FailureLimiter()
@@ -91,45 +116,119 @@ export class RemoteHost {
         return this.boundPort
     }
 
+    /** True if at least one listener serves HTTPS. */
     get secure (): boolean {
-        return !!this.opts.tls
+        return [...this.listeners.values()].some(l => l.secure)
+    }
+
+    listening (): ListenerInfo[] {
+        return [...this.listeners.values()].map(({ server: _s, ...info }) => info)
     }
 
     // ─── lifecycle ────────────────────────────────────────────────────────
 
-    start (): Promise<void> {
-        const handler = (req: http.IncomingMessage, res: http.ServerResponse) => {
-            this.handleRequest(req, res).catch(() => {
-                if (!res.headersSent) {
-                    this.json(res, 500, { error: 'internal error' })
-                }
-            })
-        }
-        const server = this.opts.tls
-            ? https.createServer({ cert: this.opts.tls.cert, key: this.opts.tls.key }, handler)
-            : http.createServer(handler)
-        server.headersTimeout = 15_000
-        server.requestTimeout = 30_000
-        this.server = server
+    async start (): Promise<void> {
+        this.running = true
         this.wss = new WebSocketServer({
             noServer: true,
             maxPayload: 256 * 1024,
             handleProtocols: (protocols: Set<string>) => protocols.has(SUBPROTOCOL) ? SUBPROTOCOL : false,
         })
-        server.on('upgrade', (req, socket, head) => this.handleUpgrade(req, socket, head))
         this.pingTimer = setInterval(() => this.pingAll(), 20_000)
-        return new Promise((resolve, reject) => {
-            const onError = (err: Error) => {
-                void this.stop()
-                reject(err)
+        const failed = await this.setAddresses(this.opts.addresses)
+        if (!this.listeners.size) {
+            await this.stop()
+            throw failed[0]?.error ?? new Error('No address to listen on')
+        }
+    }
+
+    /**
+     * Converge the listeners on `addresses`: close the ones that vanished
+     * (dropping their sockets) and open new ones. Returns the addresses that
+     * could not be bound.
+     */
+    async setAddresses (addresses: ListenAddress[]): Promise<{ address: string, error: Error }[]> {
+        const wanted = new Map(addresses.map(a => [a.address, a]))
+        for (const [address, l] of [...this.listeners]) {
+            const w = wanted.get(address)
+            if (!w || w.kind !== l.kind) {
+                await this.closeListener(l)
             }
-            server.once('error', onError)
-            server.listen(this.opts.port, this.opts.bindAddress, () => {
-                server.off('error', onError)
+        }
+        const failed: { address: string, error: Error }[] = []
+        for (const a of addresses) {
+            if (this.listeners.has(a.address) || !this.running) {
+                continue
+            }
+            try {
+                await this.openListener(a)
+            } catch (error: any) {
+                failed.push({ address: a.address, error })
+            }
+        }
+        this.opts.onChange?.()
+        return failed
+    }
+
+    private openListener (a: ListenAddress): Promise<void> {
+        const secure = !!this.opts.tls && a.kind === 'tailscale'
+        const port = this.opts.port || this.boundPort
+        let listener: Listener | null = null
+        const handler = (req: http.IncomingMessage, res: http.ServerResponse) => {
+            if (!listener) {
+                res.destroy()
+                return
+            }
+            this.handleRequest(listener, req, res).catch(() => {
+                if (!res.headersSent) {
+                    this.json(res, 500, { error: 'internal error' })
+                }
+            })
+        }
+        const server = secure
+            ? https.createServer({ cert: this.opts.tls!.cert, key: this.opts.tls!.key }, handler)
+            : http.createServer(handler)
+        server.headersTimeout = 15_000
+        server.requestTimeout = 30_000
+        server.on('upgrade', (req, socket, head) => {
+            if (listener) {
+                this.handleUpgrade(listener, req, socket, head)
+            } else {
+                socket.destroy()
+            }
+        })
+        return new Promise((resolve, reject) => {
+            server.once('error', reject)
+            server.listen(port, a.address, () => {
+                server.off('error', reject)
+                // Never let a late socket error (address yanked by the OS)
+                // become an uncaught exception in the main process; the
+                // controller's address recheck closes the listener.
+                server.on('error', () => { /* ignore */ })
                 const addr = server.address()
-                this.boundPort = typeof addr === 'object' && addr ? addr.port : this.opts.port
+                const bound = typeof addr === 'object' && addr ? addr.port : port
+                this.boundPort ||= bound
+                listener = { ...a, port: bound, secure, server }
+                this.listeners.set(a.address, listener)
                 resolve()
             })
+        })
+    }
+
+    private async closeListener (l: Listener): Promise<void> {
+        this.listeners.delete(l.address)
+        for (const c of [...this.clients.values()]) {
+            if (c.listener === l.address) {
+                try {
+                    c.ws.close(CloseCode.ShuttingDown, 'address gone')
+                } catch { /* ignore */ }
+                c.ws.terminate()
+                this.dropClient(c)
+            }
+        }
+        await new Promise<void>(resolve => {
+            l.server.close(() => resolve())
+            ;(l.server as any).closeAllConnections?.()
         })
     }
 
@@ -151,15 +250,11 @@ export class RemoteHost {
             m.dispose()
         }
         this.mirrors.clear()
+        this.running = false
         this.wss?.close()
         this.wss = null
-        const server = this.server
-        this.server = null
-        if (server) {
-            await new Promise<void>(resolve => {
-                server.close(() => resolve())
-                ;(server as any).closeAllConnections?.()
-            })
+        for (const l of [...this.listeners.values()]) {
+            await this.closeListener(l)
         }
     }
 
@@ -279,7 +374,14 @@ export class RemoteHost {
 
     // ─── HTTP ─────────────────────────────────────────────────────────────
 
-    private hostAllowed (hostHeader: string | undefined): boolean {
+    /**
+     * The Host header must name exactly the listener the request arrived on:
+     * its IP literal (with its port), or — on an HTTPS tailnet listener — a
+     * DNS name from the certificate. Anything else (an attacker's domain
+     * re-pointed at our IP — DNS rebinding — or another interface's address)
+     * is refused before any handler runs.
+     */
+    private hostAllowed (l: Listener, hostHeader: string | undefined): boolean {
         if (!hostHeader) {
             return false
         }
@@ -289,38 +391,29 @@ export class RemoteHost {
         } catch {
             return false
         }
-        const hostname = u.hostname.toLowerCase()
-        const port = u.port
-        if (port && Number(port) !== this.boundPort) {
+        const hostname = u.hostname.toLowerCase().replace(/^\[(.*)\]$/, '$1')
+        const port = Number(u.port || (l.secure ? 443 : 80))
+        if (port !== l.port) {
             return false
         }
-        if (hostname === this.opts.bindAddress) {
+        if (hostname === l.address.toLowerCase()) {
             return true
         }
-        if (this.opts.tls?.names.includes(hostname)) {
+        if (l.secure && this.opts.tls?.names.includes(hostname)) {
             return true
         }
-        // MagicDNS: full `<machine>.<tailnet>.ts.net` or the bare short name.
-        // Anything else (an attacker's domain re-pointed at our IP — DNS
-        // rebinding) is refused before any handler runs.
-        if (hostname.endsWith('.ts.net') || /^[a-z0-9-]+$/.test(hostname) && hostname !== 'localhost') {
-            return true
-        }
-        if (this.opts.allowLoopback && (hostname === '127.0.0.1' || hostname === 'localhost')) {
-            return true
-        }
-        return false
+        return !!this.opts.allowLoopback && hostname === 'localhost'
     }
 
-    /** Origin must be exactly this server (scheme + host:port). */
-    private originOk (req: http.IncomingMessage, required: boolean): boolean {
+    /** Origin must be exactly this listener's origin (scheme + Host). */
+    private originOk (l: Listener, req: http.IncomingMessage, required: boolean): boolean {
         const origin = req.headers.origin
         if (!origin) {
             return !required
         }
         try {
             const o = new URL(origin)
-            const scheme = this.opts.tls ? 'https:' : 'http:'
+            const scheme = l.secure ? 'https:' : 'http:'
             return o.protocol === scheme && o.host.toLowerCase() === String(req.headers.host ?? '').toLowerCase()
         } catch {
             return false
@@ -392,8 +485,8 @@ export class RemoteHost {
         return m ? this.opts.devices.verify(m[1]) : null
     }
 
-    private async handleRequest (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-        if (!this.hostAllowed(req.headers.host)) {
+    private async handleRequest (l: Listener, req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+        if (!this.hostAllowed(l, req.headers.host)) {
             res.writeHead(421, { 'Content-Type': 'text/plain' })
             res.end('Misdirected request')
             return
@@ -428,7 +521,7 @@ export class RemoteHost {
             return
         }
         // Cross-site requests are never legitimate here.
-        if (!this.originOk(req, false)) {
+        if (!this.originOk(l, req, false)) {
             this.json(res, 403, { error: 'Bad origin' }, req)
             return
         }
@@ -486,7 +579,7 @@ export class RemoteHost {
 
     // ─── WebSocket ────────────────────────────────────────────────────────
 
-    private handleUpgrade (req: http.IncomingMessage, socket: Duplex, head: Buffer): void {
+    private handleUpgrade (l: Listener, req: http.IncomingMessage, socket: Duplex, head: Buffer): void {
         const reject = (code: number, text: string) => {
             try {
                 socket.write(`HTTP/1.1 ${code} ${text}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`)
@@ -498,11 +591,11 @@ export class RemoteHost {
             reject(404, 'Not Found')
             return
         }
-        if (!this.hostAllowed(req.headers.host)) {
+        if (!this.hostAllowed(l, req.headers.host)) {
             reject(421, 'Misdirected Request')
             return
         }
-        if (!this.originOk(req, true)) {
+        if (!this.originOk(l, req, true)) {
             reject(403, 'Forbidden')
             return
         }
@@ -522,15 +615,16 @@ export class RemoteHost {
             reject(401, 'Unauthorized')
             return
         }
-        this.wss.handleUpgrade(req, socket, head, ws => this.onConnection(ws, device, ip))
+        this.wss.handleUpgrade(req, socket, head, ws => this.onConnection(ws, device, ip, l.address))
     }
 
-    private onConnection (ws: WebSocket, device: PublicDevice, ip: string): void {
+    private onConnection (ws: WebSocket, device: PublicDevice, ip: string, listener: string): void {
         const client: Client = {
             id: crypto.randomBytes(8).toString('hex'),
             ws,
             device,
             ip,
+            listener,
             visible: false,
             pty: null,
             openGen: 0,

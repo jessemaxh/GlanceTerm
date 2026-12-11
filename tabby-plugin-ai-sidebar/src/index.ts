@@ -228,9 +228,9 @@ export default class AiSidebarModule {
                 return { label: 'Off', tone: 'disabled' }
             }
             switch (s.state) {
-                case 'listening': return { label: `${s.secure ? 'HTTPS' : 'HTTP'} · ${s.connected.length} connected`, tone: 'connected' }
+                case 'listening': return { label: `Listening · ${s.connected.length} connected`, tone: 'connected' }
                 case 'starting': return { label: 'Starting…', tone: 'idle' }
-                case 'no-tailscale': return { label: 'Waiting for Tailscale', tone: 'error' }
+                case 'no-lan-address': return { label: 'No network address', tone: 'error' }
                 case 'error': return { label: s.message, tone: 'error' }
                 default: return { label: 'Off', tone: 'disabled' }
             }
@@ -238,7 +238,7 @@ export default class AiSidebarModule {
         sidebarSettings.register({
             id: 'remote-access',
             title: 'Remote Access',
-            description: 'View and control these tabs from a browser on another device in your Tailscale network.',
+            description: 'View and control these tabs from a browser on another device on your network (Wi-Fi / LAN or Tailscale).',
             component: RemoteSettingsComponent,
             status$: remoteStatus$,
             enabled$: remoteBridge.status$.pipe(map(() => remoteBridge.settings.enabled)),

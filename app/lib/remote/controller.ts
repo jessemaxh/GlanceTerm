@@ -5,7 +5,7 @@ import { ipcMain, WebContents } from 'electron'
 import { PTYManager } from '../pty'
 import { ConnectedClient, RemoteHost } from './remoteHost'
 import { DeviceStore, FailureLimiter, PairingManager, PublicDevice } from './pairing'
-import { fetchTailscaleCert, findTailscaleAddress, loadTls, TlsMaterial } from './network'
+import { endpointsFor, fetchTailscaleCert, findServableAddresses, loadTls, RemoteEndpoint, sameAddressSet, ServableAddress, TlsMaterial } from './network'
 import { RemoteTab } from './protocol'
 import { webAssets } from './webAssets'
 
@@ -16,15 +16,17 @@ export interface RemoteConfig {
     tlsKeyPath: string
 }
 
-export type RemoteState = 'off' | 'starting' | 'listening' | 'no-tailscale' | 'error'
+export type RemoteState = 'off' | 'starting' | 'listening' | 'no-lan-address' | 'error'
 
 export interface RemoteStatus {
     enabled: boolean
     state: RemoteState
     message: string
-    address: string | null
     port: number
-    urls: string[]
+    /** Every URL a browser can use: one per LAN address (HTTP), and for
+     *  Tailscale either the IP (HTTP) or, with a tailnet certificate, its
+     *  DNS name (HTTPS). */
+    endpoints: RemoteEndpoint[]
     secure: boolean
     tlsNames: string[]
     tlsValidTo: number | null
@@ -36,6 +38,7 @@ export interface RemoteStatus {
 }
 
 const RETRY_MS = 30_000
+
 
 function sanitizeConfig (raw: any): RemoteConfig {
     const port = Number(raw?.port)
@@ -58,7 +61,8 @@ export class RemoteController {
     private host: RemoteHost | null = null
     private state: RemoteState = 'off'
     private message = ''
-    private address: string | null = null
+    private addresses: ServableAddress[] = []
+    private bindErrors: string[] = []
     private tlsProblem: string | null = null
     private tls: TlsMaterial | null = null
     private timer: ReturnType<typeof setTimeout> | null = null
@@ -132,9 +136,9 @@ export class RemoteController {
 
     private async tryStart (gen: number): Promise<void> {
         this.clearTimer()
-        const address = findTailscaleAddress()
-        if (!address) {
-            this.setState('no-tailscale', 'No Tailscale address found on this Mac — start Tailscale; retrying every 30 s')
+        const addresses = findServableAddresses()
+        if (!addresses.length) {
+            this.setState('no-lan-address', 'No private network address on this Mac (Wi-Fi / Ethernet / Tailscale) — retrying every 30 s')
             this.schedule(gen, () => this.tryStart(gen))
             return
         }
@@ -150,7 +154,7 @@ export class RemoteController {
             pairing: this.pairing,
             limiter: this.limiter,
             assets: webAssets(),
-            bindAddress: address,
+            addresses,
             port: this.config.port,
             tls,
             hostName: os.hostname().replace(/\.local$/, ''),
@@ -173,8 +177,9 @@ export class RemoteController {
             return
         }
         this.host = host
-        this.address = address
+        this.addresses = addresses
         this.tls = tls
+        this.bindErrors = this.missing(host, addresses)
         for (const p of this.ptys.list()) {
             host.trackPty(p.id, p.cols, p.rows)
         }
@@ -188,19 +193,40 @@ export class RemoteController {
             reportMiniSize: (id, cols, rows) => host.reportMiniSize(id, cols, rows),
         })
         this.setState('listening', '')
-        // Tailscale may go down / change address; follow it.
-        this.schedule(gen, () => this.checkAddress(gen))
+        // Wi-Fi switch, DHCP renew, Tailscale up/down: follow the addresses.
+        this.schedule(gen, () => this.checkAddresses(gen))
     }
 
-    private async checkAddress (gen: number): Promise<void> {
-        if (gen !== this.generation) {
+    private missing (host: RemoteHost, wanted: ServableAddress[]): string[] {
+        const bound = new Set(host.listening().map(l => l.address))
+        return wanted.filter(a => !bound.has(a.address)).map(a => a.address)
+    }
+
+    private async checkAddresses (gen: number): Promise<void> {
+        const host = this.host
+        if (gen !== this.generation || !host) {
             return
         }
-        if (findTailscaleAddress() !== this.address) {
+        const next = findServableAddresses()
+        if (!next.length) {
+            // Every address vanished: stop serving entirely and wait.
             await this.restart()
             return
         }
-        this.schedule(gen, () => this.checkAddress(gen))
+        if (!sameAddressSet(next, this.addresses) || this.bindErrors.length) {
+            await host.setAddresses(next)
+            if (gen !== this.generation || this.host !== host) {
+                return
+            }
+            this.addresses = next
+            this.bindErrors = this.missing(host, next)
+            if (!host.listening().length) {
+                await this.restart()
+                return
+            }
+            this.changed()
+        }
+        this.schedule(gen, () => this.checkAddresses(gen))
     }
 
     private async stopHost (): Promise<void> {
@@ -210,7 +236,8 @@ export class RemoteController {
         this.ptys.setObserver(null)
         const host = this.host
         this.host = null
-        this.address = null
+        this.addresses = []
+        this.bindErrors = []
         this.tls = null
         if (host) {
             await host.stop()
@@ -271,16 +298,16 @@ export class RemoteController {
         const host = this.host
         const tls = host ? this.tls : null
         const port = host?.port ?? this.config.port
-        const urls = !host || !this.address ? [] : tls?.names.length
-            ? tls.names.filter(n => !n.startsWith('*')).map(n => `https://${n}:${port}/`)
-            : [`http://${this.address}:${port}/`]
+        const endpoints = host ? endpointsFor(host.listening(), tls) : []
+        const message = this.state === 'listening' && this.bindErrors.length
+            ? `Could not listen on ${this.bindErrors.join(', ')} (port ${port} in use there?) — retrying`
+            : this.message
         return {
             enabled: this.config.enabled,
             state: this.state,
-            message: this.message,
-            address: this.address,
+            message,
             port,
-            urls,
+            endpoints,
             secure: !!host?.secure,
             tlsNames: tls?.names ?? [],
             tlsValidTo: tls?.validTo ?? null,
