@@ -170,6 +170,7 @@
         // term-safety.js).
         window.GlanceTermSafety.silenceQueries(term)
         term.open($('term'))
+        term.onScroll(() => updateScrollbar(false))
         term.onData(data => {
             if (window.GlanceTermSafety.isSuppressedInput(data)) {
                 return
@@ -185,10 +186,13 @@
     }
 
     /** cols × rows this window could show at the base font size. */
+    /** Inner padding of #term on every side (style.css). */
+    const TERM_PAD = 5
+
     function capacity () {
         const wrap = $('term-wrap')
-        const w = wrap.clientWidth - 8
-        const h = wrap.clientHeight - 8
+        const w = wrap.clientWidth - 2 * TERM_PAD - 4
+        const h = wrap.clientHeight - 2 * TERM_PAD - 4
         if (!cell) {
             cell = measureCell()
         }
@@ -205,10 +209,10 @@
             return
         }
         const wrap = $('term-wrap')
-        const w = wrap.clientWidth - 8
-        const h = wrap.clientHeight - 8
-        // Leave room for xterm's scrollbar (~15 px) beside the grid.
-        const scale = Math.min((w - 16) / (current.cols * cell.w), h / (current.rows * cell.h))
+        // Space for the grid itself: the overlay scrollbar takes no width.
+        const w = wrap.clientWidth - 2 * TERM_PAD - 4
+        const h = wrap.clientHeight - 2 * TERM_PAD - 4
+        const scale = Math.min(w / (current.cols * cell.w), h / (current.rows * cell.h))
         const size = Math.max(6, Math.min(BASE_FONT * 3, Math.floor(BASE_FONT * scale * 2) / 2))
         term.options.fontSize = size
         // xterm re-measures and re-lays out on the next frame; settle there.
@@ -226,21 +230,85 @@
         requestAnimationFrame(() => {
             const termEl = $('term')
             const screen = termEl.querySelector('.xterm-screen')
-            const viewport = termEl.querySelector('.xterm-viewport')
             if (!term || !screen) {
                 return
             }
-            const sb = viewport ? Math.max(0, viewport.offsetWidth - viewport.clientWidth) : 0
             const size = term.options.fontSize
-            if ((screen.offsetWidth + sb > w || screen.offsetHeight > h) && size > 6 && triesLeft > 0) {
+            if ((screen.offsetWidth > w || screen.offsetHeight > h) && size > 6 && triesLeft > 0) {
                 term.options.fontSize = size - 0.5
                 settleLayout(w, h, triesLeft - 1)
                 return
             }
-            termEl.style.width = `${screen.offsetWidth + sb}px`
-            termEl.style.height = `${screen.offsetHeight}px`
+            // Shrink-wrap to the grid + padding so it is centred in the pane.
+            termEl.style.width = `${screen.offsetWidth + 2 * TERM_PAD}px`
+            termEl.style.height = `${screen.offsetHeight + 2 * TERM_PAD}px`
+            updateScrollbar(false)
         })
     }
+
+    // ─── overlay scrollbar ──────────────────────────────────────────────
+    // Hidden by default; appears while scrolling and fades out after ~1 s,
+    // always at the pane's right edge regardless of grid size / font scale.
+    let scrollbarTimer = null
+    let dragging = null
+
+    function updateScrollbar (reveal) {
+        const bar = $('vscroll')
+        const thumb = $('vscroll-thumb')
+        if (!term || !current) {
+            bar.classList.remove('show')
+            return
+        }
+        const buf = term.buffer.active
+        const total = buf.baseY + term.rows
+        if (buf.baseY <= 0) {
+            bar.classList.remove('show')
+            return
+        }
+        const trackH = bar.clientHeight || $('term-wrap').clientHeight - 4
+        const thumbH = Math.max(24, trackH * term.rows / total)
+        const top = (trackH - thumbH) * (buf.viewportY / buf.baseY)
+        thumb.style.height = `${thumbH}px`
+        thumb.style.top = `${top}px`
+        if (reveal) {
+            bar.classList.add('show')
+            clearTimeout(scrollbarTimer)
+            scrollbarTimer = setTimeout(() => {
+                if (!dragging) {
+                    bar.classList.remove('show')
+                }
+            }, 1000)
+        }
+    }
+
+    $('term-wrap').addEventListener('wheel', () => requestAnimationFrame(() => updateScrollbar(true)), { passive: true })
+    $('vscroll-thumb').addEventListener('pointerdown', ev => {
+        if (!term) {
+            return
+        }
+        ev.preventDefault()
+        dragging = { y: ev.clientY, line: term.buffer.active.viewportY }
+        $('vscroll').classList.add('drag')
+        $('vscroll-thumb').setPointerCapture(ev.pointerId)
+    })
+    $('vscroll-thumb').addEventListener('pointermove', ev => {
+        if (!dragging || !term) {
+            return
+        }
+        const bar = $('vscroll')
+        const buf = term.buffer.active
+        const thumbH = $('vscroll-thumb').offsetHeight
+        const perPx = buf.baseY / Math.max(1, bar.clientHeight - thumbH)
+        term.scrollToLine(Math.round(Math.min(buf.baseY, Math.max(0, dragging.line + (ev.clientY - dragging.y) * perPx))))
+        updateScrollbar(true)
+    })
+    const endDrag = () => {
+        dragging = null
+        $('vscroll').classList.remove('drag')
+        updateScrollbar(true)
+    }
+    $('vscroll-thumb').addEventListener('pointerup', endDrag)
+    $('vscroll-thumb').addEventListener('pointercancel', endDrag)
 
     function reportSize (force) {
         if (!current || !ws || ws.readyState !== WebSocket.OPEN) {
@@ -347,6 +415,7 @@
         ensureTerm()
         $('main').classList.add('viewing')
         $('pane-empty').classList.add('hidden')
+        $('term-wrap').classList.remove('empty')
         if (!current || current.pty !== pty) {
             current = { pty, epoch: null, seq: null, cols: 80, rows: 24 }
             term.reset()
@@ -362,6 +431,7 @@
         $('main').classList.remove('viewing')
         $('pane-empty').classList.remove('hidden')
         $('pane-empty').textContent = 'Pick a tab on the left.'
+        $('term-wrap').classList.add('empty')
         send({ t: 'close' })
         renderTabs()
     }
@@ -638,6 +708,7 @@
                     current = null
                     $('pane-empty').textContent = 'This tab was closed on the Mac.'
                     $('pane-empty').classList.remove('hidden')
+                    $('term-wrap').classList.add('empty')
                     renderTabs()
                 }
                 break

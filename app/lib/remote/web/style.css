@@ -79,7 +79,22 @@ input { font: inherit; color: var(--text); background: var(--bg); border: 1px so
     border-bottom: 1px solid #2A2E35; }
 #pane-title { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #term-wrap { flex: 1; min-height: 0; position: relative; overflow: hidden; display: flex; align-items: center; justify-content: center; }
-#term { flex: none; }
+#term { flex: none; padding: 5px; }
+/* No terminal (and no scrollbar) until a tab is open. */
+/* (visibility, not display: xterm must stay measurable while hidden) */
+#term-wrap.empty #term { visibility: hidden; }
+#term-wrap.empty #vscroll { display: none; }
+/* xterm's own scrollbar is hidden (it takes layout width and moved with the
+   grid); scrolling still works, and #vscroll overlays a thin indicator. */
+#term .xterm-viewport { scrollbar-width: none; }
+#term .xterm-viewport::-webkit-scrollbar { display: none; width: 0; height: 0; }
+/* macOS-style overlay scrollbar pinned to the pane's right edge. */
+#vscroll { position: absolute; top: 2px; bottom: 2px; right: 2px; width: 10px; opacity: 0;
+    transition: opacity 0.35s ease; pointer-events: none; z-index: 2; }
+#vscroll.show { opacity: 1; pointer-events: auto; }
+#vscroll-thumb { position: absolute; left: 2px; right: 2px; min-height: 24px; border-radius: 4px;
+    background: rgba(255, 255, 255, 0.35); cursor: default; }
+#vscroll:hover #vscroll-thumb, #vscroll.drag #vscroll-thumb { background: rgba(255, 255, 255, 0.55); left: 1px; right: 1px; }
 .overlay { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--dim);
     background: rgba(0, 0, 0, 0.6); text-align: center; padding: 20px; }
 
