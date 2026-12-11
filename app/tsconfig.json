@@ -29,6 +29,8 @@
         "node_modules",
         "*/node_modules",
         "tabby*",
-        "platforms"
+        "platforms",
+        "lib/**/__tests__",
+        "vitest.config.ts"
     ]
 }

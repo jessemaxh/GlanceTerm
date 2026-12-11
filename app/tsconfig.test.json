@@ -1,0 +1,10 @@
+{
+    "extends": "./tsconfig.main.json",
+    "compilerOptions": {
+        "noEmit": true,
+        "skipLibCheck": true,
+        "lib": ["dom", "es2022"]
+    },
+    "include": ["lib/**/*.ts"],
+    "exclude": ["dist", "src", "node_modules", "*/node_modules"]
+}

@@ -1,0 +1,408 @@
+import * as fs from 'fs'
+import * as http from 'http'
+import * as os from 'os'
+import * as path from 'path'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { WebSocket } from 'ws'
+
+import { RemoteHost, PtyBackend } from '../remoteHost'
+import { DeviceStore, FailureLimiter, PairingManager } from '../pairing'
+import { RemoteTab } from '../protocol'
+
+/**
+ * In-process integration: a real RemoteHost on 127.0.0.1 (ephemeral port)
+ * with a fake PTY backend, driven by real HTTP + WebSocket clients. Nothing
+ * here touches the user's GlanceTerm or ~/.glanceterm.
+ */
+
+class FakeBackend implements PtyBackend {
+    live = new Set<string>()
+    writes: [string, string][] = []
+    sizes = new Map<string, [number, number]>()
+    exists (id: string) { return this.live.has(id) }
+    write (id: string, data: Buffer) { this.writes.push([id, data.toString('utf8')]) }
+    resize (id: string, cols: number, rows: number) { this.sizes.set(id, [cols, rows]) }
+}
+
+interface Ctx {
+    host: RemoteHost
+    backend: FakeBackend
+    devices: DeviceStore
+    pairing: PairingManager
+    base: string
+    origin: string
+    dir: string
+}
+
+// eslint-disable-next-line @typescript-eslint/init-declarations
+let ctx: Ctx
+
+async function makeHost (limiter?: FailureLimiter): Promise<Ctx> {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gt-remote-host-'))
+    const backend = new FakeBackend()
+    const devices = new DeviceStore(path.join(dir, 'remote-devices.json'))
+    const pairing = new PairingManager()
+    const host = new RemoteHost({
+        backend,
+        devices,
+        pairing,
+        limiter,
+        assets: { '/index.html': { type: 'text/html', body: '<h1>hi</h1>' } },
+        bindAddress: '127.0.0.1',
+        port: 0,
+        allowLoopback: true,
+        hostName: 'mini',
+    })
+    await host.start()
+    const base = `http://127.0.0.1:${host.port}`
+    return { host, backend, devices, pairing, base, origin: base, dir }
+}
+
+function request (method: string, url: string, opts: { headers?: Record<string, string>, body?: unknown } = {}): Promise<{ status: number, body: any, headers: http.IncomingHttpHeaders }> {
+    return new Promise((resolve, reject) => {
+        const req = http.request(url, { method, headers: { 'Content-Type': 'application/json', ...opts.headers } }, res => {
+            const chunks: Buffer[] = []
+            res.on('data', c => chunks.push(c))
+            res.on('end', () => {
+                const text = Buffer.concat(chunks).toString('utf8')
+                let body: any = text
+                try {
+                    body = JSON.parse(text)
+                } catch { /* not json */ }
+                resolve({ status: res.statusCode ?? 0, body, headers: res.headers })
+            })
+        })
+        req.on('error', reject)
+        if (opts.body !== undefined) {
+            req.write(JSON.stringify(opts.body))
+        }
+        req.end()
+    })
+}
+
+async function pair (c: Ctx, name = 'Air'): Promise<string> {
+    const { code } = c.pairing.generate()
+    const res = await request('POST', `${c.base}/api/pair`, { body: { code, name }, headers: { Origin: c.origin } })
+    expect(res.status).toBe(200)
+    return res.body.token
+}
+
+/** Connect a WS client that queues every message for `next()`. */
+function connect (c: Ctx, token: string | null, opts: { origin?: string | null } = {}) {
+    const protocols = ['glanceterm.v1', ...token ? [`auth.${token}`] : []]
+    const headers: Record<string, string> = {}
+    const origin = opts.origin === undefined ? c.origin : opts.origin
+    if (origin) {
+        headers.Origin = origin
+    }
+    const ws = new WebSocket(`ws://127.0.0.1:${c.host.port}/ws`, protocols, { headers })
+    const queue: any[] = []
+    const waiters: ((m: any) => void)[] = []
+    ws.on('message', raw => {
+        const msg = JSON.parse((raw as Buffer).toString('utf8'))
+        const w = waiters.shift()
+        if (w) {
+            w(msg)
+        } else {
+            queue.push(msg)
+        }
+    })
+    return {
+        ws,
+        opened: () => new Promise<void>((resolve, reject) => {
+            ws.once('open', () => resolve())
+            ws.once('unexpected-response', (_req, res) => reject(new Error(`HTTP ${res.statusCode}`)))
+            ws.once('error', reject)
+        }),
+        rejected: () => new Promise<number>(resolve => {
+            ws.once('unexpected-response', (_req, res) => resolve(res.statusCode ?? 0))
+            ws.once('open', () => resolve(101))
+        }),
+        next: (timeoutMs = 2000) => new Promise<any>((resolve, reject) => {
+            const m = queue.shift()
+            if (m) {
+                resolve(m)
+                return
+            }
+            const t = setTimeout(() => reject(new Error('timeout waiting for message')), timeoutMs)
+            waiters.push(msg => {
+                clearTimeout(t)
+                resolve(msg)
+            })
+        }),
+        /** Next message of a given type, skipping others. */
+        async nextOf (type: string) {
+            for (;;) {
+                const m = await this.next()
+                if (m.t === type) {
+                    return m
+                }
+            }
+        },
+        send: (msg: unknown) => ws.send(JSON.stringify(msg)),
+        closed: () => new Promise<number>(resolve => ws.once('close', code => resolve(code))),
+    }
+}
+
+const tick = (ms = 30) => new Promise(r => setTimeout(r, ms))
+
+beforeEach(async () => {
+    ctx = await makeHost()
+})
+afterEach(async () => {
+    await ctx.host.stop()
+    fs.rmSync(ctx.dir, { recursive: true, force: true })
+})
+
+describe('HTTP auth', () => {
+    it('serves the static app without a token', async () => {
+        const res = await request('GET', `${ctx.base}/`)
+        expect(res.status).toBe(200)
+        expect(res.body).toContain('<h1>hi</h1>')
+        expect(res.headers['content-security-policy']).toContain('default-src \'self\'')
+    })
+
+    it('rejects API calls with no token or a bad token', async () => {
+        expect((await request('GET', `${ctx.base}/api/session`)).status).toBe(401)
+        expect((await request('GET', `${ctx.base}/api/session`, { headers: { Authorization: 'Bearer nope-nope-nope-nope-nope' } })).status).toBe(401)
+    })
+
+    it('pairs with the right code and the token then authenticates', async () => {
+        const token = await pair(ctx)
+        const res = await request('GET', `${ctx.base}/api/session`, { headers: { Authorization: `Bearer ${token}` } })
+        expect(res.status).toBe(200)
+        expect(res.body.device.name).toBe('Air')
+        expect(res.body.device.tokenHash).toBeUndefined()
+    })
+
+    it('wrong pairing code → 401, code is single use', async () => {
+        const { code } = ctx.pairing.generate()
+        const wrong = code === '000000' ? '111111' : '000000'
+        expect((await request('POST', `${ctx.base}/api/pair`, { body: { code: wrong } })).status).toBe(401)
+        expect((await request('POST', `${ctx.base}/api/pair`, { body: { code } })).status).toBe(200)
+        expect((await request('POST', `${ctx.base}/api/pair`, { body: { code } })).status).toBe(401)
+    })
+
+    it('rejects a foreign Host header (DNS rebinding) and a cross-site Origin', async () => {
+        const token = await pair(ctx)
+        const res = await request('GET', `${ctx.base}/api/session`, { headers: { Host: 'evil.example.com', Authorization: `Bearer ${token}` } })
+        expect(res.status).toBe(421)
+        const res2 = await request('GET', `${ctx.base}/api/session`, { headers: { Origin: 'http://evil.example.com', Authorization: `Bearer ${token}` } })
+        expect(res2.status).toBe(403)
+    })
+
+    it('rate-limits an address after repeated auth failures', async () => {
+        await ctx.host.stop()
+        ctx = await makeHost(new FailureLimiter(3, 60_000, 60_000))
+        for (let i = 0; i < 3; i++) {
+            expect((await request('GET', `${ctx.base}/api/session`)).status).toBe(401)
+        }
+        expect((await request('GET', `${ctx.base}/api/session`)).status).toBe(429)
+        const token = await (async () => {
+            const { code } = ctx.pairing.generate()
+            return (await request('POST', `${ctx.base}/api/pair`, { body: { code } })).status
+        })()
+        expect(token).toBe(429)
+    })
+
+    it('revoking via the API invalidates the token', async () => {
+        const token = await pair(ctx)
+        const auth = { Authorization: `Bearer ${token}` }
+        const list = await request('GET', `${ctx.base}/api/devices`, { headers: auth })
+        expect(list.body.devices).toHaveLength(1)
+        const del = await request('DELETE', `${ctx.base}/api/devices/${list.body.self}`, { headers: auth })
+        expect(del.status).toBe(200)
+        expect((await request('GET', `${ctx.base}/api/session`, { headers: auth })).status).toBe(401)
+    })
+})
+
+describe('WebSocket auth', () => {
+    it('rejects no token, a bad token and a bad Origin before upgrading', async () => {
+        const token = await pair(ctx)
+        expect(await connect(ctx, null).rejected()).toBe(401)
+        expect(await connect(ctx, 'x'.repeat(43)).rejected()).toBe(401)
+        expect(await connect(ctx, token, { origin: 'http://evil.example.com' }).rejected()).toBe(403)
+        expect(await connect(ctx, token, { origin: null }).rejected()).toBe(403)
+        expect(await connect(ctx, token, { origin: `https://127.0.0.1:${ctx.host.port}` }).rejected()).toBe(403)
+    })
+
+    it('accepts a paired device and sends hello with the tab list', async () => {
+        const tabs: RemoteTab[] = [{ ptyId: 'p1', title: 'claude', agent: 'claude', model: null, status: 'working', subagents: 1, tokensIn: 10, tokensOut: 2, cwd: '/x', index: 0, active: true }]
+        ctx.host.setTabs(7, tabs)
+        const token = await pair(ctx)
+        const c = connect(ctx, token)
+        await c.opened()
+        expect(c.ws.protocol).toBe('glanceterm.v1')
+        const hello = await c.next()
+        expect(hello.t).toBe('hello')
+        expect(hello.device.name).toBe('Air')
+        expect(hello.tabs).toEqual([{ ...tabs[0], window: 7 }])
+        ctx.host.setTabs(7, [{ ...tabs[0], status: 'done' }])
+        expect((await c.nextOf('tabs')).tabs[0].status).toBe('done')
+        c.ws.close()
+    })
+
+    it('revoke closes the live socket with 4001', async () => {
+        const token = await pair(ctx)
+        const c = connect(ctx, token)
+        await c.opened()
+        await c.next()
+        const closed = c.closed()
+        const id = ctx.devices.list()[0].id
+        ctx.host.revokeDevice(id)
+        expect(await closed).toBe(4001)
+        expect(await connect(ctx, token).rejected()).toBe(401)
+    })
+})
+
+describe('streaming', () => {
+    async function viewer (token: string) {
+        const c = connect(ctx, token)
+        await c.opened()
+        await c.nextOf('hello')
+        return c
+    }
+
+    it('snapshot then live stream; input reaches the PTY', async () => {
+        ctx.backend.live.add('p1')
+        ctx.host.trackPty('p1', 100, 30)
+        ctx.host.onPtyData('p1', Buffer.from('earlier output\r\n'))
+        const token = await pair(ctx)
+        const c = await viewer(token)
+        c.send({ t: 'visible', visible: true })
+        c.send({ t: 'open', pty: 'p1', cols: 100, rows: 30 })
+        const snap = await c.nextOf('snapshot')
+        expect(snap.data).toContain('earlier output')
+        expect(snap.seq).toBe(1)
+        ctx.host.onPtyData('p1', 'live!')
+        const d = await c.nextOf('data')
+        expect(d).toMatchObject({ pty: 'p1', seq: 2, data: 'live!' })
+        c.send({ t: 'input', pty: 'p1', data: 'ls\r' })
+        await tick()
+        expect(ctx.backend.writes).toEqual([['p1', 'ls\r']])
+        // Input for a PTY the client isn't viewing is dropped.
+        c.send({ t: 'input', pty: 'other', data: 'x' })
+        await tick()
+        expect(ctx.backend.writes).toHaveLength(1)
+        c.ws.close()
+    })
+
+    it('opening an unknown PTY answers exit', async () => {
+        const token = await pair(ctx)
+        const c = await viewer(token)
+        c.send({ t: 'open', pty: 'ghost', cols: 80, rows: 24 })
+        expect(await c.nextOf('exit')).toEqual({ t: 'exit', pty: 'ghost' })
+        c.ws.close()
+    })
+
+    it('reconnect resumes from the last seq, or snapshots when too far behind', async () => {
+        await ctx.host.stop()
+        const dir = ctx.dir
+        ctx = await makeHost()
+        fs.rmSync(dir, { recursive: true, force: true })
+        ;(ctx.host as any).opts.mirror = { ringBytes: 64 }
+        ctx.backend.live.add('p1')
+        ctx.host.trackPty('p1', 80, 24)
+        const token = await pair(ctx)
+
+        let c = await viewer(token)
+        c.send({ t: 'visible', visible: true })
+        c.send({ t: 'open', pty: 'p1', cols: 80, rows: 24 })
+        const snap = await c.nextOf('snapshot')
+        ctx.host.onPtyData('p1', 'one')
+        const d1 = await c.nextOf('data')
+        c.ws.close()
+        await tick()
+
+        // Missed a little → resume, no snapshot.
+        ctx.host.onPtyData('p1', 'two')
+        ctx.host.onPtyData('p1', 'three')
+        c = await viewer(token)
+        c.send({ t: 'visible', visible: true })
+        c.send({ t: 'open', pty: 'p1', cols: 80, rows: 24, epoch: snap.epoch, seq: d1.seq })
+        const r1 = await c.next()
+        const r2 = await c.next()
+        expect([r1.t, r1.data, r2.t, r2.data]).toEqual(['data', 'two', 'data', 'three'])
+        const lastSeq = r2.seq
+        c.ws.close()
+        await tick()
+
+        // Missed more than the ring holds → fresh snapshot.
+        for (let i = 0; i < 40; i++) {
+            ctx.host.onPtyData('p1', `chunk-${i} `)
+        }
+        c = await viewer(token)
+        c.send({ t: 'visible', visible: true })
+        c.send({ t: 'open', pty: 'p1', cols: 80, rows: 24, epoch: snap.epoch, seq: lastSeq })
+        const again = await c.next()
+        expect(again.t).toBe('snapshot')
+        expect(again.data).toContain('chunk-39')
+        c.ws.close()
+    })
+
+    it('size arbitration: smallest visible viewer wins; hidden / gone viewers release it', async () => {
+        ctx.backend.live.add('p1')
+        ctx.host.reportMiniSize('p1', 200, 50)
+        expect(ctx.backend.sizes.get('p1')).toEqual([200, 50])
+        const token = await pair(ctx)
+
+        const a = await viewer(token)
+        a.send({ t: 'visible', visible: true })
+        a.send({ t: 'open', pty: 'p1', cols: 120, rows: 40 })
+        await a.nextOf('snapshot')
+        expect(ctx.backend.sizes.get('p1')).toEqual([120, 40])
+
+        const b = await viewer(token)
+        b.send({ t: 'visible', visible: false })
+        b.send({ t: 'open', pty: 'p1', cols: 90, rows: 60 })
+        await b.nextOf('snapshot')
+        // b is hidden → ignored.
+        expect(ctx.backend.sizes.get('p1')).toEqual([120, 40])
+        b.send({ t: 'visible', visible: true })
+        const rz = await a.nextOf('resize')
+        expect(rz).toMatchObject({ cols: 90, rows: 40 })
+        expect(ctx.backend.sizes.get('p1')).toEqual([90, 40])
+
+        // The mini's own report still participates.
+        ctx.host.reportMiniSize('p1', 100, 30)
+        expect(ctx.backend.sizes.get('p1')).toEqual([90, 30])
+        ctx.host.reportMiniSize('p1', 200, 50)
+
+        a.send({ t: 'visible', visible: false })
+        await tick()
+        expect(ctx.backend.sizes.get('p1')).toEqual([90, 50])
+        b.ws.close()
+        await tick(80)
+        // No visible viewer left → back to the mini's size.
+        expect(ctx.backend.sizes.get('p1')).toEqual([200, 50])
+        a.ws.close()
+    })
+
+    it('stop() restores the mini size and closes sockets', async () => {
+        ctx.backend.live.add('p1')
+        ctx.host.reportMiniSize('p1', 200, 50)
+        const token = await pair(ctx)
+        const a = await viewer(token)
+        a.send({ t: 'visible', visible: true })
+        a.send({ t: 'open', pty: 'p1', cols: 100, rows: 20 })
+        await a.nextOf('snapshot')
+        expect(ctx.backend.sizes.get('p1')).toEqual([100, 20])
+        const closed = a.closed()
+        await ctx.host.stop()
+        expect(ctx.backend.sizes.get('p1')).toEqual([200, 50])
+        expect(await closed).toBeGreaterThan(0)
+        ctx = await makeHost()
+    })
+
+    it('PTY exit notifies the viewer', async () => {
+        ctx.backend.live.add('p1')
+        ctx.host.trackPty('p1', 80, 24)
+        const token = await pair(ctx)
+        const a = await viewer(token)
+        a.send({ t: 'open', pty: 'p1', cols: 80, rows: 24 })
+        await a.nextOf('snapshot')
+        ctx.host.onPtyExit('p1')
+        expect(await a.nextOf('exit')).toEqual({ t: 'exit', pty: 'p1' })
+        a.ws.close()
+    })
+})
