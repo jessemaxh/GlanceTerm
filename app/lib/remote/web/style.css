@@ -107,6 +107,8 @@ input { font: inherit; color: var(--text); background: var(--bg); border: 1px so
 #device-list .sub { font-size: 12px; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .row { display: flex; align-items: center; gap: 8px; }
 
+.font-btn { font-size: 12px; padding: 2px 5px; }
+
 /* new tab / close */
 .choices { max-height: 40vh; overflow-y: auto; margin: 8px 0; }
 .choice { display: flex !important; align-items: center; gap: 8px; margin: 6px 0 !important; color: var(--text) !important;

@@ -45,5 +45,51 @@
         return (rest[i] || rest[rest.length - 1]).ptyId
     }
 
-    root.GlanceTermTabs = { closeNeedsConfirm, cwdChoices, nextAfterClose }
+    // ─── font size ──────────────────────────────────────────────────────
+    const FONT_MIN = 9
+    const FONT_MAX = 24
+    const FONT_DEFAULT = 14
+    const FONT_KEY = 'glanceterm.remote.fontSize'
+    /** Scale-up limit relative to the chosen size; scaling down is free
+     *  (down to 6 px) so a big PTY still fits. */
+    const MAX_UPSCALE = 1.25
+
+    /** Chosen base size: integer within 9–24, default 14. */
+    function clampFontSize (n) {
+        const v = Math.round(Number(n))
+        if (!Number.isFinite(v)) {
+            return FONT_DEFAULT
+        }
+        return Math.min(FONT_MAX, Math.max(FONT_MIN, v))
+    }
+
+    function loadFontSize (storage) {
+        try {
+            const raw = storage && storage.getItem(FONT_KEY)
+            return raw === null || raw === undefined ? FONT_DEFAULT : clampFontSize(raw)
+        } catch (_) {
+            return FONT_DEFAULT
+        }
+    }
+
+    function saveFontSize (storage, n) {
+        const v = clampFontSize(n)
+        try {
+            storage && storage.setItem(FONT_KEY, String(v))
+        } catch (_) { /* private mode */ }
+        return v
+    }
+
+    /** Rendered size for a grid that needs `scale` × the base to fill the
+     *  pane: up to 1.25× (then centred with margins), down to 6 px. */
+    function fitFontSize (base, scale) {
+        const s = Number.isFinite(scale) && scale > 0 ? scale : 1
+        return Math.max(6, Math.min(base * MAX_UPSCALE, Math.floor(base * s * 2) / 2))
+    }
+
+    root.GlanceTermTabs = {
+        closeNeedsConfirm, cwdChoices, nextAfterClose,
+        clampFontSize, loadFontSize, saveFontSize, fitFontSize,
+        FONT_MIN, FONT_MAX, FONT_DEFAULT, FONT_KEY, MAX_UPSCALE,
+    }
 })(typeof self !== 'undefined' ? self : this)

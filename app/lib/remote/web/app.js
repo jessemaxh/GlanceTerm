@@ -6,7 +6,9 @@
 
     const TOKEN_KEY = 'glanceterm.remote.token'
     const NAME_KEY = 'glanceterm.remote.name'
-    const BASE_FONT = 14
+    // The user's chosen size (A−/A+, Cmd ±), persisted per device. It is the
+    // base for this browser's size vote and for font scaling.
+    let baseFont = window.GlanceTermTabs.loadFontSize(window.localStorage)
     const FONT_FAMILY = 'Menlo, "SF Mono", Monaco, "DejaVu Sans Mono", Consolas, monospace'
     const STATUS_LABEL = { working: 'working', done: 'done', idle: 'idle', needs_permission: 'needs you', no_ai: '' }
     const STATUS_RANK = { needs_permission: 0, done: 1 }
@@ -140,11 +142,11 @@
             const dims = term && term._core._renderService.dimensions
             const f = term && term.options.fontSize
             if (dims && dims.css.cell.width > 0 && f) {
-                return { w: dims.css.cell.width * BASE_FONT / f, h: dims.css.cell.height * BASE_FONT / f }
+                return { w: dims.css.cell.width * baseFont / f, h: dims.css.cell.height * baseFont / f }
             }
         } catch (_) { /* internal API changed: fall back */ }
         const span = document.createElement('span')
-        span.style.cssText = `position:absolute;visibility:hidden;white-space:pre;font-family:${FONT_FAMILY};font-size:${BASE_FONT}px;line-height:normal`
+        span.style.cssText = `position:absolute;visibility:hidden;white-space:pre;font-family:${FONT_FAMILY};font-size:${baseFont}px;line-height:normal`
         span.textContent = 'W'.repeat(100)
         document.body.appendChild(span)
         const rect = span.getBoundingClientRect()
@@ -158,7 +160,7 @@
         }
         term = new window.Terminal({
             fontFamily: FONT_FAMILY,
-            fontSize: BASE_FONT,
+            fontSize: baseFont,
             scrollback: 1000,
             cursorBlink: true,
             macOptionIsMeta: true,
@@ -213,11 +215,13 @@
         const w = wrap.clientWidth - 2 * TERM_PAD - 4
         const h = wrap.clientHeight - 2 * TERM_PAD - 4
         const scale = Math.min(w / (current.cols * cell.w), h / (current.rows * cell.h))
-        const size = Math.max(6, Math.min(BASE_FONT * 3, Math.floor(BASE_FONT * scale * 2) / 2))
+        const size = window.GlanceTermTabs.fitFontSize(baseFont, scale)
         term.options.fontSize = size
         // xterm re-measures and re-lays out on the next frame; settle there.
         settleLayout(w, h, 24)
-        $('pane-size').textContent = `${current.cols}×${current.rows}`
+        if (Date.now() >= fontLabelUntil) {
+            $('pane-size').textContent = `${current.cols}×${current.rows}`
+        }
     }
 
     /**
@@ -309,6 +313,67 @@
     }
     $('vscroll-thumb').addEventListener('pointerup', endDrag)
     $('vscroll-thumb').addEventListener('pointercancel', endDrag)
+
+    // ─── font size controls ─────────────────────────────────────────────
+    let fontLabelTimer = null
+    let fontLabelUntil = 0
+
+    function setBaseFont (next) {
+        const v = window.GlanceTermTabs.saveFontSize(window.localStorage, next)
+        if (v === baseFont && next !== undefined) {
+            flashFontLabel()
+            return
+        }
+        baseFont = v
+        if (term) {
+            // Re-measure the cell at the new base, then vote + re-fit.
+            cell = measureCell()
+            reportSize(true)
+            fitFont()
+        }
+        flashFontLabel()
+    }
+
+    function flashFontLabel () {
+        const el = $('pane-size')
+        el.textContent = `${baseFont} px`
+        fontLabelUntil = Date.now() + 1500
+        el.title = 'Font size (A− / A+, ⌘ − / ⌘ + / ⌘ 0)'
+        clearTimeout(fontLabelTimer)
+        fontLabelTimer = setTimeout(() => {
+            if (current) {
+                el.textContent = `${current.cols}×${current.rows}`
+            }
+        }, 1500)
+    }
+
+    $('btn-font-down').addEventListener('click', () => setBaseFont(baseFont - 1))
+    $('btn-font-up').addEventListener('click', () => setBaseFont(baseFont + 1))
+
+    // Cmd/Ctrl + = / + / - / 0 while a terminal is shown: change the font
+    // instead of zooming the page. Captured before xterm sees the key.
+    window.addEventListener('keydown', ev => {
+        if (!(ev.metaKey || ev.ctrlKey) || ev.altKey || !current || $('term-wrap').classList.contains('empty')) {
+            return
+        }
+        if (!$('newtab').classList.contains('hidden') || !$('devices').classList.contains('hidden')) {
+            return
+        }
+        let next = null
+        if (ev.key === '=' || ev.key === '+') {
+            next = baseFont + 1
+        } else if (ev.key === '-' || ev.key === '_') {
+            next = baseFont - 1
+        } else if (ev.key === '0') {
+            next = window.GlanceTermTabs.FONT_DEFAULT
+        }
+        if (next === null) {
+            return
+        }
+        ev.preventDefault()
+        ev.stopPropagation()
+        setBaseFont(next)
+    }, true)
 
     function reportSize (force) {
         if (!current || !ws || ws.readyState !== WebSocket.OPEN) {

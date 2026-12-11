@@ -42,3 +42,42 @@ describe('web client tab helpers', () => {
         expect(T.nextAfterClose([{ ptyId: 'a' }], 'a')).toBeNull()
     })
 })
+
+describe('web client font size helpers', () => {
+    const T = load()
+
+    it('fitFontSize: scale up at most 1.25× the chosen size, down freely to 6 px', () => {
+        expect(T.fitFontSize(14, 3)).toBe(17.5)        // capped (was up to 42 px before)
+        expect(T.fitFontSize(14, 1.1)).toBe(15)       // within the cap
+        expect(T.fitFontSize(14, 1)).toBe(14)
+        expect(T.fitFontSize(14, 0.5)).toBe(7)        // scaling down unchanged
+        expect(T.fitFontSize(14, 0.1)).toBe(6)        // floor
+        expect(T.fitFontSize(20, 10)).toBe(25)
+        expect(T.fitFontSize(14, NaN)).toBe(14)
+    })
+
+    it('clampFontSize: integers within 9–24, default 14', () => {
+        expect(T.clampFontSize(13)).toBe(13)
+        expect(T.clampFontSize(8)).toBe(9)
+        expect(T.clampFontSize(30)).toBe(24)
+        expect(T.clampFontSize(12.6)).toBe(13)
+        expect(T.clampFontSize('16')).toBe(16)
+        expect(T.clampFontSize('x')).toBe(14)
+        expect(T.clampFontSize(undefined)).toBe(14)
+    })
+
+    it('per-device persistence in localStorage (clamped, tolerant of storage errors)', () => {
+        const store = new Map<string, string>()
+        const storage = { getItem: (k: string) => store.has(k) ? store.get(k) : null, setItem: (k: string, v: string) => { store.set(k, v) } }
+        expect(T.loadFontSize(storage)).toBe(14)
+        expect(T.saveFontSize(storage, 11)).toBe(11)
+        expect(store.get(T.FONT_KEY)).toBe('11')
+        expect(T.loadFontSize(storage)).toBe(11)
+        expect(T.saveFontSize(storage, 99)).toBe(24)
+        store.set(T.FONT_KEY, 'garbage')
+        expect(T.loadFontSize(storage)).toBe(14)
+        const broken = { getItem: () => { throw new Error('denied') }, setItem: () => { throw new Error('denied') } }
+        expect(T.loadFontSize(broken)).toBe(14)
+        expect(T.saveFontSize(broken, 12)).toBe(12)
+    })
+})
