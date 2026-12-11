@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { Subject } from 'rxjs'
 
-import { applyGridCap, collectSeeds, isUserInput, LocalInputWatcher, PerKeyThrottle, ptyIdOf, toRemoteTabs, TabStateLike } from '../remote-access/remote-tabs'
+import { applyGridCap, collectSeeds, findTabByPty, isUserInput, LocalInputWatcher, PerKeyThrottle, ptyIdOf, runningProcesses, toRemoteTabs, TabStateLike, waitForPty } from '../remote-access/remote-tabs'
 
 function state (over: Partial<TabStateLike> = {}): TabStateLike {
     return {
@@ -137,5 +137,29 @@ describe('local input activity (decision 4 revision)', () => {
         b.localInput$.next('y')
         expect(reports).toHaveLength(3)
         expect(sent).toHaveLength(2)
+    })
+})
+
+describe('remote new / close tab helpers (renderer)', () => {
+    it('findTabByPty finds only the tab owning that PTY', () => {
+        const a = { session: { getID: () => 'p1' } }
+        const ssh = { session: {} }
+        expect(findTabByPty([ssh, a], 'p1')).toBe(a)
+        expect(findTabByPty([ssh, a], 'p2')).toBeNull()
+    })
+
+    it('waitForPty resolves once the new session has a PTY, or null on timeout', async () => {
+        let id: string | null = null
+        const tab = { session: { getID: () => id } }
+        setTimeout(() => { id = 'p-new' }, 30)
+        expect(await waitForPty(tab, 1000, 10)).toBe('p-new')
+        expect(await waitForPty({ session: {} }, 50, 10)).toBeNull()
+    })
+
+    it('runningProcesses lists foreground children, empty when none or unknown', async () => {
+        expect(await runningProcesses({ session: { getChildProcesses: async () => [{ command: 'vim' }, { command: 'node' }] } })).toEqual(['vim', 'node'])
+        expect(await runningProcesses({ session: { getChildProcesses: async () => [] } })).toEqual([])
+        expect(await runningProcesses({ session: { getChildProcesses: async () => { throw new Error('x') } } })).toEqual([])
+        expect(await runningProcesses({})).toEqual([])
     })
 })

@@ -58,6 +58,7 @@
       <span id="host-name">GlanceTerm</span>
       <span id="conn" class="conn" title="Connection"></span>
       <span class="spacer"></span>
+      <button id="btn-new" class="icon-btn" title="New tab on the Mac">＋</button>
       <button id="btn-notify" class="icon-btn" title="Notifications">🔔</button>
       <button id="btn-devices" class="icon-btn" title="Signed-in devices">⚙</button>
     </header>
@@ -70,10 +71,28 @@
       <button id="btn-back" class="icon-btn" title="Back to tabs">‹ Tabs</button>
       <span id="pane-title"></span>
       <span id="pane-size" class="muted"></span>
+      <button id="btn-close-tab" class="icon-btn hidden" title="Close this tab on the Mac">✕</button>
     </div>
     <div id="term-wrap" class="empty"><div id="term"></div><div id="vscroll" aria-hidden="true"><div id="vscroll-thumb"></div></div></div>
     <div id="pane-empty" class="overlay">Pick a tab on the left.</div>
   </section>
+</div>
+
+<div id="newtab" class="modal hidden">
+  <form id="newtab-form" class="card">
+    <h2>New tab on the Mac</h2>
+    <p class="muted small">Opens a terminal with your default shell in this folder.</p>
+    <div id="newtab-options" class="choices"></div>
+    <label class="choice"><input type="radio" name="newtab-cwd" value="__other__" id="newtab-other-radio"> Other folder:
+      <input id="newtab-other" placeholder="/absolute/path" autocomplete="off" spellcheck="false">
+    </label>
+    <p id="newtab-error" class="error"></p>
+    <div class="row">
+      <span class="spacer"></span>
+      <button type="button" id="newtab-cancel">Cancel</button>
+      <button type="submit" id="newtab-open" class="primary">Open</button>
+    </div>
+  </form>
 </div>
 
 <div id="devices" class="modal hidden">
@@ -90,6 +109,7 @@
 
 <script src="/xterm.js"></script>
 <script src="/term-safety.js"></script>
+<script src="/tab-utils.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

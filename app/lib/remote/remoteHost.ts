@@ -7,6 +7,7 @@ import { WebSocketServer, WebSocket } from 'ws'
 import { CloseCode, ClientMessage, HostMessage, RemoteTab, RemoteTabWithWindow } from './protocol'
 import { DeviceStore, FailureLimiter, PublicDevice } from './devices'
 import { peerAllowed } from './network'
+import { TabActions, TabCreationGuard } from './tabActions'
 import { MirrorOptions, PtyMirror, StreamEvent } from './screenMirror'
 import { SizeArbiter } from './sizeArbiter'
 
@@ -60,6 +61,11 @@ export interface RemoteHostOptions {
     onEffectiveSize?: (id: string, size: { cols: number, rows: number } | null) => void
     /** Clock (tests). */
     now?: () => number
+    /** New / close tab from the browser (renderer round-trip). Absent →
+     *  those requests are refused. */
+    tabActions?: TabActions
+    /** Override the runaway guard (tests). */
+    tabGuard?: TabCreationGuard
 }
 
 /** Request path without query/fragment, parsed without `new URL` (which
@@ -159,9 +165,11 @@ export class RemoteHost {
     private boundPort = 0
     private running = false
     private perIpSockets = new Map<string, number>()
+    private tabGuard: TabCreationGuard
 
     constructor (private opts: RemoteHostOptions) {
         this.limiter = opts.limiter ?? new FailureLimiter()
+        this.tabGuard = opts.tabGuard ?? new TabCreationGuard(20, 1000, opts.now)
         this.arbiter = new SizeArbiter((id, size) => this.applySize(id, size.cols, size.rows), {
             now: opts.now,
             onCap: (id, cap) => {
@@ -569,6 +577,7 @@ export class RemoteHost {
 
     /** Local keyboard input / paste on the Mac into this PTY's tab. */
     noteMiniInput (id: string): void {
+        this.tabGuard.localInput()
         this.arbiter.noteMiniInput(id)
     }
 
@@ -1034,6 +1043,12 @@ export class RemoteHost {
                 c.live = false
                 this.arbiter.removeViewer(c.id)
                 return
+            case 'new-tab':
+                this.newTab(c, msg).catch(() => undefined)
+                return
+            case 'close-tab':
+                this.closeTab(c, msg).catch(() => undefined)
+                return
             case 'input':
                 if (c.pty && msg.pty === c.pty && typeof msg.data === 'string' && msg.data.length <= MAX_INPUT && this.opts.backend.exists(c.pty)) {
                     this.opts.backend.write(c.pty, Buffer.from(msg.data, 'utf8'))
@@ -1041,6 +1056,50 @@ export class RemoteHost {
                 return
             default:
         }
+    }
+
+    private async newTab (c: Client, msg: Extract<ClientMessage, { t: 'new-tab' }>): Promise<void> {
+        const reqId = Number(msg.reqId) || 0
+        const reply = (r: { ok: boolean, pty?: string, cwd?: string, message?: string }) => this.send(c, { t: 'new-tab-result', reqId, ...r })
+        if (!this.opts.tabActions) {
+            reply({ ok: false, message: 'Not available' })
+            return
+        }
+        const refused = this.tabGuard.check(c.device.id)
+        if (refused) {
+            reply({ ok: false, message: refused })
+            return
+        }
+        let r: { ok: boolean, pty?: string, cwd?: string, message?: string } = { ok: false, message: 'Could not open a tab' }
+        try {
+            r = await this.opts.tabActions.newTab(msg.cwd, { id: c.device.id, name: c.device.name })
+        } catch (e: any) {
+            r = { ok: false, message: String(e?.message ?? e) }
+        }
+        if (r.ok) {
+            this.tabGuard.created()
+        }
+        reply(r)
+    }
+
+    private async closeTab (c: Client, msg: Extract<ClientMessage, { t: 'close-tab' }>): Promise<void> {
+        const reqId = Number(msg.reqId) || 0
+        const reply = (r: { ok: boolean, needsConfirm?: boolean, processes?: string[], message?: string }) => this.send(c, { t: 'close-tab-result', reqId, ...r })
+        const pty = typeof msg.pty === 'string' ? msg.pty : ''
+        // Only a local terminal tab we know (listed with this PTY id, PTY
+        // alive) can be closed — never anything else.
+        const tab = this.tabs().find(t => t.ptyId === pty)
+        if (!pty || !tab || !this.opts.backend.exists(pty) || !this.opts.tabActions) {
+            reply({ ok: false, message: 'Not a local terminal tab' })
+            return
+        }
+        let r: { ok: boolean, needsConfirm?: boolean, processes?: string[], message?: string } = { ok: false, message: 'Could not close the tab' }
+        try {
+            r = await this.opts.tabActions.closeTab(pty, msg.confirmed === true, { id: c.device.id, name: c.device.name }, tab.window)
+        } catch (e: any) {
+            r = { ok: false, message: String(e?.message ?? e) }
+        }
+        reply(r)
     }
 
     private async open (c: Client, msg: Extract<ClientMessage, { t: 'open' }>): Promise<void> {

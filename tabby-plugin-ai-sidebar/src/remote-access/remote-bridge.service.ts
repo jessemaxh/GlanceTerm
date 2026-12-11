@@ -1,11 +1,13 @@
 import { Injectable, NgZone, OnDestroy } from '@angular/core'
 import { BehaviorSubject, Subscription, combineLatest, firstValueFrom } from 'rxjs'
 import { debounceTime } from 'rxjs/operators'
-import { AppService, ConfigService } from 'tabby-core'
+import { AppService, BaseTabComponent, ConfigService } from 'tabby-core'
+import { TerminalService } from 'tabby-local'
 
 import { TabMonitor } from '../tab-monitor'
 import { UnreadService } from '../unread.service'
-import { applyGridCap, collectSeeds, LocalInputWatcher, toRemoteTabs } from './remote-tabs'
+import { applyGridCap, collectSeeds, findTabByPty, LocalInputWatcher, runningProcesses, toRemoteTabs, waitForPty } from './remote-tabs'
+import { DebugLogService } from '../debug-log.service'
 
 export interface RemoteNetwork {
     key: string
@@ -62,7 +64,13 @@ export class RemoteBridgeService implements OnDestroy {
     private configSub?: Subscription
     private tabsSub?: Subscription
     /** Local keyboard/paste activity → main (only while enabled). */
-    private inputWatcher = new LocalInputWatcher(ptyId => this.ipc?.send('remote:local-input', ptyId))
+    private lastLocalInputAt = 0
+    private inputWatcher = new LocalInputWatcher(ptyId => {
+        this.lastLocalInputAt = Date.now()
+        this.ipc?.send('remote:local-input', ptyId)
+    })
+
+
     private lastConfig = ''
     private lastTabs = ''
 
@@ -72,6 +80,8 @@ export class RemoteBridgeService implements OnDestroy {
         private unread: UnreadService,
         private app: AppService,
         private zone: NgZone,
+        private terminal: TerminalService,
+        private debugLog: DebugLogService,
     ) {
         try {
             this.ipc = require('electron').ipcRenderer
@@ -83,6 +93,15 @@ export class RemoteBridgeService implements OnDestroy {
         // paired; with the feature off nothing here ever runs.
         this.ipc.on('remote:grid-cap', (_e: unknown, ptyId: string, cap: { cols: number, rows: number } | null) => {
             applyGridCap(this.innerTabs(), ptyId, cap)
+        })
+        // New / close tab from a browser. Main sends these only while remote
+        // access runs and a logged-in device asked (validated + rate limited
+        // there); nothing here runs otherwise.
+        this.ipc.on('remote:open-tab', (_e: unknown, req: { reqId: number, cwd: string, device: string }) => {
+            this.zone.run(() => void this.openTabForRemote(req))
+        })
+        this.ipc.on('remote:close-tab', (_e: unknown, req: { reqId: number, pty: string, confirmed: boolean, device: string }) => {
+            this.zone.run(() => void this.closeTabForRemote(req))
         })
         this.ipc.on('remote:request-seed', () => {
             const seeds = collectSeeds(this.innerTabs())
@@ -227,6 +246,75 @@ export class RemoteBridgeService implements OnDestroy {
             this.tabsSub.unsubscribe()
             this.tabsSub = undefined
             this.inputWatcher.dispose()
+        }
+    }
+
+    private replyTabAction (reqId: number, r: Record<string, unknown>): void {
+        this.ipc?.send('remote:tab-action-result', { reqId, ...r })
+    }
+
+    /**
+     * Open a local terminal tab with the default profile at `cwd` (already
+     * validated + realpath'd in main) — like the "new tab" command, but
+     * without raising or focusing the window. If someone is using the Mac
+     * (local input in the last 5 min) their current tab stays selected so
+     * their keystrokes don't land in the new tab.
+     */
+    private async openTabForRemote (req: { reqId: number, cwd: string, device: string }): Promise<void> {
+        try {
+            const prev = this.app.activeTab
+            const macInUse = Date.now() - this.lastLocalInputAt < 5 * 60_000
+            const tab = await this.terminal.openTab(null, req.cwd)
+            if (!tab) {
+                this.replyTabAction(req.reqId, { ok: false, message: 'Could not open a terminal tab' })
+                return
+            }
+            if (macInUse && prev && this.app.tabs.includes(prev)) {
+                this.app.selectTab(prev)
+            }
+            const pty = await waitForPty(tab)
+            this.debugLog.log('info', 'remote', `new tab from "${req.device}" in ${req.cwd} → ${pty ?? 'no pty'}`)
+            this.replyTabAction(req.reqId, pty ? { ok: true, pty } : { ok: false, message: 'The tab did not start a terminal' })
+        } catch (e: any) {
+            this.replyTabAction(req.reqId, { ok: false, message: String(e?.message ?? e) })
+        }
+    }
+
+    /**
+     * Close the local terminal tab owning `pty` without any dialog on the
+     * Mac (the browser user confirmed). If it has a running foreground
+     * process and the browser hasn't confirmed, answer needsConfirm instead.
+     */
+    private async closeTabForRemote (req: { reqId: number, pty: string, confirmed: boolean, device: string }): Promise<void> {
+        try {
+            const all: unknown[] = []
+            for (const outer of this.app.tabs) {
+                const leaves = (outer as { getAllTabs?: () => BaseTabComponent[] }).getAllTabs?.()
+                all.push(...leaves?.length ? leaves : [outer])
+            }
+            const inner = findTabByPty(all, req.pty) as BaseTabComponent | null
+            if (!inner) {
+                this.replyTabAction(req.reqId, { ok: false, message: 'Not a local terminal tab' })
+                return
+            }
+            if (!req.confirmed) {
+                const processes = await runningProcesses(inner)
+                if (processes.length) {
+                    this.replyTabAction(req.reqId, { ok: false, needsConfirm: true, processes })
+                    return
+                }
+            }
+            const parent = this.app.getParentTab(inner)
+            if (parent && parent.getAllTabs().length > 1) {
+                inner.destroy()
+            } else {
+                // checkCanClose=false: no "process is running" dialog.
+                await this.app.closeTab(parent ?? inner, false)
+            }
+            this.debugLog.log('info', 'remote', `closed tab ${req.pty} from "${req.device}"`)
+            this.replyTabAction(req.reqId, { ok: true })
+        } catch (e: any) {
+            this.replyTabAction(req.reqId, { ok: false, message: String(e?.message ?? e) })
         }
     }
 

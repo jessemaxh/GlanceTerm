@@ -400,11 +400,21 @@
             li.append(dot, body)
             if (t.ptyId) {
                 li.addEventListener('click', () => openTab(t.ptyId))
+                const x = document.createElement('button')
+                x.className = 'close'
+                x.title = 'Close this tab on the Mac'
+                x.textContent = '✕'
+                x.addEventListener('click', ev => {
+                    ev.stopPropagation()
+                    void requestClose(t)
+                })
+                li.appendChild(x)
             }
             ul.appendChild(li)
         }
         const cur = current && tabs.find(t => t.ptyId === current.pty)
         $('pane-title').textContent = cur ? cur.title : ''
+        $('btn-close-tab').classList.toggle('hidden', !cur)
         updateTitle()
     }
 
@@ -436,6 +446,131 @@
         renderTabs()
     }
     $('btn-back').addEventListener('click', closeTab)
+
+    // ─── new / close tab on the Mac ─────────────────────────────────────
+    let nextReqId = 1
+    const pendingReqs = new Map()
+
+    /** Send a request over the socket and wait for its `*-result`. */
+    function request (msg) {
+        return new Promise(resolve => {
+            if (!ws || ws.readyState !== WebSocket.OPEN) {
+                resolve({ ok: false, message: 'Not connected' })
+                return
+            }
+            const reqId = nextReqId++
+            const timer = setTimeout(() => {
+                pendingReqs.delete(reqId)
+                resolve({ ok: false, message: 'No answer from the Mac' })
+            }, 20000)
+            pendingReqs.set(reqId, r => {
+                clearTimeout(timer)
+                resolve(r)
+            })
+            send({ ...msg, reqId })
+        })
+    }
+
+    function settleRequest (msg) {
+        const done = pendingReqs.get(msg.reqId)
+        if (done) {
+            pendingReqs.delete(msg.reqId)
+            done(msg)
+        }
+    }
+
+    function showNewTab () {
+        const { options, defaultValue } = window.GlanceTermTabs.cwdChoices(tabs, current && current.pty)
+        const box = $('newtab-options')
+        box.textContent = ''
+        for (const cwd of options) {
+            const label = document.createElement('label')
+            label.className = 'choice'
+            const radio = document.createElement('input')
+            radio.type = 'radio'
+            radio.name = 'newtab-cwd'
+            radio.value = cwd === null ? '__home__' : cwd
+            radio.checked = cwd === defaultValue
+            label.append(radio, document.createTextNode(cwd === null ? 'Home folder' : cwd))
+            box.appendChild(label)
+        }
+        $('newtab-other').value = ''
+        $('newtab-error').textContent = ''
+        $('newtab').classList.remove('hidden')
+    }
+    $('btn-new').addEventListener('click', showNewTab)
+    $('newtab-cancel').addEventListener('click', () => $('newtab').classList.add('hidden'))
+    $('newtab-other').addEventListener('focus', () => { $('newtab-other-radio').checked = true })
+    $('newtab-form').addEventListener('submit', async ev => {
+        ev.preventDefault()
+        const picked = document.querySelector('input[name="newtab-cwd"]:checked')
+        let cwd = null
+        if (picked && picked.value === '__other__') {
+            cwd = $('newtab-other').value.trim()
+            if (!cwd.startsWith('/')) {
+                $('newtab-error').textContent = 'Enter an absolute path (starting with /)'
+                return
+            }
+        } else if (picked && picked.value !== '__home__') {
+            cwd = picked.value
+        }
+        $('newtab-open').disabled = true
+        try {
+            const r = await request({ t: 'new-tab', cwd })
+            if (!r.ok) {
+                $('newtab-error').textContent = r.message || 'Could not open a tab'
+                return
+            }
+            $('newtab').classList.add('hidden')
+            if (r.message) {
+                alert(r.message)
+            }
+            openTab(r.pty)
+        } finally {
+            $('newtab-open').disabled = false
+        }
+    })
+
+    async function requestClose (tab) {
+        if (!tab || !tab.ptyId) {
+            return
+        }
+        const name = tab.title || 'this tab'
+        const wasViewing = !!current && current.pty === tab.ptyId
+        let confirmed = false
+        if (window.GlanceTermTabs.closeNeedsConfirm(tab)) {
+            if (!confirm(`Close "${name}" on the Mac?${tab.agent ? ` ${tab.agent} is running in it.` : ''}`)) {
+                return
+            }
+            confirmed = true
+        }
+        let r = await request({ t: 'close-tab', pty: tab.ptyId, confirmed })
+        if (!r.ok && r.needsConfirm) {
+            const what = (r.processes || []).join(', ') || 'a program'
+            if (!confirm(`"${name}" is still running ${what}. Close it anyway?`)) {
+                return
+            }
+            r = await request({ t: 'close-tab', pty: tab.ptyId, confirmed: true })
+        }
+        if (!r.ok) {
+            alert(r.message || 'Could not close the tab')
+            return
+        }
+        // The PTY's exit may already have cleared `current`; either way move on.
+        if (wasViewing && (!current || current.pty === tab.ptyId)) {
+            const next = window.GlanceTermTabs.nextAfterClose(sortedTabs(), tab.ptyId)
+            if (next) {
+                current = null
+                openTab(next)
+            } else {
+                closeTab()
+            }
+        }
+    }
+    $('btn-close-tab').addEventListener('click', () => {
+        const cur = current && tabs.find(t => t.ptyId === current.pty)
+        void requestClose(cur)
+    })
 
     // ─── notifications ──────────────────────────────────────────────────
     let audioCtx = null
@@ -711,6 +846,10 @@
                     $('term-wrap').classList.add('empty')
                     renderTabs()
                 }
+                break
+            case 'new-tab-result':
+            case 'close-tab-result':
+                settleRequest(msg)
                 break
             case 'error':
                 console.warn('[glanceterm]', msg.message)

@@ -222,3 +222,35 @@ export class LocalInputWatcher {
         this.subs.clear()
     }
 }
+
+/** The local terminal tab owning a PTY, or null. */
+export function findTabByPty (innerTabs: unknown[], ptyId: string, getPtyId: (innerTab: unknown) => string | null = ptyIdOf): unknown {
+    return innerTabs.find(t => getPtyId(t) === ptyId) ?? null
+}
+
+/** Poll until a freshly opened tab's session has a PTY id (or time out). */
+export async function waitForPty (tab: unknown, timeoutMs = 10_000, stepMs = 100, getPtyId: (innerTab: unknown) => string | null = ptyIdOf): Promise<string | null> {
+    const deadline = Date.now() + timeoutMs
+    for (;;) {
+        const id = getPtyId(tab)
+        if (id !== null || Date.now() >= deadline) {
+            return id
+        }
+        await new Promise(r => setTimeout(r, stepMs))
+    }
+}
+
+/** Names of a tab session's foreground child processes (empty if none or
+ *  unknown). Used to ask the browser for confirmation before closing. */
+export async function runningProcesses (innerTab: unknown): Promise<string[]> {
+    try {
+        const session = (innerTab as { session?: { getChildProcesses?: () => Promise<{ command?: string }[]> } } | null)?.session
+        if (typeof session?.getChildProcesses !== 'function') {
+            return []
+        }
+        const list = await session.getChildProcesses()
+        return list.map(p => String(p.command ?? '?')).slice(0, 10)
+    } catch {
+        return []
+    }
+}

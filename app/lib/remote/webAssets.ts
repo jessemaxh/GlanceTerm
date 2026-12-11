@@ -5,6 +5,7 @@ import indexHtml from './web/index.html?raw'
 import setupHtml from './web/setup.html?raw'
 import appJs from './web/app.js?raw'
 import termSafetyJs from './web/term-safety.js?raw'
+import tabUtilsJs from './web/tab-utils.js?raw'
 import styleCss from './web/style.css?raw'
 import swJs from './web/sw.js?raw'
 import manifest from './web/manifest.webmanifest?raw'
@@ -28,6 +29,7 @@ export function webAssets (): Record<string, WebAsset> {
         '/setup.html': { type: 'text/html; charset=utf-8', body: setupHtml },
         '/app.js': { type: 'text/javascript; charset=utf-8', body: appJs },
         '/term-safety.js': { type: 'text/javascript; charset=utf-8', body: termSafetyJs },
+        '/tab-utils.js': { type: 'text/javascript; charset=utf-8', body: tabUtilsJs },
         '/style.css': { type: 'text/css; charset=utf-8', body: styleCss },
         '/sw.js': { type: 'text/javascript; charset=utf-8', body: swJs },
         '/manifest.webmanifest': { type: 'application/manifest+json; charset=utf-8', body: manifest },

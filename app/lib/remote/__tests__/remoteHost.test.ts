@@ -13,6 +13,7 @@ import { DeviceStore, FailureLimiter } from '../devices'
 import { CredentialStore, LoginGate, LoginGateOptions } from '../credentials'
 import { RemoteTab } from '../protocol'
 import { loadTls } from '../network'
+import { TabActions, TabCreationGuard } from '../tabActions'
 
 /**
  * In-process integration: a real RemoteHost on 127.0.0.1 (ephemeral port)
@@ -895,5 +896,103 @@ describe('setup listener obeys the peer filter too', () => {
             await host.stop()
             fs.rmSync(dir, { recursive: true, force: true })
         }
+    })
+})
+
+describe('new / close tab over the WebSocket', () => {
+    async function hostWithActions (guard?: TabCreationGuard) {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gt-remote-tabs-'))
+        const backend = new FakeBackend()
+        backend.live.add('p1')
+        const calls: unknown[][] = []
+        const tabActions: TabActions = {
+            newTab: async (cwd, device) => {
+                calls.push(['new', cwd, device.name])
+                backend.live.add('p9')
+                return { ok: true, pty: 'p9', cwd: '/w' }
+            },
+            closeTab: async (pty, confirmed, device, window) => {
+                calls.push(['close', pty, confirmed, device.name, window])
+                return confirmed ? { ok: true } : { ok: false, needsConfirm: true, processes: ['vim'] }
+            },
+        }
+        const devices = new DeviceStore(path.join(dir, 'd.json'))
+        const gate = await makeGate(dir)
+        const host = new RemoteHost({
+            backend, devices, login: gate, assets: {}, addresses: [{ address: '127.0.0.1', kind: 'loopback' }], port: 0,
+            tabActions, tabGuard: guard,
+        })
+        await host.start()
+        ctx = { host, backend, devices, gate, base: `http://127.0.0.1:${host.port}`, origin: `http://127.0.0.1:${host.port}`, dir }
+        host.setTabs(3, [
+            { ptyId: 'p1', title: 'shell', agent: null, model: null, status: 'no_ai', subagents: 0, tokensIn: null, tokensOut: null, cwd: '/w', index: 0, active: true },
+            { ptyId: null, title: 'ssh', agent: null, model: null, status: 'no_ai', subagents: 0, tokensIn: null, tokensOut: null, cwd: null, index: 1, active: false },
+        ])
+        const token = await pair(ctx)
+        const c = connect(ctx, token)
+        await c.opened()
+        await c.nextOf('hello')
+        return { c, calls }
+    }
+
+    it('new-tab: the renderer round-trip result comes back with the new PTY; rate limit and cap apply', async () => {
+        await ctx.host.stop()
+        let t = 0
+        const { c, calls } = await hostWithActions(new TabCreationGuard(2, 1000, () => t))
+        c.send({ t: 'new-tab', reqId: 1, cwd: '/w/x' })
+        expect(await c.nextOf('new-tab-result')).toEqual({ t: 'new-tab-result', reqId: 1, ok: true, pty: 'p9', cwd: '/w' })
+        expect(calls).toEqual([['new', '/w/x', 'Air']])
+        c.send({ t: 'new-tab', reqId: 2 })
+        expect(await c.nextOf('new-tab-result')).toMatchObject({ reqId: 2, ok: false, message: expect.stringMatching(/Too fast/) })
+        t = 1000
+        c.send({ t: 'new-tab', reqId: 3 })
+        expect((await c.nextOf('new-tab-result')).ok).toBe(true)
+        t = 2000
+        c.send({ t: 'new-tab', reqId: 4 })
+        expect(await c.nextOf('new-tab-result')).toMatchObject({ reqId: 4, ok: false, message: expect.stringMatching(/without anyone using the Mac/) })
+        // Local input on the Mac lifts the cap.
+        ctx.host.noteMiniInput('p1')
+        c.send({ t: 'new-tab', reqId: 5 })
+        expect((await c.nextOf('new-tab-result')).ok).toBe(true)
+        expect(calls).toHaveLength(3)
+        c.ws.close()
+    })
+
+    it('close-tab: unknown and non-local tabs are refused; a busy tab needs confirmation; the owning window is targeted', async () => {
+        await ctx.host.stop()
+        const { c, calls } = await hostWithActions()
+        c.send({ t: 'close-tab', reqId: 1, pty: 'nope' })
+        expect(await c.nextOf('close-tab-result')).toMatchObject({ reqId: 1, ok: false, message: 'Not a local terminal tab' })
+        c.send({ t: 'close-tab', reqId: 2, pty: null })
+        expect(await c.nextOf('close-tab-result')).toMatchObject({ reqId: 2, ok: false })
+        expect(calls).toEqual([])
+        c.send({ t: 'close-tab', reqId: 3, pty: 'p1' })
+        expect(await c.nextOf('close-tab-result')).toEqual({ t: 'close-tab-result', reqId: 3, ok: false, needsConfirm: true, processes: ['vim'] })
+        c.send({ t: 'close-tab', reqId: 4, pty: 'p1', confirmed: true })
+        expect(await c.nextOf('close-tab-result')).toEqual({ t: 'close-tab-result', reqId: 4, ok: true })
+        expect(calls).toEqual([['close', 'p1', false, 'Air', 3], ['close', 'p1', true, 'Air', 3]])
+        // A PTY that exited is refused even if still listed.
+        ctx.backend.live.delete('p1')
+        c.send({ t: 'close-tab', reqId: 5, pty: 'p1', confirmed: true })
+        expect(await c.nextOf('close-tab-result')).toMatchObject({ reqId: 5, ok: false })
+        c.ws.close()
+    })
+
+    it('without a token or from a foreign origin nothing can be sent at all', async () => {
+        await ctx.host.stop()
+        await hostWithActions()
+        expect(await connect(ctx, null).rejected()).toBe(401)
+        const token = await pair(ctx, 'Other')
+        expect(await connect(ctx, token, { origin: 'http://evil.example' }).rejected()).toBe(403)
+    })
+
+    it('a host without tab actions refuses both', async () => {
+        const token = await pair(ctx)
+        const c = connect(ctx, token)
+        await c.opened()
+        await c.nextOf('hello')
+        c.send({ t: 'new-tab', reqId: 1 })
+        expect((await c.nextOf('new-tab-result')).ok).toBe(false)
+        c.ws.close()
     })
 })

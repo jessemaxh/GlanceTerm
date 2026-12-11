@@ -362,3 +362,70 @@ describe('login lockout notifies the owner once (review r2)', () => {
         expect(notes).toHaveLength(2)
     })
 })
+
+describe('new / close tab: renderer round-trip (mocked IPC)', () => {
+    function serviceWithWindows (answer: (event: string, payload: any) => unknown) {
+        const sent: [number | null, string, any][] = []
+        devices = new DeviceStore(path.join(dir, 'devices.json'))
+        creds = new CredentialStore(path.join(dir, 'account.json'))
+        const s: RemoteService = new RemoteService({
+            ptys, broadcast: () => undefined, devices: () => devices!, credentials: () => creds!,
+            caDir: path.join(dir, 'ca'), assets: () => ({}), detectNetworks: () => Promise.resolve([LAN]),
+            loadTls: () => ({ tls: null, problem: null }), retryMs: 60_000,
+            bindAddressFor: a => a.address in BIND ? BIND[a.address] : a.address, peersFor: () => undefined,
+            home: dir,
+            tabActionTimeoutMs: 300,
+            sendToWindow: (id, event, payload) => {
+                sent.push([id, event, payload])
+                const reply = answer(event, payload)
+                if (reply !== undefined) {
+                    setTimeout(() => s.tabActionResult({ reqId: payload.reqId, ...reply as object }), 5)
+                }
+                return true
+            },
+        })
+        return { s, sent }
+    }
+
+    it('request → renderer opens the tab → ptyId reply reaches the browser; cwd validated on the Mac', async () => {
+        const { s, sent } = serviceWithWindows(event => event === 'remote:open-tab' ? { ok: true, pty: 'p-new' } : undefined)
+        svc = s
+        await creds!.set(USER, PASSWORD)
+        await s.configure({ enabled: true, port: 0, approvedNetworks: [LAN.key] })
+        const actions = (s.hostForTests as any).opts.tabActions
+        const ok = await actions.newTab(dir, { id: 'd', name: 'Air' })
+        expect(ok).toEqual({ ok: true, pty: 'p-new', cwd: fs.realpathSync(dir), message: undefined })
+        // Most recently focused window (null), validated cwd, device name for the log.
+        expect(sent[0][0]).toBeNull()
+        expect(sent[0][1]).toBe('remote:open-tab')
+        expect(sent[0][2]).toMatchObject({ cwd: fs.realpathSync(dir), device: 'Air' })
+        // A relative path never reaches the renderer: home instead, and said so.
+        const rel = await actions.newTab('../etc', { id: 'd', name: 'Air' })
+        expect(sent[1][2].cwd).toBe(dir)
+        expect(rel.message).toMatch(/home folder/)
+    })
+
+    it('close goes to the window that owns the tab; a silent renderer times out cleanly', async () => {
+        const { s, sent } = serviceWithWindows(event => event === 'remote:close-tab' ? undefined : undefined)
+        svc = s
+        await creds!.set(USER, PASSWORD)
+        await s.configure({ enabled: true, port: 0, approvedNetworks: [LAN.key] })
+        const actions = (s.hostForTests as any).opts.tabActions
+        const r = await actions.closeTab('p1', true, { id: 'd', name: 'Air' }, 7)
+        expect(sent[0]).toEqual([7, 'remote:close-tab', expect.objectContaining({ pty: 'p1', confirmed: true, device: 'Air' })])
+        expect(r).toMatchObject({ ok: false, message: expect.stringMatching(/no window answered/) })
+        // Late / unknown replies are ignored.
+        expect(() => s.tabActionResult({ reqId: 9999, ok: true })).not.toThrow()
+    })
+
+    it('feature off: no window is ever asked to open or close anything', async () => {
+        const { s, sent } = serviceWithWindows(() => ({ ok: true, pty: 'x' }))
+        svc = s
+        await creds!.set(USER, PASSWORD)
+        await s.configure({ enabled: false, port: 0, approvedNetworks: [LAN.key] })
+        await s.statusFresh()
+        s.localInput('p1')
+        expect(s.hostForTests).toBeNull()
+        expect(sent).toEqual([])
+    })
+})

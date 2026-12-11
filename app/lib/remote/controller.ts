@@ -1,6 +1,6 @@
 import * as os from 'os'
 import * as path from 'path'
-import { ipcMain, Notification, shell, WebContents } from 'electron'
+import { app, ipcMain, Notification, shell, webContents, WebContents } from 'electron'
 
 import { PTYManager } from '../pty'
 import { DeviceStore } from './devices'
@@ -22,6 +22,7 @@ export class RemoteController {
     private devices: DeviceStore | null = null
     private credentials: CredentialStore | null = null
     private trackedSenders = new Set<number>()
+    private lastFocusedWindow: number | null = null
 
     constructor (ptys: PTYManager, broadcast: (event: string, ...args: any[]) => void) {
         this.service = new RemoteService({
@@ -37,6 +38,16 @@ export class RemoteController {
                 return this.credentials
             },
             caDir: defaultCaDir(),
+            home: os.homedir(),
+            // Never focuses / raises a window: just an IPC message.
+            sendToWindow: (id, event, ...args) => {
+                const target = id !== null ? webContents.fromId(id) : this.pickWindow()
+                if (!target || target.isDestroyed()) {
+                    return false
+                }
+                target.send(event, ...args)
+                return true
+            },
             notify: (title, body) => {
                 if (Notification.isSupported()) {
                     new Notification({ title, body }).show()
@@ -49,6 +60,14 @@ export class RemoteController {
             svc.configure(raw).catch(() => undefined)
         })
         ipcMain.on('remote:tabs', (e, tabs) => this.onTabs(e.sender, tabs))
+        app.on('browser-window-focus', (_e, win) => {
+            this.lastFocusedWindow = win.webContents.id
+        })
+        ipcMain.on('remote:tab-action-result', (_e, result) => {
+            try {
+                svc.tabActionResult(result)
+            } catch { /* ignore */ }
+        })
         ipcMain.on('remote:local-input', (_e, ptyId) => {
             try {
                 svc.localInput(ptyId)
@@ -85,6 +104,17 @@ export class RemoteController {
             }
             return { ...result, status: svc.status() }
         })
+    }
+
+    /** Most recently focused GlanceTerm window (one that runs the remote
+     *  bridge, i.e. has reported tabs), else the first such window. */
+    private pickWindow (): WebContents | null {
+        const ids = [...this.trackedSenders]
+        if (!ids.length) {
+            return null
+        }
+        const id = this.lastFocusedWindow !== null && ids.includes(this.lastFocusedWindow) ? this.lastFocusedWindow : ids[0]
+        return webContents.fromId(id) ?? null
     }
 
     private onTabs (sender: WebContents, tabs: any): void {

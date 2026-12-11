@@ -11,6 +11,7 @@ import {
 import { fingerprint, IssuedCert, issueLeaf, LEAF_RENEW_MS, LocalCaFiles, loadOrCreateCa } from './localCa'
 import { RemoteTab } from './protocol'
 import { PtyObserver } from './resizeRouting'
+import { CloseTabResult, NewTabResult, TabActions, validateCwd } from './tabActions'
 
 export interface RemoteConfig {
     enabled: boolean
@@ -84,6 +85,13 @@ export interface RemoteServiceDeps {
     peersFor?: (a: ServableAddress) => string[] | undefined
     /** Show a system notification on the Mac (login lockout). */
     notify?: (title: string, body: string) => void
+    /** Send to one renderer window: a specific one (webContents id), or
+     *  null = the most recently focused (else the first). False if none. */
+    sendToWindow?: (windowId: number | null, event: string, ...args: any[]) => boolean
+    /** Home directory (new-tab fallback). */
+    home?: string
+    /** Renderer round-trip timeout for tab actions. */
+    tabActionTimeoutMs?: number
     now?: () => number
 }
 
@@ -141,6 +149,8 @@ export class RemoteService {
     private mirroring = false
     private busy: Promise<void> = Promise.resolve()
     private caNotice: string | null = null
+    private pendingActions = new Map<number, { resolve: (r: any) => void, timer: ReturnType<typeof setTimeout> }>()
+    private nextActionId = 1
 
     constructor (private deps: RemoteServiceDeps) { }
 
@@ -264,6 +274,65 @@ export class RemoteService {
         this.updateMirroring()
         this.changed()
         return this.status()
+    }
+
+    // ─── new / close tab (renderer round-trip) ─────────────────────────────
+
+    private rendererRequest<T> (windowId: number | null, event: string, payload: Record<string, unknown>, timeoutFallback: T): Promise<T> {
+        const reqId = this.nextActionId++
+        return new Promise<T>(resolve => {
+            const timer = setTimeout(() => {
+                this.pendingActions.delete(reqId)
+                resolve(timeoutFallback)
+            }, this.deps.tabActionTimeoutMs ?? 15_000)
+            this.pendingActions.set(reqId, { resolve, timer })
+            const sent = this.deps.sendToWindow?.(windowId, event, { ...payload, reqId }) ?? false
+            if (!sent) {
+                clearTimeout(timer)
+                this.pendingActions.delete(reqId)
+                resolve(timeoutFallback)
+            }
+        })
+    }
+
+    /** IPC reply from a renderer (`remote:tab-action-result`). */
+    tabActionResult (raw: unknown): void {
+        const r = raw as { reqId?: unknown } | null
+        const reqId = Number(r?.reqId)
+        const p = this.pendingActions.get(reqId)
+        if (!p) {
+            return
+        }
+        clearTimeout(p.timer)
+        this.pendingActions.delete(reqId)
+        p.resolve(r)
+    }
+
+    private tabActions (): TabActions {
+        return {
+            newTab: async (cwdIn, device): Promise<NewTabResult> => {
+                const { cwd, fellBack } = validateCwd(cwdIn, this.deps.home ?? os.homedir())
+                const r: any = await this.rendererRequest(null, 'remote:open-tab', { cwd, device: device.name }, { ok: false, message: 'GlanceTerm did not open the tab (no window answered)' })
+                const ok = r?.ok === true && typeof r.pty === 'string'
+                return {
+                    ok,
+                    pty: ok ? r.pty : undefined,
+                    cwd,
+                    message: ok
+                        ? fellBack ? `Opened in your home folder instead (${fellBack})` : undefined
+                        : String(r?.message ?? 'Could not open a tab'),
+                }
+            },
+            closeTab: async (pty, confirmed, device, window): Promise<CloseTabResult> => {
+                const r: any = await this.rendererRequest(window, 'remote:close-tab', { pty, confirmed, device: device.name }, { ok: false, message: 'GlanceTerm did not close the tab (no window answered)' })
+                return {
+                    ok: r?.ok === true,
+                    needsConfirm: r?.needsConfirm === true ? true : undefined,
+                    processes: Array.isArray(r?.processes) ? r.processes.map(String).slice(0, 10) : undefined,
+                    message: typeof r?.message === 'string' ? r.message : undefined,
+                }
+            },
+        }
     }
 
     /** Local keyboard input / paste on the Mac into this PTY's tab. */
@@ -431,6 +500,7 @@ export class RemoteService {
                 this.changed()
             },
             onEffectiveSize: (id, size) => this.deps.broadcast('remote:grid-cap', id, size),
+            tabActions: this.tabActions(),
         })
         this.setState('starting', '')
         const failed = await host.start()

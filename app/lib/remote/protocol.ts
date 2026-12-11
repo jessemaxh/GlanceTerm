@@ -44,6 +44,8 @@ export type ClientMessage =
     | { t: 'input', pty: string, data: string }
     | { t: 'close' }
     | { t: 'ping' }
+    | { t: 'new-tab', reqId: number, cwd?: string | null }
+    | { t: 'close-tab', reqId: number, pty: string, confirmed?: boolean }
 
 // ─── host → client ────────────────────────────────────────────────────────
 
@@ -56,6 +58,8 @@ export type HostMessage =
     | { t: 'exit', pty: string }
     | { t: 'error', message: string }
     | { t: 'pong' }
+    | { t: 'new-tab-result', reqId: number, ok: boolean, pty?: string, cwd?: string, message?: string }
+    | { t: 'close-tab-result', reqId: number, ok: boolean, needsConfirm?: boolean, processes?: string[], message?: string }
 
 /** WebSocket close codes used by the host (4000–4999 is the app range). */
 export const CloseCode = {
