@@ -90,6 +90,16 @@ export class AiSidebarConfigProvider extends ConfigProvider {
                 intervalHours: 6,
             },
         },
+        // Not under `ai:` — Remote Access is an app-level feature. OFF by
+        // default: nothing listens until the user enables it (AI sidebar gear
+        // → Remote Access). See app/lib/remote and RemoteBridgeService.
+        remoteAccess: {
+            enabled: false,
+            port: 7681,
+            // Empty = auto-detect `<name>.crt/.key` in ~/.glanceterm/remote-tls/.
+            tlsCertPath: '',
+            tlsKeyPath: '',
+        },
     }
 
     platformDefaults = {
