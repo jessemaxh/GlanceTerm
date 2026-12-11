@@ -4,6 +4,7 @@ import { ipcMain } from 'electron'
 import { Application } from './app'
 import { UTF8Splitter } from './utfSplitter'
 import { Subject, debounceTime } from 'rxjs'
+import { routeResize, PtyObserver } from './remote/resizeRouting'
 
 class PTYDataQueue {
     private buffers: Buffer[] = []
@@ -91,14 +92,26 @@ export class PTY {
     private pty: nodePTY.IPty
     private outputQueue: PTYDataQueue
     exited = false
+    /** The size the mini's own renderer last asked for (spawn size until the
+     *  first `pty:resize`). Only bookkeeping — with remote access off the PTY
+     *  is always exactly this size. */
+    miniCols: number
+    miniRows: number
 
-    constructor (private id: string, private app: Application, ...args: any[]) {
+    constructor (private id: string, private app: Application, private observer: () => PtyObserver | null, ...args: any[]) {
         this.pty = (nodePTY as any).spawn(...args)
+        const spawnOpts = args[2] ?? {}
+        this.miniCols = Number(spawnOpts.cols) || 80
+        this.miniRows = Number(spawnOpts.rows) || 24
         for (const key of ['close', 'exit']) {
             (this.pty as any).on(key, (...eventArgs) => this.emit(key, ...eventArgs))
         }
+        this.pty.onExit(() => this.observer()?.onPtyExit(this.id))
 
         this.outputQueue = new PTYDataQueue(this.pty, data => {
+            // Remote access (when on) mirrors the exact bytes the renderer
+            // gets into its headless screen. Null observer = feature off.
+            this.observer()?.onPtyData(this.id, data)
             setImmediate(() => this.emit('data', data))
         })
 
@@ -142,6 +155,11 @@ export class PTY {
         return this.pty.pid
     }
 
+    setMiniSize (columns: number, rows: number): void {
+        this.miniCols = columns
+        this.miniRows = rows
+    }
+
     resize (columns: number, rows: number): void {
         if ((this.pty as any)._writable) {
             this.pty.resize(columns, rows)
@@ -169,12 +187,41 @@ export class PTY {
 
 export class PTYManager {
     private ptys: Record<string, PTY|undefined> = {}
+    /** Set only while remote access is running (see remote/controller.ts).
+     *  Null = today's behaviour, byte for byte. */
+    private observer: PtyObserver | null = null
+
+    setObserver (observer: PtyObserver | null): void {
+        this.observer = observer
+    }
+
+    /** Live PTYs with their mini-requested size. */
+    list (): { id: string, cols: number, rows: number }[] {
+        return Object.entries(this.ptys)
+            .filter(([, p]) => p && !p.exited)
+            .map(([id, p]) => ({ id, cols: p!.miniCols, rows: p!.miniRows }))
+    }
+
+    exists (id: string): boolean {
+        return !!this.ptys[id] && !this.ptys[id]!.exited
+    }
+
+    write (id: string, data: Buffer): void {
+        this.ptys[id]?.write(data)
+    }
+
+    /** Apply an actual size, bypassing the mini's report (remote arbitration). */
+    applySize (id: string, columns: number, rows: number): void {
+        this.ptys[id]?.resize(columns, rows)
+    }
 
     init (app: Application): void {
         ipcMain.on('pty:spawn', (event, ...options) => {
             const id = uuidv4().toString()
             event.returnValue = id
-            this.ptys[id] = new PTY(id, app, ...options)
+            const pty = new PTY(id, app, () => this.observer, ...options)
+            this.ptys[id] = pty
+            this.observer?.onPtySpawn(id, pty.miniCols, pty.miniRows)
         })
 
         ipcMain.on('pty:exists', (event, id) => {
@@ -186,7 +233,10 @@ export class PTYManager {
         })
 
         ipcMain.on('pty:resize', (_event, id, columns, rows) => {
-            this.ptys[id]?.resize(columns, rows)
+            const pty = this.ptys[id]
+            if (pty) {
+                routeResize(pty, this.observer, id, columns, rows)
+            }
         })
 
         ipcMain.on('pty:write', (_event, id, data) => {
