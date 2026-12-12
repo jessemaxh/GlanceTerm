@@ -79,6 +79,7 @@ export class RemoteController {
             } catch { /* a bad seed must not throw out of IPC */ }
         })
         ipcMain.handle('remote:status', () => svc.statusFresh())
+        ipcMain.handle('remote:refresh-networks', () => svc.refreshNetworks())
         ipcMain.handle('remote:set-password', async (_e, username: unknown, password: unknown) => {
             try {
                 const r = await svc.setPassword(String(username ?? ''), String(password ?? ''))

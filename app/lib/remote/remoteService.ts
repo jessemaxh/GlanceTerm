@@ -371,6 +371,22 @@ export class RemoteService {
         }
     }
 
+    /**
+     * Settings "Refresh": re-detect networks now instead of waiting for the
+     * 30 s recheck (e.g. right after Tailscale connects or disconnects).
+     * While serving, this goes through the same queue as the timer, so the
+     * listeners are converged too; while off, it only refreshes the list.
+     */
+    async refreshNetworks (): Promise<RemoteStatus> {
+        if (this.host) {
+            const gen = this.generation
+            await this.enqueue(() => this.checkAddresses(gen, false))
+        } else {
+            await this.detect()
+        }
+        return this.status()
+    }
+
     /** Test hook: run the 30 s recheck now. */
     recheckNow (): Promise<void> {
         return this.checkAddresses(this.generation, false)

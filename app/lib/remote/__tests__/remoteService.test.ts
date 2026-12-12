@@ -199,6 +199,33 @@ describe('approved networks only', () => {
         await s.configure({ enabled: true, port: 0, approvedNetworks: [LAN.key, BRIDGE.key] })
         expect(listening(s)).toEqual(['127.0.0.1', '::1'])
     })
+    it('Refresh: Tailscale going down/up updates the listeners and the status right away', async () => {
+        candidates = [LAN, TS]
+        const s = await start([LAN.key, TS.key])
+        expect(listening(s)).toEqual(['127.0.0.1', '::1'])
+        candidates = [LAN]
+        const down = await s.refreshNetworks()
+        expect(listening(s)).toEqual(['127.0.0.1'])
+        expect(down.networks.map(n => n.key)).toEqual([LAN.key])
+        expect(down.endpoints.length).toBe(1)
+        candidates = [LAN, TS]
+        const up = await s.refreshNetworks()
+        expect(listening(s)).toEqual(['127.0.0.1', '::1'])
+        expect(up.networks.map(n => n.key)).toEqual([LAN.key, TS.key])
+        expect(up.endpoints.length).toBe(2)
+    })
+
+    it('Refresh while off only re-detects the list (no listener)', async () => {
+        candidates = [LAN]
+        svc = makeService()
+        await creds!.set(USER, PASSWORD)
+        await svc.configure({ enabled: false, port: 0, approvedNetworks: [LAN.key, TS.key] })
+        candidates = [LAN, TS]
+        const st = await svc.refreshNetworks()
+        expect(st.state).toBe('off')
+        expect(st.networks.map(n => n.key)).toEqual([LAN.key, TS.key])
+        expect(svc.hostForTests).toBeNull()
+    })
 })
 
 describe('HTTPS on every listener with the local CA', () => {

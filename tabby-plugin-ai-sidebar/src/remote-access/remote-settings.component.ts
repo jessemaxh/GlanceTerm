@@ -94,7 +94,13 @@ import { RemoteAccessConfig, RemoteBridgeService, RemoteNetwork, RemoteStatus } 
 
             <!-- Networks -->
             <div class="border rounded p-3 mb-3" *ngIf="status as s">
-                <strong>Networks</strong>
+                <div class="d-flex align-items-center">
+                    <strong>Networks</strong>
+                    <button class="btn btn-sm btn-outline-secondary ms-auto" [disabled]="refreshing" (click)="refreshNetworks()"
+                            title="Networks are rechecked every 30 s; click to check now (e.g. right after Tailscale connects)">
+                        {{ refreshing ? 'Checking…' : 'Refresh' }}
+                    </button>
+                </div>
                 <div class="small text-muted mb-1">
                     Only ticked networks are served. Anyone on a served network can reach the login page, so tick only
                     networks you trust (your home Wi-Fi, Tailscale). A network that appears later is not served until you tick it.
@@ -193,6 +199,7 @@ import { RemoteAccessConfig, RemoteBridgeService, RemoteNetwork, RemoteStatus } 
 export class RemoteSettingsComponent implements OnInit, OnDestroy {
     status: RemoteStatus | null = null
     fetchingCert = false
+    refreshing = false
     certResult: { ok: boolean, message: string } | null = null
     username = ''
     password = ''
@@ -285,6 +292,15 @@ export class RemoteSettingsComponent implements OnInit, OnDestroy {
         }
         await this.bridge.setNetworkApproved(n.key, on, s.networks.map(x => x.key))
         setTimeout(() => void this.bridge.refreshStatus(), 300)
+    }
+
+    async refreshNetworks (): Promise<void> {
+        this.refreshing = true
+        try {
+            await this.bridge.refreshNetworks()
+        } finally {
+            this.refreshing = false
+        }
     }
 
     async regenerateCa (): Promise<void> {

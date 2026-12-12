@@ -207,6 +207,9 @@ export class RemoteBridgeService implements OnDestroy {
         return this.invoke('remote:status')
     }
 
+    /** Re-detect networks now (the main process otherwise rechecks every 30 s). */
+    refreshNetworks (): Promise<RemoteStatus | null> { return this.invoke('remote:refresh-networks') }
+
     revoke (id: string): Promise<RemoteStatus | null> { return this.invoke('remote:revoke', id) }
 
     async fetchCert (): Promise<{ ok: boolean, message: string } | null> {
