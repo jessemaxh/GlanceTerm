@@ -12,6 +12,7 @@ import { saveConfig } from './config'
 import { Window, WindowOptions } from './window'
 import { pluginManager } from './pluginManager'
 import { PTYManager } from './pty'
+import { RemoteController } from './remote/controller'
 import { SpinWatchdog } from './spinWatchdog'
 
 /* eslint-disable block-scoped-var */
@@ -23,6 +24,8 @@ try {
 export class Application {
     private tray?: Tray
     private ptyManager = new PTYManager()
+    /** Remote browser access. Inert (no server, no observer) until enabled in settings. */
+    readonly remoteAccess: RemoteController
     private spinWatchdog = new SpinWatchdog()
     private windows: Window[] = []
     private cachedPlasmaVersion?: [number, number] | null
@@ -35,6 +38,7 @@ export class Application {
         remote.initialize()
         this.useBuiltinGraphics()
         this.ptyManager.init(this)
+        this.remoteAccess = new RemoteController(this.ptyManager, (event, ...args) => this.broadcast(event, ...args))
 
         ipcMain.handle('app:save-config', async (event, config) => {
             await saveConfig(config)

@@ -5,6 +5,9 @@
         "target": "es2015",
         "declaration": false,
         "noImplicitAny": false,
+        // asn1js (via @peculiar/asn1-x509, local CA) ships .d.ts that need
+        // TS 5; library declarations aren't ours to check.
+        "skipLibCheck": true,
         "removeComments": false,
         "esModuleInterop": true,
         "emitDecoratorMetadata": true,
@@ -31,6 +34,8 @@
         "node_modules",
         "*/node_modules",
         "tabby*",
-        "platforms"
+        "platforms",
+        "lib/**/__tests__",
+        "vitest.config.ts"
     ]
 }

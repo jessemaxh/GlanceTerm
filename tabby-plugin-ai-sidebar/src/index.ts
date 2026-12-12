@@ -45,6 +45,10 @@ import { SpinWatchdogSettingService } from './spin-watchdog-setting.service'
 import { UpdateForceModalComponent } from './update-force-modal.component'
 import { DebugLogService } from './debug-log.service'
 import { TokenStatsTabComponent } from './token-stats-tab.component'
+import { SidebarSettingsRegistry, SectionStatus } from './sidebar-settings-registry.service'
+import { RemoteBridgeService } from './remote-access/remote-bridge.service'
+import { RemoteSettingsComponent } from './remote-access/remote-settings.component'
+import { Observable, map } from 'rxjs'
 
 // Public exports for cross-plugin consumers (currently
 // tabby-plugin-mobile-bridge). Surface kept deliberately narrow — every
@@ -129,7 +133,7 @@ class ToggleAiSidebarButtonProvider extends ToolbarButtonProvider {
 
 @NgModule({
     imports: [CommonModule, NgbTooltipModule],
-    declarations: [AiSidebarComponent, UpdateForceModalComponent, TokenStatsTabComponent, WorktreePickerComponent, WorktreeManagerComponent],
+    declarations: [AiSidebarComponent, UpdateForceModalComponent, TokenStatsTabComponent, WorktreePickerComponent, WorktreeManagerComponent, RemoteSettingsComponent],
     providers: [
         HookAdapterRegistry,
         HookRuntimeService,
@@ -219,7 +223,33 @@ export default class AiSidebarModule {
         // Eager-inject so the reaper schedules its one-shot startup reconcile
         // (re-attach recovered worktree tabs + reap safe orphans) at launch.
         _wr: WorktreeReaperService,
+        // Remote Access: forwards the (default-off) setting to the main
+        // process and, only while enabled, this window's tab list.
+        remoteBridge: RemoteBridgeService,
+        sidebarSettings: SidebarSettingsRegistry,
     ) {
+        const remoteStatus$: Observable<SectionStatus | null> = remoteBridge.status$.pipe(map((s): SectionStatus | null => {
+            if (!s || !s.enabled) {
+                return { label: 'Off', tone: 'disabled' }
+            }
+            switch (s.state) {
+                case 'listening': return { label: `Listening · ${s.connected.length} connected`, tone: 'connected' }
+                case 'starting': return { label: 'Starting…', tone: 'idle' }
+                case 'no-network': return { label: 'No approved network', tone: 'error' }
+                case 'no-password': return { label: 'Set a password', tone: 'error' }
+                case 'error': return { label: s.message, tone: 'error' }
+                default: return { label: 'Off', tone: 'disabled' }
+            }
+        }))
+        sidebarSettings.register({
+            id: 'remote-access',
+            title: 'Remote Access',
+            description: 'View and control these tabs from a browser on another device on your network (Wi-Fi / LAN or Tailscale).',
+            component: RemoteSettingsComponent,
+            status$: remoteStatus$,
+            enabled$: remoteBridge.status$.pipe(map(() => remoteBridge.settings.enabled)),
+            setEnabled: (value: boolean) => { void remoteBridge.setEnabled(value) },
+        })
         // eslint-disable-next-line no-console
         console.log('[glanceterm] plugin loaded')
     }

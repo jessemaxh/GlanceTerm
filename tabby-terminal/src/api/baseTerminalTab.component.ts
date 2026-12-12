@@ -182,6 +182,14 @@ export class BaseTerminalTabComponent<P extends BaseTerminalProfile> extends Bas
         return this.frontend.input$
     }
 
+    /**
+     * GlanceTerm remote access: user-originated input into this tab — key /
+     * mouse data from the frontend (also terminal replies, which consumers
+     * filter) or `null` for a paste. Programmatic `sendInput()` (auto-resume
+     * etc.) is NOT included. Nobody subscribes unless remote access is on.
+     */
+    get localInput$ (): Observable<Buffer|string|null> { return this.localInput }
+    protected localInput = new Subject<Buffer|string|null>()
     get output$ (): Observable<string> { return this.output }
     get binaryOutput$ (): Observable<Buffer> { return this.binaryOutput }
 
@@ -606,6 +614,7 @@ export class BaseTerminalTabComponent<P extends BaseTerminalProfile> extends Bas
         if (this.config.store.terminal.bracketedPaste && this.frontend?.supportsBracketedPaste()) {
             data = `\x1b[200~${data}\x1b[201~`
         }
+        this.localInput.next(null)
         this.sendInput(data)
     }
 
@@ -792,6 +801,10 @@ export class BaseTerminalTabComponent<P extends BaseTerminalProfile> extends Bas
         })
 
         this.termContainerSubscriptions.subscribe(this.frontend.input$, data => {
+            // GlanceTerm remote access: user-originated input (keys, mouse,
+            // plus terminal replies — filtered by the consumer). Programmatic
+            // sendInput() calls never pass through here.
+            this.localInput.next(data)
             this.sendInput(data)
         })
 

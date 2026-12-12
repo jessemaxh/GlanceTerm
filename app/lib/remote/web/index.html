@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#13161C">
+<meta name="color-scheme" content="dark">
+<title>GlanceTerm</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icon-256.png">
+<link rel="stylesheet" href="/xterm.css">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div id="login" class="screen hidden">
+  <div class="login-wrap">
+  <form id="login-form" class="card" autocomplete="on">
+    <h1>GlanceTerm</h1>
+    <p class="muted">Log in with the username and password set on the Mac in the AI sidebar's gear menu →
+      <b>Remote Access</b>. This device then stays signed in for 30 days.</p>
+    <div id="transport-note" class="note hidden"></div>
+    <label>Username
+      <input id="login-user" autocomplete="username" maxlength="64" required autofocus>
+    </label>
+    <label>Password
+      <input id="login-pass" type="password" autocomplete="current-password" maxlength="1024" required>
+    </label>
+    <label>Name for this device
+      <input id="login-name" maxlength="80" required>
+    </label>
+    <button type="submit" id="login-submit">Log in</button>
+    <p id="login-error" class="error"></p>
+  </form>
+  <div class="card ca-help">
+    <h2>Seeing a certificate warning?</h2>
+    <p class="muted">This Mac secures the connection with its own certificate authority. Install it once on
+      this device so the browser trusts it — <b>don't click through the warning</b>.</p>
+    <ol>
+      <li><a href="/ca.crt" download="GlanceTerm-Local-CA.crt">Download the GlanceTerm CA</a>.</li>
+      <li>Compare its SHA-256 fingerprint with the one shown on the Mac (Remote Access settings). macOS:
+        open <b>Keychain Access</b>, drag the file into the <b>login</b> keychain, double-click
+        “GlanceTerm Local CA”, and check the SHA-256 fingerprint under <i>Details</i>.</li>
+      <li>Only if they match: expand <b>Trust</b> and set <b>only</b> “Secure Sockets Layer (SSL)” to
+        <b>Always Trust</b>. Leave “When using this certificate” on <i>Use System Defaults</i> and every other
+        line unchanged — the CA is for this connection only. Close the window and enter your Mac password.</li>
+      <li>Quit and reopen the browser, then open this page again.</li>
+    </ol>
+    <p class="muted small">The CA can only vouch for private-network IP addresses (it is name-constrained), so
+      it can't be used to impersonate other websites.</p>
+  </div>
+  </div>
+</div>
+
+<div id="main" class="screen hidden">
+  <aside id="sidebar">
+    <header>
+      <span id="host-name">GlanceTerm</span>
+      <span id="conn" class="conn" title="Connection"></span>
+      <span class="spacer"></span>
+      <button id="btn-new" class="icon-btn" title="New tab on the Mac">＋</button>
+      <button id="btn-notify" class="icon-btn" title="Notifications">🔔</button>
+      <button id="btn-devices" class="icon-btn" title="Signed-in devices">⚙</button>
+    </header>
+    <div id="notify-hint" class="hint hidden"></div>
+    <ul id="tabs"></ul>
+    <p id="no-tabs" class="muted pad hidden">No tabs yet.</p>
+  </aside>
+  <section id="pane">
+    <div id="pane-bar">
+      <button id="btn-back" class="icon-btn" title="Back to tabs">‹ Tabs</button>
+      <span id="pane-title"></span>
+      <span id="pane-size" class="muted"></span>
+      <button id="btn-font-down" class="icon-btn font-btn" title="Smaller font (⌘ −)">A−</button>
+      <button id="btn-font-up" class="icon-btn font-btn" title="Larger font (⌘ +)">A+</button>
+      <button id="btn-close-tab" class="icon-btn hidden" title="Close this tab on the Mac">✕</button>
+    </div>
+    <div id="term-wrap" class="empty"><div id="term"></div><div id="vscroll" aria-hidden="true"><div id="vscroll-thumb"></div></div></div>
+    <!-- Touch devices: keys a phone keyboard doesn't have. Shown only with a
+         coarse pointer and while a tab is open. -->
+    <div id="keybar" aria-label="Special keys">
+      <button type="button" tabindex="-1" data-key="esc">Esc</button>
+      <button type="button" tabindex="-1" data-key="tab">Tab</button>
+      <button type="button" tabindex="-1" data-key="ctrl" id="key-ctrl">Ctrl</button>
+      <button type="button" tabindex="-1" data-key="up" data-repeat>↑</button>
+      <button type="button" tabindex="-1" data-key="down" data-repeat>↓</button>
+      <button type="button" tabindex="-1" data-key="left" data-repeat>←</button>
+      <button type="button" tabindex="-1" data-key="right" data-repeat>→</button>
+      <button type="button" tabindex="-1" data-key="enter">⏎</button>
+      <button type="button" tabindex="-1" data-key="ctrlc">^C</button>
+    </div>
+    <div id="pane-empty" class="overlay">Pick a tab on the left.</div>
+  </section>
+</div>
+
+<div id="newtab" class="modal hidden">
+  <form id="newtab-form" class="card">
+    <h2>New tab on the Mac</h2>
+    <p class="muted small">Opens a terminal with your default shell in this folder.</p>
+    <div id="newtab-options" class="choices"></div>
+    <label class="choice"><input type="radio" name="newtab-cwd" value="__other__" id="newtab-other-radio"> Other folder:
+      <input id="newtab-other" placeholder="/absolute/path" autocomplete="off" spellcheck="false">
+    </label>
+    <p id="newtab-error" class="error"></p>
+    <div class="row">
+      <span class="spacer"></span>
+      <button type="button" id="newtab-cancel">Cancel</button>
+      <button type="submit" id="newtab-open" class="primary">Open</button>
+    </div>
+  </form>
+</div>
+
+<div id="devices" class="modal hidden">
+  <div class="card">
+    <h2>Signed-in devices</h2>
+    <ul id="device-list"></ul>
+    <div class="row">
+      <button id="btn-forget" class="danger">Forget this device</button>
+      <span class="spacer"></span>
+      <button id="btn-devices-close">Close</button>
+    </div>
+  </div>
+</div>
+
+<script src="/xterm.js"></script>
+<script src="/term-safety.js"></script>
+<script src="/tab-utils.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

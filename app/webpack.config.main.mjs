@@ -24,6 +24,10 @@ const config = {
     },
     module: {
         rules: [
+            // Remote-access web client files, inlined as strings / data URLs
+            // (see lib/remote/webAssets.ts).
+            { resourceQuery: /raw/, type: 'asset/source' },
+            { resourceQuery: /inline/, type: 'asset/inline' },
             {
                 test: /\.ts$/,
                 use: {
@@ -56,6 +60,9 @@ const config = {
         'windows-native-registry': 'commonjs windows-native-registry',
         '@tabby-gang/windows-blurbehind': 'commonjs @tabby-gang/windows-blurbehind',
         'yargs/yargs': 'commonjs yargs/yargs',
+        // ws's optional native speedups — absent is fine (ws falls back to JS).
+        bufferutil: 'commonjs bufferutil',
+        'utf-8-validate': 'commonjs utf-8-validate',
     },
     plugins: [
         new wp.optimize.ModuleConcatenationPlugin(),

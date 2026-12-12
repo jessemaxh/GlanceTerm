@@ -76,6 +76,9 @@ export class XTermFrontend extends Frontend {
     private search = new SearchAddon()
     private searchState: SearchState = { resultCount: 0 }
     private fitAddon = new FitAddon()
+    /** GlanceTerm remote access — see setGridCap. Always null when off. */
+    private gridCap: { cols: number, rows: number } | null = null
+    private naturalSize: { cols: number, rows: number } | null = null
     private serializeAddon = new SerializeAddon()
     private ligaturesAddon?: LigaturesAddon
     private webglRenderer?: WebglRendererController
@@ -118,6 +121,13 @@ export class XTermFrontend extends Frontend {
             this.input.next(Buffer.from(data, 'utf-8'))
         })
         this.xterm.onResize(({ cols, rows }) => {
+            // GlanceTerm remote access: while the grid is capped, the size we
+            // report is the natural (fitted) one — emitted by resizeHandler —
+            // not the capped grid. Uncapped (always, with the feature off)
+            // this is exactly upstream's behaviour.
+            if (this.gridCap) {
+                return
+            }
             this.resize.next({ rows, columns: cols })
         })
         this.xterm.onTitleChange(title => {
@@ -213,7 +223,11 @@ export class XTermFrontend extends Frontend {
                     const savedPinned = this.pinnedToBottom
                     const savedViewportY = this.xterm.buffer.active.viewportY
 
-                    this.fitAddon.fit()
+                    if (this.gridCap) {
+                        this.fitToCap(this.gridCap)
+                    } else {
+                        this.fitAddon.fit()
+                    }
                     this.xtermCore.viewport._refresh()
 
                     if (savedPinned) {
@@ -591,6 +605,85 @@ export class XTermFrontend extends Frontend {
     cancelSearch (): void {
         this.search.clearDecorations()
         this.focus()
+    }
+
+    /**
+     * GlanceTerm remote access (tmux-style smallest size): while a browser
+     * is viewing this PTY at a smaller size, draw the grid at `cap` (the
+     * PTY's actual size) with blank padding instead of the fitted size, so
+     * line wrapping matches the program. The size still REPORTED to the PTY
+     * layer stays the natural fitted size — that is this view's vote in the
+     * arbitration. `null` returns to normal fitting. Never called while the
+     * feature is off.
+     */
+    setGridCap (cap: { cols: number, rows: number } | null): void {
+        const prev = this.gridCap
+        this.gridCap = cap ? { cols: Math.max(1, cap.cols), rows: Math.max(1, cap.rows) } : null
+        if (!this.gridCap && prev) {
+            // Leaving the cap: back to the configured font and a normal fit
+            // (which emits onResize if the grid changes).
+            this.naturalSize = null
+            this.setFontSize()
+            return
+        }
+        this.resizeHandler()
+    }
+
+    /**
+     * Draw exactly the PTY's grid. Smaller than this view → blank padding at
+     * the configured font. LARGER (the Mac isn't voting, a bigger browser
+     * is) → the font is scaled down until the whole grid fits, so nothing
+     * wraps or garbles; it returns to normal as soon as the cap is lifted.
+     * The size reported upstream stays this view's natural fit at the
+     * configured font — its vote in the arbitration.
+     */
+    private fitToCap (cap: { cols: number, rows: number }): void {
+        const base = this.configuredFontSize * Math.pow(1.1, this.zoom)
+        if (this.xterm.options.fontSize !== base) {
+            this.xterm.options.fontSize = base
+        }
+        const dims = this.fitAddon.proposeDimensions()
+        if (!dims || !Number.isFinite(dims.cols) || !Number.isFinite(dims.rows)) {
+            return
+        }
+        if (!this.naturalSize || this.naturalSize.cols !== dims.cols || this.naturalSize.rows !== dims.rows) {
+            this.naturalSize = { cols: dims.cols, rows: dims.rows }
+            this.resize.next({ columns: dims.cols, rows: dims.rows })
+        }
+        if (cap.cols > dims.cols || cap.rows > dims.rows) {
+            const minFont = 4
+            const scale = Math.min(dims.cols / cap.cols, dims.rows / cap.rows)
+            let size = Math.max(minFont, Math.floor(base * scale * 2) / 2)
+            this.xterm.options.fontSize = size
+            for (let i = 0; i < 40 && size > minFont; i++) {
+                const d = this.fitAddon.proposeDimensions()
+                if (!d || d.cols >= cap.cols && d.rows >= cap.rows) {
+                    break
+                }
+                size -= 0.5
+                this.xterm.options.fontSize = size
+            }
+        }
+        if (cap.cols !== this.xterm.cols || cap.rows !== this.xterm.rows) {
+            this.xterm.resize(cap.cols, cap.rows)
+        }
+    }
+
+    /** Full serialized screen (incl. alt buffer + modes), used to seed the
+     *  remote-access mirror of a PTY that predates mirroring. Taken once
+     *  every chunk already handed to xterm is parsed (the empty write's
+     *  callback runs right after them, before any later chunk), so it covers
+     *  exactly the output received before this call. */
+    serializeForRemote (): Promise<string> {
+        return new Promise(resolve => {
+            this.xterm.write('', () => {
+                let data = ''
+                try {
+                    data = this.serializeAddon.serialize({ scrollback: 1000 })
+                } catch { /* disposed meanwhile */ }
+                resolve(data)
+            })
+        })
     }
 
     saveState (): any {
