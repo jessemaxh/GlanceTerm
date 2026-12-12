@@ -1915,14 +1915,62 @@ export function grandchildPids (childPids: number[], snapshot: ProcessTreeSnapsh
     return out
 }
 
-const LAUNCHER_NAMES = new Set(['login', 'env', 'sudo', 'su', 'doas', 'script', 'nice', 'nohup', 'setsid', 'sg', 'newgrp', 'screen'])
-const POSIX_SHELL_NAMES = new Set(['sh', 'bash', 'zsh', 'fish', 'dash', 'ash', 'ksh', 'mksh', 'yash', 'tcsh', 'csh', 'nu', 'xonsh', 'elvish'])
+// ---- copied from tabby-electron/src/truePid.ts --------------------------
+// The plugin can't import from the vendored package (it would pull another
+// package's sources into this plugin's typings build), so these are verbatim
+// copies. __tests__/truepid-sync.test.ts reads truePid.ts and fails if the
+// name sets or isNonInteractiveShellArgv drift apart.
+export const LAUNCH_SHELL_NAMES: ReadonlySet<string> = new Set([
+    'sh', 'bash', 'zsh', 'fish', 'dash', 'ash', 'ksh', 'mksh', 'pdksh', 'oksh', 'yash',
+    'tcsh', 'csh', 'nu', 'xonsh', 'elvish', 'ion', 'oil', 'osh',
+    'pwsh', 'powershell', 'cmd',
+])
+export const LAUNCH_WRAPPER_NAMES: ReadonlySet<string> = new Set([
+    'login', 'env', 'sudo', 'su', 'doas', 'script', 'nice', 'nohup', 'setsid', 'sg', 'newgrp', 'screen',
+    'wsl', 'wslhost', 'ubuntu', 'debian', 'kali',
+])
+
+export function isNonInteractiveShellArgv (argv: string[]): boolean {
+    // Options that consume the next token: bash/zsh -o/-O, bash --rcfile/
+    // --init-file, zsh --emulate, fish -C/--init-command.
+    const takesValue = new Set(['-o', '+o', '-O', '+O', '--rcfile', '--init-file', '--emulate', '-C', '--init-command'])
+    for (let i = 1; i < argv.length; i++) {
+        const a = argv[i]
+        if (a === '--') {
+            return i + 1 < argv.length
+        }
+        if (takesValue.has(a)) {
+            i++
+            continue
+        }
+        if (a === '--command') {
+            return true
+        }
+        if (a.startsWith('--') || a === '-' || a === '+') {
+            continue
+        }
+        if (/^[-+][a-zA-Z]+$/.test(a)) {
+            if (a.startsWith('-') && a.includes('c')) {
+                return true
+            }
+            if (a.startsWith('-') && a.includes('s')) {
+                return false // commands come from stdin: the user's terminal
+            }
+            continue
+        }
+        if (a) {
+            return true // first operand: a script path
+        }
+    }
+    return false
+}
+// ---- end of copy ---------------------------------------------------------
 
 /**
  * Does this `ps` command line belong to a launcher rather than an interactive
- * shell: a wrapper like login/sudo/screen, or a shell running `-c …` or a
- * script? Mirrors (a simplified copy of) tabby-electron's truePid.ts lists;
- * the plugin can't import from the vendored package at test time.
+ * shell: a wrapper like login/sudo/screen, or a POSIX shell running `-c …` or
+ * a script (see isNonInteractiveShellArgv)? Windows shells never count: their
+ * argv isn't POSIX-style.
  */
 export function isLauncherCommandLine (cmdline: string): boolean {
     const argv = cmdline.trim().split(/\s+/).filter(Boolean)
@@ -1930,25 +1978,13 @@ export function isLauncherCommandLine (cmdline: string): boolean {
         return false
     }
     const name = (argv[0].split(/[\\/]/).pop() ?? '').replace(/^-/, '').toLowerCase().replace(/\.exe$/, '')
-    if (LAUNCHER_NAMES.has(name)) {
+    if (LAUNCH_WRAPPER_NAMES.has(name)) {
         return true
     }
-    if (!POSIX_SHELL_NAMES.has(name)) {
+    if (!LAUNCH_SHELL_NAMES.has(name) || ['pwsh', 'powershell', 'cmd'].includes(name)) {
         return false
     }
-    for (let i = 1; i < argv.length; i++) {
-        const a = argv[i]
-        if (['-o', '+o', '-O', '+O', '--rcfile', '--init-file'].includes(a)) {
-            i++
-        } else if (a === '--command' || /^-[a-zA-Z]*c[a-zA-Z]*$/.test(a)) {
-            return true
-        } else if (/^-[a-zA-Z]*s[a-zA-Z]*$/.test(a)) {
-            return false
-        } else if (!a.startsWith('-') && !a.startsWith('+')) {
-            return true
-        }
-    }
-    return false
+    return isNonInteractiveShellArgv(argv)
 }
 
 function ancestorsOf (pid: number, snapshot: ProcessTreeSnapshot, maxDepth: number): number[] {

@@ -4,7 +4,7 @@ import * as psNode from 'ps-node'
 import { ipcRenderer } from 'electron'
 import { ChildProcess, PTYInterface, PTYProxy } from 'tabby-local'
 import { getWorkingDirectoryFromPID } from 'native-process-working-directory'
-import { darwinProcessName, isProcessAlive, parseProcCmdline, pickTruePid, TruePidLatch } from './truePid'
+import { darwinProcessName, isProcessAlive, parseProcCmdline, pickTruePid, splitPsArgs, TruePidLatch } from './truePid'
 
 /* eslint-disable block-scoped-var */
 
@@ -44,6 +44,7 @@ export class ElectronPTYProxy extends PTYProxy {
         // the latched process dies. See truePid.ts.
         this.truePID = new TruePidLatch({
             ptyPid: () => this.getPID(),
+            ptyExists: () => !!ipcRenderer.sendSync('pty:exists', this.id),
             walk: async root => pickTruePid(
                 root,
                 await this.getProcessName(root).catch(() => null),
@@ -160,12 +161,13 @@ export class ElectronPTYProxy extends PTYProxy {
         if (process.platform === 'linux') {
             return parseProcCmdline(await fs.readFile(`/proc/${pid}/cmdline`, 'utf-8'))
         }
-        // macOS: one `ps` per walk step that needs it (rare). Whitespace split
-        // is enough to spot `-c` / a script operand.
+        // macOS: one `ps` per walk step that needs it (rare).
         const out = await new Promise<string>((resolve, reject) => {
             execFile('ps', ['-o', 'args=', '-p', String(pid)], { timeout: 1000 }, (err, stdout) => err ? reject(err) : resolve(stdout))
         })
-        const argv = out.trim().split(/\s+/).filter(Boolean)
+        const processes = await macOSNativeProcessList.getProcessList()
+        const exePath: string|null = processes.find(x => x.pid === pid)?.path ?? null
+        const argv = splitPsArgs(out, exePath?.startsWith('/') ? exePath : null)
         return argv.length ? argv : null
     }
 

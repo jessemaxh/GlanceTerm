@@ -65,7 +65,9 @@ export function isShellName (name: string | null | undefined): boolean {
  * interactive (false), which keeps the walk at this shell.
  */
 export function isNonInteractiveShellArgv (argv: string[]): boolean {
-    const takesValue = new Set(['-o', '+o', '-O', '+O', '--rcfile', '--init-file', '--init-command'])
+    // Options that consume the next token: bash/zsh -o/-O, bash --rcfile/
+    // --init-file, zsh --emulate, fish -C/--init-command.
+    const takesValue = new Set(['-o', '+o', '-O', '+O', '--rcfile', '--init-file', '--emulate', '-C', '--init-command'])
     for (let i = 1; i < argv.length; i++) {
         const a = argv[i]
         if (a === '--') {
@@ -78,7 +80,7 @@ export function isNonInteractiveShellArgv (argv: string[]): boolean {
         if (a === '--command') {
             return true
         }
-        if (a.startsWith('--')) {
+        if (a.startsWith('--') || a === '-' || a === '+') {
             continue
         }
         if (/^[-+][a-zA-Z]+$/.test(a)) {
@@ -95,6 +97,21 @@ export function isNonInteractiveShellArgv (argv: string[]): boolean {
         }
     }
     return false
+}
+
+/**
+ * Split macOS `ps -o args=` output into argv. ps joins argv with spaces, so
+ * an executable path containing spaces would split into bogus operands. When
+ * the line starts with the process's known executable path, take that as
+ * argv[0] whole; the rest is whitespace-split (enough to spot `-c` / an
+ * operand; quoting inside later arguments is not recovered).
+ */
+export function splitPsArgs (args: string, exePath: string | null): string[] {
+    const line = args.trim()
+    if (exePath && line.startsWith(exePath) && (line.length === exePath.length || /\s/.test(line[exePath.length]))) {
+        return [exePath, ...line.slice(exePath.length).trim().split(/\s+/).filter(Boolean)]
+    }
+    return line.split(/\s+/).filter(Boolean)
 }
 
 export interface PickTruePidOptions {
@@ -184,6 +201,8 @@ export function parseProcCmdline (raw: string): string[] {
 
 export interface TruePidLatchDeps {
     ptyPid: () => Promise<number>
+    /** False once the PTY has exited: its pid may since belong to a stranger. */
+    ptyExists: () => boolean
     walk: (rootPid: number) => Promise<number>
     isAlive: (pid: number) => boolean
     sleep?: (ms: number) => Promise<void>
@@ -193,8 +212,9 @@ export interface TruePidLatchDeps {
  * Holds a PTY's truePID. The first walk runs after `initialDelayMs` (the
  * shell needs a moment to start its launch chain). If the latched pid later
  * dies, the next get() re-walks from the PTY pid (no delay) and latches that;
- * concurrent callers share one re-walk. If the PTY's own process is gone,
- * its pid is returned as is.
+ * concurrent callers share one re-walk. Once the PTY has exited (or its
+ * process is gone) it never re-walks, since a reused pid could belong to an
+ * unrelated process; the PTY pid is returned as is.
  */
 export class TruePidLatch {
     private current: Promise<number>
@@ -210,8 +230,11 @@ export class TruePidLatch {
         if (this.deps.isAlive(pid)) {
             return pid
         }
+        if (this.current !== latched) {
+            return this.current // another caller already started the re-walk
+        }
         const ptyPid = await this.deps.ptyPid()
-        if (!this.deps.isAlive(ptyPid)) {
+        if (!this.deps.ptyExists() || !this.deps.isAlive(ptyPid)) {
             return ptyPid
         }
         if (this.current === latched) {

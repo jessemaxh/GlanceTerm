@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
     darwinProcessName, isNonInteractiveShellArgv, isProcessAlive, normalizeProcessName, parseProcCmdline,
-    pickTruePid, ProcInfo, TruePidLatch,
+    pickTruePid, ProcInfo, splitPsArgs, TruePidLatch,
 } from '../truePid'
 
 /** Build a `childrenOf` from a static pid → [child pid, name][] table. */
@@ -193,6 +193,13 @@ describe('isNonInteractiveShellArgv', () => {
         expect(isNonInteractiveShellArgv(['bash', '-s', 'arg'])).toBe(false)
         expect(isNonInteractiveShellArgv([])).toBe(false)
     })
+    it('skips the values of zsh --emulate and fish -C / --init-command, and a bare -', () => {
+        expect(isNonInteractiveShellArgv(['zsh', '--emulate', 'sh'])).toBe(false)
+        expect(isNonInteractiveShellArgv(['fish', '-C', 'cmd'])).toBe(false)
+        expect(isNonInteractiveShellArgv(['fish', '--init-command', 'set x'])).toBe(false)
+        expect(isNonInteractiveShellArgv(['bash', '-'])).toBe(false)
+        expect(isNonInteractiveShellArgv(['zsh', '--emulate', 'sh', '-c', 'zsh'])).toBe(true)
+    })
 })
 
 describe('darwinProcessName (getProcessName / child-name mapping)', () => {
@@ -210,6 +217,19 @@ describe('darwinProcessName (getProcessName / child-name mapping)', () => {
     })
 })
 
+describe('splitPsArgs (macOS ps -o args=)', () => {
+    it('keeps an executable path with spaces as one argv[0]', () => {
+        expect(splitPsArgs('/opt/my tools/bin/zsh -l\n', '/opt/my tools/bin/zsh')).toEqual(['/opt/my tools/bin/zsh', '-l'])
+        expect(isNonInteractiveShellArgv(splitPsArgs('/opt/my tools/bin/zsh -l', '/opt/my tools/bin/zsh'))).toBe(false)
+    })
+    it('falls back to a whitespace split when argv[0] is not the path', () => {
+        expect(splitPsArgs('-zsh', '/bin/zsh')).toEqual(['-zsh'])
+        expect(splitPsArgs('/bin/sh -c \'cd x; zsh\'', null)).toEqual(['/bin/sh', '-c', '\'cd', 'x;', 'zsh\''])
+        expect(splitPsArgs('/bin/zshx -l', '/bin/zsh')).toEqual(['/bin/zshx', '-l'])
+        expect(splitPsArgs('', null)).toEqual([])
+    })
+})
+
 describe('parseProcCmdline', () => {
     it('splits NUL-separated argv and drops the trailing NUL', () => {
         expect(parseProcCmdline('/bin/sh\0-c\0cd x; zsh\0')).toEqual(['/bin/sh', '-c', 'cd x; zsh'])
@@ -223,6 +243,7 @@ describe('TruePidLatch', () => {
         let walks = 0
         const latch = new TruePidLatch({
             ptyPid: async () => 100,
+            ptyExists: () => true,
             walk: async () => { walks++; return 101 },
             isAlive: () => true,
             sleep: noSleep,
@@ -238,6 +259,7 @@ describe('TruePidLatch', () => {
         const roots: number[] = []
         const latch = new TruePidLatch({
             ptyPid: async () => 100,
+            ptyExists: () => true,
             walk: async root => { roots.push(root); return results.shift()! },
             isAlive: pid => alive.has(pid),
             sleep: noSleep,
@@ -255,6 +277,7 @@ describe('TruePidLatch', () => {
         let walks = 0
         const latch = new TruePidLatch({
             ptyPid: async () => 100,
+            ptyExists: () => true,
             walk: async () => { walks++; return 101 },
             isAlive: () => false,
             sleep: noSleep,
@@ -263,9 +286,45 @@ describe('TruePidLatch', () => {
         expect(walks).toBe(1)
     })
 
+    it('two concurrent get() calls over a dead latched pid walk exactly once', async () => {
+        const alive = new Set([100, 101])
+        let walks = 0
+        const latch = new TruePidLatch({
+            ptyPid: async () => 100,
+            ptyExists: () => true,
+            walk: async () => { walks++; return walks === 1 ? 101 : 102 },
+            isAlive: pid => alive.has(pid),
+            sleep: noSleep,
+        }, 2000)
+        expect(await latch.get()).toBe(101)
+        alive.delete(101)
+        alive.add(102)
+        expect(await Promise.all([latch.get(), latch.get()])).toEqual([102, 102])
+        expect(walks).toBe(2) // the initial walk + one shared re-walk
+    })
+
+    it('never re-walks once the PTY has exited, even if its pid was reused', async () => {
+        let walks = 0
+        const alive = new Set([100, 101])
+        let exists = true
+        const latch = new TruePidLatch({
+            ptyPid: async () => 100,
+            ptyExists: () => exists,
+            walk: async () => { walks++; return 101 },
+            isAlive: pid => alive.has(pid),
+            sleep: noSleep,
+        }, 2000)
+        expect(await latch.get()).toBe(101)
+        alive.delete(101)
+        exists = false // pid 100 is alive again: a stranger reused it
+        expect(await latch.get()).toBe(100)
+        expect(walks).toBe(1)
+    })
+
     it('falls back to the PTY pid when the walk throws', async () => {
         const latch = new TruePidLatch({
             ptyPid: async () => 100,
+            ptyExists: () => true,
             walk: async () => { throw new Error('boom') },
             isAlive: () => true,
             sleep: noSleep,
