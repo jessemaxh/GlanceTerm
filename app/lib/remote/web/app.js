@@ -177,14 +177,117 @@
             if (window.GlanceTermSafety.isSuppressedInput(data)) {
                 return
             }
-            if (current && ws && ws.readyState === WebSocket.OPEN) {
-                // The host caps one input message at 64 KB; split big pastes.
-                for (let i = 0; i < data.length; i += 16384) {
-                    send({ t: 'input', pty: current.pty, data: data.slice(i, i + 16384) })
-                }
+            if (ctrlArmed && data.length === 1) {
+                data = ctrlOf(data)
+                setCtrl(false)
             }
+            sendInput(data)
         })
         cell = measureCell()
+    }
+
+    function sendInput (data) {
+        if (current && ws && ws.readyState === WebSocket.OPEN) {
+            // The host caps one input message at 64 KB; split big pastes.
+            for (let i = 0; i < data.length; i += 16384) {
+                send({ t: 'input', pty: current.pty, data: data.slice(i, i + 16384) })
+            }
+        }
+    }
+
+    // ─── special-key bar (touch devices) ─────────────────────────────────
+
+    let ctrlArmed = false
+    let keybarReady = false
+
+    function setCtrl (on) {
+        ctrlArmed = on
+        $('key-ctrl').classList.toggle('armed', on)
+    }
+
+    /** Ctrl+<key> as a terminal sends it: a → \x01 … z → \x1a, [ → ESC. */
+    function ctrlOf (ch) {
+        const c = ch.toUpperCase().charCodeAt(0)
+        if (c >= 64 && c <= 95) {
+            return String.fromCharCode(c - 64)
+        }
+        if (ch === ' ') {
+            return '\x00'
+        }
+        if (ch === '?') {
+            return '\x7f'
+        }
+        return ch
+    }
+
+    function keySequence (key) {
+        // Arrows follow the app's cursor-key mode (DECCKM), like a keyboard.
+        const app = !!(term && term.modes && term.modes.applicationCursorKeysMode)
+        const arrow = c => (app ? '\x1bO' : '\x1b[') + c
+        switch (key) {
+            case 'esc': return '\x1b'
+            case 'tab': return '\t'
+            case 'enter': return '\r'
+            case 'ctrlc': return '\x03'
+            case 'up': return arrow('A')
+            case 'down': return arrow('B')
+            case 'right': return arrow('C')
+            case 'left': return arrow('D')
+        }
+        return null
+    }
+
+    function setupKeybar () {
+        let repeatTimer = null
+        const stop = () => {
+            if (repeatTimer) {
+                clearTimeout(repeatTimer)
+                repeatTimer = null
+            }
+        }
+        for (const btn of document.querySelectorAll('#keybar button')) {
+            // pointerdown + preventDefault: act at once and don't take focus,
+            // so the phone keyboard stays as it is.
+            btn.addEventListener('pointerdown', ev => {
+                ev.preventDefault()
+                const key = btn.dataset.key
+                if (key === 'ctrl') {
+                    setCtrl(!ctrlArmed)
+                    return
+                }
+                const seq = keySequence(key)
+                if (!seq) {
+                    return
+                }
+                setCtrl(false)
+                sendInput(seq)
+                if (btn.hasAttribute('data-repeat')) {
+                    stop()
+                    const again = delay => {
+                        repeatTimer = setTimeout(() => {
+                            sendInput(keySequence(key))
+                            again(70)
+                        }, delay)
+                    }
+                    again(400)
+                }
+            })
+            for (const ev of ['pointerup', 'pointercancel', 'pointerleave']) {
+                btn.addEventListener(ev, stop)
+            }
+            btn.addEventListener('contextmenu', ev => ev.preventDefault())
+        }
+        // iOS doesn't resize the layout for the on-screen keyboard; follow
+        // the visual viewport so the key bar stays right above it.
+        const vv = window.visualViewport
+        if (vv) {
+            const fit = () => {
+                document.documentElement.style.height = `${vv.height}px`
+                window.scrollTo(0, 0)
+            }
+            vv.addEventListener('resize', fit)
+            fit()
+        }
     }
 
     /** cols × rows this window could show at the base font size. */
@@ -991,6 +1094,10 @@
 
     // ─── boot ───────────────────────────────────────────────────────────
     function startMain () {
+        if (!keybarReady) {
+            keybarReady = true
+            setupKeybar()
+        }
         show('main')
         ensureTerm()
         updateNotifyHint()

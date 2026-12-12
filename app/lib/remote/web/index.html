@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <meta name="theme-color" content="#13161C">
 <meta name="color-scheme" content="dark">
 <title>GlanceTerm</title>
@@ -76,6 +76,19 @@
       <button id="btn-close-tab" class="icon-btn hidden" title="Close this tab on the Mac">✕</button>
     </div>
     <div id="term-wrap" class="empty"><div id="term"></div><div id="vscroll" aria-hidden="true"><div id="vscroll-thumb"></div></div></div>
+    <!-- Touch devices: keys a phone keyboard doesn't have. Shown only with a
+         coarse pointer and while a tab is open. -->
+    <div id="keybar" aria-label="Special keys">
+      <button type="button" tabindex="-1" data-key="esc">Esc</button>
+      <button type="button" tabindex="-1" data-key="tab">Tab</button>
+      <button type="button" tabindex="-1" data-key="ctrl" id="key-ctrl">Ctrl</button>
+      <button type="button" tabindex="-1" data-key="up" data-repeat>↑</button>
+      <button type="button" tabindex="-1" data-key="down" data-repeat>↓</button>
+      <button type="button" tabindex="-1" data-key="left" data-repeat>←</button>
+      <button type="button" tabindex="-1" data-key="right" data-repeat>→</button>
+      <button type="button" tabindex="-1" data-key="enter">⏎</button>
+      <button type="button" tabindex="-1" data-key="ctrlc">^C</button>
+    </div>
     <div id="pane-empty" class="overlay">Pick a tab on the left.</div>
   </section>
 </div>

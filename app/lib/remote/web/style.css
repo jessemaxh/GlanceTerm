@@ -122,6 +122,18 @@ button.primary { background: var(--accent); color: #1C1F23; border: none; font-w
 #tabs li:hover .close, #tabs li.selected .close { visibility: visible; }
 #tabs .close:hover { color: #FF8A80; }
 
+/* special-key bar (touch devices) */
+#keybar { display: none; gap: 4px; padding: 6px 6px calc(6px + env(safe-area-inset-bottom)); background: var(--surface);
+    border-top: 1px solid var(--border, #2A2E33); overflow-x: auto; flex-shrink: 0; }
+#keybar button { flex: 1 1 0; min-width: 0; height: 42px; padding: 0 2px; font-size: 15px; color: var(--text);
+    background: #2A2E33; border: 1px solid #3A3F45; border-radius: 6px; touch-action: manipulation;
+    -webkit-user-select: none; user-select: none; }
+#keybar button:active, #keybar button.armed { background: #3D6FD8; border-color: #3D6FD8; color: #fff; }
+@media (pointer: coarse) {
+    #keybar { display: flex; }
+}
+#term-wrap.empty ~ #keybar { display: none; }
+
 /* narrow screens: list OR terminal */
 @media (max-width: 720px) {
     #btn-back { display: inline-block; }
