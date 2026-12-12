@@ -94,9 +94,11 @@ function diag (msg: string): void {
  *        any agent in it kept running, so that is not a restart. Such a tab
  *        is marked attempted and never replays. `'pending'` waits.
  *      - secondary, right before typing: the shell must still own the
- *        terminal's foreground process group (`ps -o pgid=,tpgid=`). Any
- *        other foreground job (an agent, an editor, a running command)
- *        cancels the send. Unreadable state also cancels it.
+ *        terminal's foreground process group (`ps` pgid/tpgid; a known
+ *        shell under a `login`/`script` wrapper also counts). A busy or
+ *        unreadable foreground is retried a few times, a second apart (prompt
+ *        hooks briefly own the foreground); if it never clears, nothing is
+ *        typed.
  *      The 2026-12-12 incident: a DevTools Cmd+R reload replayed into 7
  *      tabs running claude, so the command was submitted as a prompt.
  *
@@ -167,6 +169,10 @@ export class AutoResumeService implements OnDestroy {
      *  inits. 250 ms is conservative for Angular CD + the inner
      *  `setImmediate` chain to settle. */
     private static readonly WARMUP_DELAY_MS = 250
+    /** Foreground checks before giving up on typing (see
+     *  sendWhenShellForeground), and the pause between them. */
+    private static readonly FOREGROUND_ATTEMPTS = 5
+    private static readonly FOREGROUND_RETRY_MS = 1_000
 
     private readonly startupTs = Date.now()
     /** Inner terminal tabs we've already auto-resumed this service lifetime.
@@ -515,28 +521,59 @@ export class AutoResumeService implements OnDestroy {
 
         const label = this.label(s.outerTab)
         diag(`scheduleResume ${label}: will type ${JSON.stringify(command)} in ${AutoResumeService.RESUME_DELAY_MS}ms`)
-        const tab = s.innerTab as unknown as { sendInput?: (s: string) => void }
-        const t = setTimeout(async () => {
+        const t = setTimeout(() => {
             this.pendingTimers.delete(s.innerTab)
-            // Secondary gate: only type if the shell itself is still the
-            // terminal's foreground job. Fails closed — if we can't tell, we
-            // don't type.
-            const check: ForegroundCheck = await this.shellForegroundProbe(s.innerTab)
-                .catch((e: any) => ({ ok: false, reason: `foreground probe threw: ${e?.message ?? e}` }))
-            if (!check.ok) {
+            void this.sendWhenShellForeground(s.innerTab, command, label, 1)
+        }, AutoResumeService.RESUME_DELAY_MS)
+        this.pendingTimers.set(s.innerTab, t)
+    }
+
+    /**
+     * Secondary gate: type the command only once the shell itself is the
+     * terminal's foreground job. A genuinely fresh shell can briefly fail this
+     * — zsh `precmd` / bash `PROMPT_COMMAND` hooks (git status in a big repo,
+     * brew, keychain) and `.zshrc` commands run in their own foreground
+     * process group, and `ps` can be slow under load — so a failed check is
+     * retried up to FOREGROUND_ATTEMPTS times, FOREGROUND_RETRY_MS apart, and
+     * the send is dropped only if the foreground never becomes the shell. A
+     * `fatal` failure (the PTY is not a freshly spawned one) stops at once.
+     * Every probe re-checks the PTY origin. Fails closed throughout.
+     */
+    private async sendWhenShellForeground (
+        inner: BaseTabComponent,
+        command: string,
+        label: string,
+        attempt: number,
+    ): Promise<void> {
+        const max = AutoResumeService.FOREGROUND_ATTEMPTS
+        const check: ForegroundCheck = await this.shellForegroundProbe(inner)
+            .catch((e: any) => ({ ok: false, reason: `foreground probe threw: ${e?.message ?? e}` }))
+        if (!check.ok) {
+            if (check.fatal) {
                 diag(`SEND skip ${label}: ${check.reason}`)
                 return
             }
-            try {
-                tab.sendInput?.(`${command}\r`)
-                diag(`SENT ${label}: typed ${JSON.stringify(command)}\\r into the shell`)
-            } catch (e: any) {
-                diag(`SENT-FAIL ${label}: ${e?.message ?? e}`)
-                // eslint-disable-next-line no-console
-                console.error('[glanceterm] auto-resume sendInput failed:', e?.message ?? e)
+            if (attempt >= max) {
+                diag(`SEND skip ${label}: shell never reached the foreground after ${max} checks (last: ${check.reason})`)
+                return
             }
-        }, AutoResumeService.RESUME_DELAY_MS)
-        this.pendingTimers.set(s.innerTab, t)
+            diag(`SEND retry ${label} (${attempt}/${max}): ${check.reason}`)
+            const t = setTimeout(() => {
+                this.pendingTimers.delete(inner)
+                void this.sendWhenShellForeground(inner, command, label, attempt + 1)
+            }, AutoResumeService.FOREGROUND_RETRY_MS)
+            this.pendingTimers.set(inner, t)
+            return
+        }
+        const tab = inner as unknown as { sendInput?: (s: string) => void }
+        try {
+            tab.sendInput?.(`${command}\r`)
+            diag(`SENT ${label}: typed ${JSON.stringify(command)}\\r into the shell`)
+        } catch (e: any) {
+            diag(`SENT-FAIL ${label}: ${e?.message ?? e}`)
+            // eslint-disable-next-line no-console
+            console.error('[glanceterm] auto-resume sendInput failed:', e?.message ?? e)
+        }
     }
 }
 
@@ -555,50 +592,131 @@ export function ptyOriginOf (inner: BaseTabComponent): PtyOrigin {
     return o === 'spawned' || o === 'restored' || o === 'pending' ? o : 'unknown'
 }
 
-export interface ForegroundCheck { ok: boolean, reason: string }
+/** Result of the secondary gate. `fatal` marks a failure retrying can't fix
+ *  (the PTY is not a freshly spawned one). */
+export interface ForegroundCheck { ok: boolean, reason: string, fatal?: boolean }
+
+/** Interactive shells we accept as "the shell at its prompt", and wrappers
+ *  that may sit between the PTY's own process and that shell
+ *  (`/usr/bin/login -fp user zsh`, `script`). */
+const SHELL_NAMES = new Set(['zsh', 'bash', 'fish', 'sh', 'dash', 'ksh', 'tcsh', 'csh'])
+const WRAPPER_NAMES = new Set(['login', 'script'])
+
+export interface PsRow { pid: number, ppid: number, pgid: number, tpgid: number, comm: string }
+
+/** Parse `ps -A -o pid=,ppid=,pgid=,tpgid=,comm=` output. Exported for tests. */
+export function parsePsTable (out: string): Map<number, PsRow> {
+    const rows = new Map<number, PsRow>()
+    for (const line of out.split('\n')) {
+        const m = /^\s*(\d+)\s+(\d+)\s+(-?\d+)\s+(-?\d+)\s+(.+?)\s*$/.exec(line)
+        if (m) {
+            const pid = parseInt(m[1], 10)
+            rows.set(pid, { pid, ppid: parseInt(m[2], 10), pgid: parseInt(m[3], 10), tpgid: parseInt(m[4], 10), comm: m[5] })
+        }
+    }
+    return rows
+}
+
+/** `/bin/zsh` → `zsh`, login-shell `-zsh` → `zsh`. */
+function procName (comm: string): string {
+    return (comm.split('/').pop() ?? '').replace(/^-/, '')
+}
 
 /**
- * Decide from `ps -o pgid=,tpgid= -p <shellPid>` output whether the shell owns
- * the terminal's foreground process group. `tpgid` is the controlling
- * terminal's foreground group; it equals the shell's own group only while the
- * shell is sitting at its prompt. Background helpers some prompts start (for
- * example gitstatusd) do not take the foreground, so they don't block.
- * Exported for tests.
+ * Does the tab's shell own the terminal's foreground process group? `tpgid` is
+ * the controlling terminal's foreground group. Accepted:
+ *   - `tpgid` is the PTY process's own group: it sits at its prompt. Background
+ *     helpers (gitstatusd) don't take the foreground, so they don't block.
+ *   - wrapper profiles that fork rather than exec the shell: the foreground
+ *     group's leader is a known shell binary descending from the PTY process
+ *     through only shells / known wrappers.
+ * Anything else (an agent, an editor, a prompt hook, an unreadable table) is a
+ * failure. Pure; exported for tests.
  */
-export function parseShellForeground (psOut: string, shellPid: number): ForegroundCheck {
-    const m = /^(-?\d+)\s+(-?\d+)$/.exec(psOut.trim())
-    if (!m) {
-        return { ok: false, reason: `could not read the foreground group of shell ${shellPid}` }
+export function analyzeForeground (table: Map<number, PsRow>, shellPid: number): ForegroundCheck {
+    const shell = table.get(shellPid)
+    if (!shell) {
+        return { ok: false, reason: `shell ${shellPid} not in the process table` }
     }
-    const pgid = parseInt(m[1], 10)
-    const tpgid = parseInt(m[2], 10)
-    if (!(pgid > 0) || !(tpgid > 0)) {
-        return { ok: false, reason: `shell ${shellPid} has no terminal foreground group (pgid=${pgid} tpgid=${tpgid})` }
+    if (!(shell.pgid > 0) || !(shell.tpgid > 0)) {
+        return { ok: false, reason: `shell ${shellPid} has no terminal foreground group (pgid=${shell.pgid} tpgid=${shell.tpgid})` }
     }
-    if (tpgid !== pgid) {
-        return { ok: false, reason: `foreground process group ${tpgid} is not the shell's (${pgid}); something is running in the tab` }
+    if (shell.tpgid === shell.pgid) {
+        return { ok: true, reason: `shell ${shellPid} is in the foreground` }
     }
-    return { ok: true, reason: `shell ${shellPid} is in the foreground` }
+    const leader = table.get(shell.tpgid)
+    if (!leader) {
+        return { ok: false, reason: `foreground group ${shell.tpgid} has no live leader` }
+    }
+    const leaderName = procName(leader.comm)
+    if (!SHELL_NAMES.has(leaderName)) {
+        return { ok: false, reason: `foreground is ${leaderName || '?'} (pid ${leader.pid}), not the shell` }
+    }
+    let cur = leader.ppid
+    for (let depth = 0; cur !== shellPid; depth++) {
+        const row = table.get(cur)
+        if (!row || depth >= 8 || cur <= 1) {
+            return { ok: false, reason: `foreground shell ${leader.pid} does not descend from the tab's process ${shellPid}` }
+        }
+        const name = procName(row.comm)
+        if (!SHELL_NAMES.has(name) && !WRAPPER_NAMES.has(name)) {
+            return { ok: false, reason: `foreground shell ${leader.pid} runs under ${name} (pid ${row.pid}), not directly under the tab's shell` }
+        }
+        cur = row.ppid
+    }
+    return { ok: true, reason: `shell ${leaderName} ${leader.pid} (under wrapper ${shellPid}) is in the foreground` }
 }
 
-function psForeground (shellPid: number): Promise<string> {
+function psTable (): Promise<string> {
     return new Promise(resolve => {
-        execFile('ps', ['-o', 'pgid=,tpgid=', '-p', String(shellPid)], { encoding: 'utf8', timeout: 800, windowsHide: true },
-            (err, stdout) => resolve(err ? '' : stdout))
+        execFile('ps', ['-A', '-o', 'pid=,ppid=,pgid=,tpgid=,comm='], { encoding: 'utf8', timeout: 1500, windowsHide: true },
+            (err, stdout) => resolve(err ? '' : String(stdout)))
     })
 }
+
+/** Direct children of `pid` via `@tabby-gang/windows-process-tree` (the same
+ *  module tabby-electron uses), or null when it can't be read. */
+function windowsChildren (pid: number): Promise<number[] | null> {
+    let tree: any = null
+    try {
+        tree = require('@tabby-gang/windows-process-tree')  // eslint-disable-line @typescript-eslint/no-var-requires
+    } catch {
+        return Promise.resolve(null)
+    }
+    return withTimeout(new Promise<number[] | null>(resolve => {
+        try {
+            tree.getProcessTree(pid, (t: any) => resolve(t ? (t.children ?? []).map((c: any) => c.pid) : null))
+        } catch {
+            resolve(null)
+        }
+    }), 1500, null)
+}
+
+export interface ForegroundProbeDeps {
+    platform: string
+    psTable: () => Promise<string>
+    windowsChildren: (pid: number) => Promise<number[] | null>
+}
+
+/** Production deps for {@link probeShellForeground}. Exported for tests. */
+export const defaultProbeDeps: ForegroundProbeDeps = { platform: process.platform, psTable, windowsChildren }
 
 /**
  * Secondary auto-resume gate, run right before typing: is the tab's shell a
  * fresh, idle, foreground process? Re-checks the PTY origin (must be
- * `'spawned'`), then the terminal's foreground group (POSIX) or, on Windows
- * where there is no such notion, that the shell has no child processes.
- * Every uncertain outcome returns `ok: false`.
+ * `'spawned'`, else a `fatal` failure), then on POSIX the terminal's
+ * foreground group ({@link analyzeForeground}); on Windows, where there is no
+ * such notion, that the shell process has no children (read from the shell
+ * pid itself, not tabby's latched truePID). Every uncertain outcome returns
+ * `ok: false`.
  */
-export async function probeShellForeground (inner: BaseTabComponent): Promise<ForegroundCheck> {
+export async function probeShellForeground (
+    inner: BaseTabComponent,
+    deps: ForegroundProbeDeps = defaultProbeDeps,
+): Promise<ForegroundCheck> {
     const origin = ptyOriginOf(inner)
     if (origin !== 'spawned') {
-        return { ok: false, reason: `PTY origin is ${origin}, not a freshly spawned shell` }
+        return { ok: false, fatal: true, reason: `PTY origin is ${origin}, not a freshly spawned shell` }
     }
     const sess = (inner as unknown as { session?: any }).session
     let shellPid: number | null = null
@@ -611,10 +729,8 @@ export async function probeShellForeground (inner: BaseTabComponent): Promise<Fo
     if (shellPid === null) {
         return { ok: false, reason: 'shell pid unknown' }
     }
-    if (process.platform === 'win32') {
-        const children = typeof sess.getChildProcesses === 'function'
-            ? await withTimeout(Promise.resolve(sess.getChildProcesses()), 1000, null).catch(() => null)
-            : null
+    if (deps.platform === 'win32') {
+        const children = await deps.windowsChildren(shellPid).catch(() => null)
         if (!Array.isArray(children)) {
             return { ok: false, reason: `could not list children of shell ${shellPid}` }
         }
@@ -622,7 +738,11 @@ export async function probeShellForeground (inner: BaseTabComponent): Promise<Fo
             ? { ok: true, reason: `shell ${shellPid} has no children` }
             : { ok: false, reason: `shell ${shellPid} has ${children.length} child process(es) running` }
     }
-    return parseShellForeground(await psForeground(shellPid), shellPid)
+    const out = await deps.psTable().catch(() => '')
+    if (!out.trim()) {
+        return { ok: false, reason: 'process table unreadable (ps failed or timed out)' }
+    }
+    return analyzeForeground(parsePsTable(out), shellPid)
 }
 
 /**

@@ -1,6 +1,6 @@
 {
   "extends": "../tsconfig.json",
-  "exclude": ["node_modules", "dist", "typings"],
+  "exclude": ["node_modules", "dist", "typings", "src/**/__tests__/**"],
   "compilerOptions": {
     "baseUrl": "src",
     "emitDeclarationOnly": true,
