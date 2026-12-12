@@ -59,6 +59,11 @@ jobs:
         working-directory: tabby-terminal
         run: yarn test
 
+      # Electron main-process logic (app/lib). app/ has no vitest of its own,
+      # so borrow tabby-terminal's (see app/vitest.config.ts).
+      - name: Test — app main process
+        run: tabby-terminal/node_modules/.bin/vitest run --root app
+
       - name: Test — ai-sidebar
         working-directory: tabby-plugin-ai-sidebar
         run: yarn test

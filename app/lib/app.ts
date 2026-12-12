@@ -12,6 +12,7 @@ import { saveConfig } from './config'
 import { Window, WindowOptions } from './window'
 import { pluginManager } from './pluginManager'
 import { PTYManager } from './pty'
+import { SpinWatchdog, watchdogEnabledInConfig } from './spinWatchdog'
 
 /* eslint-disable block-scoped-var */
 
@@ -22,6 +23,7 @@ try {
 export class Application {
     private tray?: Tray
     private ptyManager = new PTYManager()
+    private spinWatchdog = new SpinWatchdog()
     private windows: Window[] = []
     private cachedPlasmaVersion?: [number, number] | null
     private globalHotkey$ = new Subject<void>()
@@ -36,6 +38,7 @@ export class Application {
 
         ipcMain.handle('app:save-config', async (event, config) => {
             await saveConfig(config)
+            this.spinWatchdog.applyConfigYaml(config)
             this.broadcastExcept('host:config-change', event.sender, config)
         })
 
@@ -113,6 +116,7 @@ export class Application {
         screen.on('display-metrics-changed', () => this.broadcast('host:display-metrics-changed'))
         screen.on('display-added', () => this.broadcast('host:displays-changed'))
         screen.on('display-removed', () => this.broadcast('host:displays-changed'))
+        this.spinWatchdog.setEnabled(watchdogEnabledInConfig(this.configStore))
     }
 
     async newWindow (options?: WindowOptions): Promise<Window> {
