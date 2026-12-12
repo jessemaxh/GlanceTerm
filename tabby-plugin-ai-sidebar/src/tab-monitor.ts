@@ -904,9 +904,11 @@ export class TabMonitor implements OnDestroy {
             return this.placeholderState(t)
         }
 
-        // 1. truePID = the pty's foreground process leader. We also use it
-        //    as our shell-pid cache value (informational) AND include it in
-        //    the AI-tool scan — see (2) below.
+        // 1. truePID = the pty's shell (tabby-electron skips launcher wrappers
+        //    like `login` but never descends into a program the shell runs;
+        //    see tabby-electron/src/truePid.ts). We also use it as our
+        //    shell-pid cache value (informational) AND include it in the
+        //    AI-tool scan — see (2) below.
         let truePid: number | null = null
         try {
             const pid = await withTimeout(Promise.resolve(sess.pty?.getTruePID?.()), PTY_IPC_TIMEOUT_MS, null)
@@ -923,19 +925,17 @@ export class TabMonitor implements OnDestroy {
         //    for several tools (claude returns the version string), so
         //    re-read the real cmdline via ps.
         //
-        //    IMPORTANT: scan both `children` AND `truePID` itself. When the
-        //    user runs an AI CLI like `claude` from a shell, the tty's
-        //    foreground process group leader becomes claude — so getTruePID
-        //    returns claude's pid, and `getChildProcesses` (which filters by
-        //    `ppid === truePID`) only returns claude's OWN children (zsh,
-        //    caffeinate). If we only inspect children we never see claude.
+        //    Scan both `children` AND `truePID` itself (+ ancestors). The
+        //    agent is normally a child of truePID (the shell). Before the
+        //    tabby-electron fix, a window reload could latch truePID onto a
+        //    running claude (or one of its helpers), in which case claude is
+        //    truePID or an ancestor rather than a child; keep covering both.
         let children: ChildProcessInfo[] = []
         // tabby-electron resolves truePID ONCE per pty proxy, 2 s after it is
-        // created. A window reload re-creates the proxy for a pty whose shell
-        // is already running an agent, so truePID latches onto that agent; once
-        // the user quits it and starts another, truePID is a dead pid for good
-        // and the new agent is never a candidate. When it has died, fall back
-        // to the shell leader and its live children from the snapshot.
+        // created, and now falls back to the pty pid itself if that process
+        // has died. Older builds could latch a dead pid for good, so keep the
+        // plugin-side fallback: when truePID has died, use the shell leader
+        // and its live children from the snapshot.
         //
         // The same fallback covers truePID not being known YET. A freshly
         // created proxy only settles truePID after its 2 s delay, longer than
@@ -988,19 +988,8 @@ export class TabMonitor implements OnDestroy {
         // children. First AI match wins, so the most "active" candidate
         // (the foreground program itself) gets priority over its parent
         // shell when both look AI-ish.
-        const candidates: ChildProcessInfo[] = []
-        const seenPids = new Set<number>()
-        const pushCand = (pid: number) => {
-            if (pid > 0 && !seenPids.has(pid)) {
-                seenPids.add(pid)
-                candidates.push({ pid, ppid: -1, command: '' })
-            }
-        }
-        if (truePid !== null) {
-            pushCand(truePid)
-            for (const a of ancestorsOf(truePid, snapshot, 6)) pushCand(a)
-        }
-        for (const c of children) pushCand(c.pid)
+        const candidates: ChildProcessInfo[] = agentScanPids(truePid, children.map(c => c.pid), snapshot)
+            .map(pid => ({ pid, ppid: -1, command: '' }))
 
         const realCmds = await realCommandsFor(candidates.map(c => c.pid))
 
@@ -1873,6 +1862,30 @@ export function resolveForeground (
         }
     }
     return { pid: shellPid, childPids }
+}
+
+/**
+ * AI-tool scan candidates, in priority order: truePID, its ancestors (closest
+ * first, up to 6), then its direct children. Deduplicated, positive pids only.
+ * See makeState for why each group is there.
+ */
+export function agentScanPids (
+    truePid: number | null,
+    childPids: number[],
+    snapshot: ProcessTreeSnapshot,
+): number[] {
+    const out: number[] = []
+    const push = (pid: number) => {
+        if (pid > 0 && !out.includes(pid)) {
+            out.push(pid)
+        }
+    }
+    if (truePid !== null) {
+        push(truePid)
+        for (const a of ancestorsOf(truePid, snapshot, 6)) push(a)
+    }
+    for (const c of childPids) push(c)
+    return out
 }
 
 function ancestorsOf (pid: number, snapshot: ProcessTreeSnapshot, maxDepth: number): number[] {

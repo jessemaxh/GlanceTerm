@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest'
 
-import { resolveForeground } from '../tab-monitor'
+import { agentScanPids, detectAiToolFromCommand, resolveForeground } from '../tab-monitor'
 
 // Shell 66393 on a tab whose pty proxy was re-created by a window reload while
 // claude 20166 was running: truePID latched onto 20166. The user then quit it
 // and started claude 45221 (the 2026-11-13 report).
 const SHELL = 66393
-const snap = (entries: Array<[number, number]>) => ({ pidParent: new Map(entries) })
+const snap = (entries: [number, number][]) => ({ pidParent: new Map(entries) })
 
 describe('resolveForeground', () => {
     it('keeps a live truePID', () => {
@@ -47,5 +47,38 @@ describe('resolveForeground', () => {
         const s = snap([[SHELL, 1], [45221, SHELL]])
         expect(resolveForeground(null, null, s)).toEqual({ pid: null, childPids: null })
         expect(resolveForeground(null, SHELL, snap([]))).toEqual({ pid: null, childPids: null })
+    })
+})
+
+// tabby-electron now keeps truePID on the shell instead of descending into the
+// running agent (2026-12-12: the old walk latched claude's transient `sh`
+// child, cwd ~). The agent must still be found, as a child of the shell.
+describe('agentScanPids with truePID on the shell', () => {
+    const ZSH = 43098, CLAUDE = 42326, SH = 55902, LAUNCHD = 1, APP = 500
+    const s = snap([[APP, LAUNCHD], [ZSH, APP], [CLAUDE, ZSH], [SH, CLAUDE]])
+    const cmd = new Map<number, string>([
+        [ZSH, '-zsh'], [APP, '/Applications/GlanceTerm.app/Contents/MacOS/GlanceTerm'],
+        [CLAUDE, 'claude --resume 1234'], [SH, '/bin/sh -c git status'],
+    ])
+    const detect = (pids: number[]) => {
+        for (const pid of pids) {
+            const tool = detectAiToolFromCommand(cmd.get(pid) ?? '')
+            if (tool) {
+                return { tool, pid }
+            }
+        }
+        return null
+    }
+
+    it('orders the shell, its ancestors, then its children', () => {
+        expect(agentScanPids(ZSH, [CLAUDE], s)).toEqual([ZSH, APP, CLAUDE])
+    })
+
+    it('detects claude as the shell\'s child', () => {
+        expect(detect(agentScanPids(ZSH, [CLAUDE], s))).toEqual({ tool: 'claude', pid: CLAUDE })
+    })
+
+    it('still detects claude when an old build latched truePID below it', () => {
+        expect(detect(agentScanPids(SH, [], s))).toEqual({ tool: 'claude', pid: CLAUDE })
     })
 })

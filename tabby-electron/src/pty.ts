@@ -1,7 +1,9 @@
+import * as fs from 'fs/promises'
 import * as psNode from 'ps-node'
 import { ipcRenderer } from 'electron'
 import { ChildProcess, PTYInterface, PTYProxy } from 'tabby-local'
 import { getWorkingDirectoryFromPID } from 'native-process-working-directory'
+import { isProcessAlive, pickTruePid } from './truePid'
 
 /* eslint-disable block-scoped-var */
 
@@ -36,20 +38,14 @@ export class ElectronPTYProxy extends PTYProxy {
         private id: string,
     ) {
         super()
+        // GlanceTerm: only skip launcher processes between the PTY and the real
+        // shell; never descend into a program the shell runs. See truePid.ts.
         this.truePID = new Promise(async (resolve) => {
             let pid = await this.getPID()
             try {
                 await new Promise(r => setTimeout(r, 2000))
-
-                // Retrieve any possible single children now that shell has fully started
-                let processes = await this.getChildProcessesInternal(pid)
-                while (pid && processes.length === 1) {
-                    if (!processes[0].pid) {
-                        break
-                    }
-                    pid = processes[0].pid
-                    processes = await this.getChildProcessesInternal(pid)
-                }
+                const rootName = await this.getProcessName(pid).catch(() => null)
+                pid = await pickTruePid(pid, rootName, p => this.getChildProcessesInternal(p), process.platform)
             } finally {
                 resolve(pid)
             }
@@ -61,8 +57,12 @@ export class ElectronPTYProxy extends PTYProxy {
         return this.id
     }
 
-    getTruePID (): Promise<number> {
-        return this.truePID
+    async getTruePID (): Promise<number> {
+        // GlanceTerm: the walk result is latched once per proxy. If that
+        // process has since died, fall back to the PTY's own process rather
+        // than reporting a dead pid's (unreadable) cwd and children forever.
+        const pid = await this.truePID
+        return isProcessAlive(pid) ? pid : this.getPID()
     }
 
     async getPID (): Promise<number> {
@@ -131,6 +131,20 @@ export class ElectronPTYProxy extends PTYProxy {
                 resolve(processes as ChildProcess[])
             })
         })
+    }
+
+    /** Process name of `pid` (no path), or null when it can't be read. */
+    async getProcessName (pid: number): Promise<string|null> {
+        if (process.platform === 'darwin') {
+            const processes = await macOSNativeProcessList.getProcessList()
+            return processes.find(x => x.pid === pid)?.name ?? null
+        }
+        if (process.platform === 'win32') {
+            return new Promise<string|null>(resolve => {
+                windowsProcessTree.getProcessTree(pid, tree => resolve(tree?.name ?? null))
+            })
+        }
+        return (await fs.readFile(`/proc/${pid}/comm`, 'utf-8')).trim() || null
     }
 
     async getWorkingDirectory (): Promise<string|null> {
