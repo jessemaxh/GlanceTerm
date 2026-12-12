@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { buildPtrQuery, cleanName, normalizeIp, parsePtrAnswer, resolvePeerName } from '../peerName'
+import { buildPtrQuery, cleanName, isOwnAnswer, normalizeIp, parsePtrAnswer, resolvePeerName } from '../peerName'
 import { DeviceStore } from '../devices'
 import * as fs from 'fs'
 import * as os from 'os'
@@ -38,6 +38,21 @@ describe('peer name lookup', () => {
         expect(parsePtrAnswer(loop, name)).toBeNull()
     })
 
+    it('accepts only the queried host\'s response echoing our ID', () => {
+        const name = '8.1.168.192.in-addr.arpa'
+        const r = response(name, 'Air.local')
+        r.writeUInt16BE(0x1234, 0)
+        expect(isOwnAnswer(r, '192.168.1.8', '192.168.1.8', 0x1234)).toBe(true)
+        expect(isOwnAnswer(r, '::ffff:192.168.1.8', '192.168.1.8', 0x1234)).toBe(true)
+        // Another LAN host answering for it (spoof), a wrong ID, a query (QR=0).
+        expect(isOwnAnswer(r, '192.168.1.66', '192.168.1.8', 0x1234)).toBe(false)
+        expect(isOwnAnswer(r, '192.168.1.8', '192.168.1.8', 0x4321)).toBe(false)
+        const q = Buffer.from(r)
+        q[2] = 0
+        expect(isOwnAnswer(q, '192.168.1.8', '192.168.1.8', 0x1234)).toBe(false)
+        expect(isOwnAnswer(Buffer.from([0x12, 0x34, 0x84]), '192.168.1.8', '192.168.1.8', 0x1234)).toBe(false)
+    })
+
     it('cleans names to a short printable first label', () => {
         expect(cleanName('MacBook-Air.local.')).toBe('MacBook-Air')
         expect(cleanName('air.tail1234.ts.net.')).toBe('air')
@@ -67,6 +82,10 @@ describe('device store: last IP + computer name', () => {
         expect(store.get(device.id)).toMatchObject({ lastIp: '100.101.1.2', peerName: null })
         // A late answer for the old IP is dropped.
         expect(store.setPeerName(device.id, '192.168.1.8', 'Air')).toBe(false)
+        // An IP change alone is not written at once (60 s throttle) …
+        expect(new DeviceStore(f).get(device.id)).toMatchObject({ lastIp: '192.168.1.8', peerName: 'Air' })
+        // … but reaches disk with the next flush.
+        store.flush()
         expect(new DeviceStore(f).get(device.id)).toMatchObject({ lastIp: '100.101.1.2', peerName: null })
         fs.rmSync(dir, { recursive: true, force: true })
     })

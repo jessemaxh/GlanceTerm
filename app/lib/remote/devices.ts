@@ -164,10 +164,12 @@ export class DeviceStore {
         }
         d.lastSeenAt = this.now()
         if (ip && d.lastIp !== ip) {
+            // In memory at once; persisted under the same 60 s throttle, so
+            // a device flapping between two IPs can't churn the file.
             d.lastIp = ip.slice(0, 64)
             d.peerName = null
-            this.save()
-        } else if (this.now() - this.lastFlush > 60_000) {
+        }
+        if (this.now() - this.lastFlush > 60_000) {
             this.save()
         }
         return !!d.lastIp && !d.peerName

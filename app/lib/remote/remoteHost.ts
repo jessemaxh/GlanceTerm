@@ -860,9 +860,16 @@ export class RemoteHost {
             this.lookUpPeerName(deviceId, ip)
         }
         if (before !== ip) {
-            this.opts.onChange?.()
+            // At most one settings refresh per device every 5 s for IP changes.
+            const now = Date.now()
+            if ((this.ipChangeNotified.get(deviceId) ?? 0) <= now - 5_000) {
+                this.ipChangeNotified.set(deviceId, now)
+                this.opts.onChange?.()
+            }
         }
     }
+
+    private ipChangeNotified = new Map<string, number>()
 
     /** At most one lookup per device+IP every 10 min (a failed mDNS query
      *  costs 1.5 s of an idle UDP socket, nothing else). */
@@ -1045,7 +1052,9 @@ export class RemoteHost {
             return
         }
         if (pathname === '/api/devices' && req.method === 'GET') {
-            this.json(res, 200, { self: device.id, devices: this.opts.devices.list() }, req)
+            // IPs and computer names are for the Mac's settings only.
+            const devices = this.opts.devices.list().map(({ lastIp: _ip, peerName: _name, ...d }) => d)
+            this.json(res, 200, { self: device.id, devices }, req)
             return
         }
         const del = /^\/api\/devices\/([0-9a-f]{1,64})$/.exec(pathname)

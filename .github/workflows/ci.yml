@@ -67,11 +67,6 @@ jobs:
         working-directory: tabby-electron
         run: yarn test
 
-      # Electron main-process logic (app/lib). app/ has no vitest of its own,
-      # so borrow tabby-terminal's (see app/vitest.config.ts).
-      - name: Test — app main process
-        run: tabby-terminal/node_modules/.bin/vitest run --root app
-
       - name: Test — ai-sidebar
         working-directory: tabby-plugin-ai-sidebar
         run: yarn test
@@ -80,8 +75,9 @@ jobs:
         working-directory: tabby-plugin-mobile-bridge
         run: yarn test
 
-      # Main-process remote-access host (app/lib/remote): unit tests plus an
-      # in-process HTTP/WebSocket integration test on 127.0.0.1.
-      - name: Test — app (remote access)
+      # Electron main-process logic (app/lib, every lib/**/__tests__): spin
+      # watchdog, remote-access host unit tests and an in-process
+      # HTTP/WebSocket integration test on 127.0.0.1.
+      - name: Test — app main process
         working-directory: app
         run: yarn test

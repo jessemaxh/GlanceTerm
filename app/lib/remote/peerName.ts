@@ -86,6 +86,29 @@ export function parsePtrAnswer (m: Buffer, name: string): string | null {
     return null
 }
 
+/** Exported for tests: a response from `peer` to our query `id`. */
+export function isOwnAnswer (msg: Buffer, from: string, peer: string, id: number): boolean {
+    return msg.length >= 12 && normalizeIp(from) === peer && (msg[2] & 0x80) !== 0 && msg.readUInt16BE(0) === id
+}
+
+/** This Mac's IPv4 address on the subnet containing `ip`, if any. */
+function localAddressFor (ip: string): string | null {
+    const toInt = (a: string) => a.split('.').reduce((n, o) => n * 256 + Number(o), 0)
+    const target = toInt(ip)
+    for (const list of Object.values(os.networkInterfaces())) {
+        for (const a of list ?? []) {
+            if (a.family !== 'IPv4' || a.internal) {
+                continue
+            }
+            const mask = toInt(a.netmask)
+            if ((toInt(a.address) & mask) >>> 0 === (target & mask) >>> 0) {
+                return a.address
+            }
+        }
+    }
+    return null
+}
+
 function mdnsReverse (ip: string, timeoutMs: number): Promise<string | null> {
     const name = `${ip.split('.').reverse().join('.')}.in-addr.arpa`
     return new Promise(resolve => {
@@ -107,14 +130,28 @@ function mdnsReverse (ip: string, timeoutMs: number): Promise<string | null> {
         }
         timer = setTimeout(() => finish(null), timeoutMs)
         sock.on('error', () => finish(null))
-        sock.on('message', msg => {
+        const id = Math.floor(Math.random() * 0xffff)
+        sock.on('message', (msg, rinfo) => {
+            // Any LAN host can send to our port: accept only the queried
+            // host's own response (QR bit set) echoing our query ID.
+            if (!isOwnAnswer(msg, rinfo.address, ip, id)) {
+                return
+            }
             const v = parsePtrAnswer(msg, name)
             if (v) {
                 finish(v)
             }
         })
         sock.bind(0, () => {
-            sock.send(buildPtrQuery(name, Math.floor(Math.random() * 0xffff)), 5353, '224.0.0.251', err => {
+            // Ask on the interface whose subnet holds the peer, not whatever
+            // the default route is (VPN / Tailscale exit node / second NIC).
+            const local = localAddressFor(ip)
+            if (local) {
+                try {
+                    sock.setMulticastInterface(local)
+                } catch { /* fall back to the default interface */ }
+            }
+            sock.send(buildPtrQuery(name, id), 5353, '224.0.0.251', err => {
                 if (err) {
                     finish(null)
                 }

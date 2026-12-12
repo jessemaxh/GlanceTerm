@@ -177,8 +177,12 @@
             if (window.GlanceTermSafety.isSuppressedInput(data)) {
                 return
             }
-            if (ctrlArmed && data.length === 1) {
-                data = ctrlOf(data)
+            if (ctrlArmed) {
+                // Ctrl applies to one typed key; any other input (IME
+                // commit, paste) just disarms it.
+                if (data.length === 1) {
+                    data = ctrlOf(data)
+                }
                 setCtrl(false)
             }
             sendInput(data)
@@ -205,9 +209,13 @@
         $('key-ctrl').classList.toggle('armed', on)
     }
 
-    /** Ctrl+<key> as a terminal sends it: a → \x01 … z → \x1a, [ → ESC. */
+    /** Ctrl+<key> as a terminal sends it: a → \x01 … z → \x1a, [ → ESC.
+     *  ASCII only (toUpperCase of e.g. 'ß' is 'SS'). */
     function ctrlOf (ch) {
-        const c = ch.toUpperCase().charCodeAt(0)
+        if (/^[a-z]$/.test(ch)) {
+            return String.fromCharCode(ch.charCodeAt(0) - 96)
+        }
+        const c = ch.charCodeAt(0)
         if (c >= 64 && c <= 95) {
             return String.fromCharCode(c - 64)
         }
@@ -237,6 +245,8 @@
         return null
     }
 
+    let stopKeyRepeat = () => {}
+
     function setupKeybar () {
         let repeatTimer = null
         const stop = () => {
@@ -245,6 +255,9 @@
                 repeatTimer = null
             }
         }
+        stopKeyRepeat = stop
+        window.addEventListener('blur', stop)
+        document.addEventListener('visibilitychange', stop)
         for (const btn of document.querySelectorAll('#keybar button')) {
             // pointerdown + preventDefault: act at once and don't take focus,
             // so the phone keyboard stays as it is.
@@ -263,8 +276,15 @@
                 sendInput(seq)
                 if (btn.hasAttribute('data-repeat')) {
                     stop()
+                    // Repeat only into the tab that was pressed, 30 s at most.
+                    const pty = current && current.pty
+                    const until = Date.now() + 30_000
                     const again = delay => {
                         repeatTimer = setTimeout(() => {
+                            if (!current || current.pty !== pty || Date.now() > until) {
+                                stop()
+                                return
+                            }
                             sendInput(keySequence(key))
                             again(70)
                         }, delay)
@@ -272,9 +292,12 @@
                     again(400)
                 }
             })
-            for (const ev of ['pointerup', 'pointercancel', 'pointerleave']) {
+            for (const ev of ['pointerup', 'pointercancel', 'pointerleave', 'lostpointercapture']) {
                 btn.addEventListener(ev, stop)
             }
+            // Some browsers still move focus on the compatibility mousedown,
+            // which would close the phone keyboard.
+            btn.addEventListener('mousedown', ev => ev.preventDefault())
             btn.addEventListener('contextmenu', ev => ev.preventDefault())
         }
         // iOS doesn't resize the layout for the on-screen keyboard; follow
@@ -282,6 +305,10 @@
         const vv = window.visualViewport
         if (vv) {
             const fit = () => {
+                // Pinch-zoom also fires resize; follow only the keyboard.
+                if (vv.scale > 1.01) {
+                    return
+                }
                 document.documentElement.style.height = `${vv.height}px`
                 window.scrollTo(0, 0)
             }
@@ -595,6 +622,8 @@
         $('pane-empty').classList.add('hidden')
         $('term-wrap').classList.remove('empty')
         if (!current || current.pty !== pty) {
+            setCtrl(false)
+            stopKeyRepeat()
             current = { pty, epoch: null, seq: null, cols: 80, rows: 24 }
             term.reset()
         }
@@ -605,6 +634,8 @@
     }
 
     function closeTab () {
+        setCtrl(false)
+        stopKeyRepeat()
         current = null
         $('main').classList.remove('viewing')
         $('pane-empty').classList.remove('hidden')
