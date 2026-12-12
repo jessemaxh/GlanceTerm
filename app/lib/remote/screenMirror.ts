@@ -50,6 +50,11 @@ export class StreamRing {
         return this.events.filter(e => e.seq > seq)
     }
 
+    /** Whatever the ring still holds after `seq` (possibly with a gap). */
+    eventsAfter (seq: number): StreamEvent[] {
+        return this.events.filter(e => e.seq > seq)
+    }
+
     private add (ev: StreamEvent, size: number): void {
         this.events.push(ev)
         this.bytes += size
@@ -71,7 +76,8 @@ export interface Snapshot {
 export interface MirrorOptions {
     scrollback?: number
     ringBytes?: number
-    /** Created for a PTY that already had output: empty until `seed`. */
+    /** Created for a PTY that already had output: the headless terminal
+     *  stays untouched until `seed` (events only go into the ring). */
     cold?: boolean
 }
 
@@ -81,25 +87,50 @@ export interface MirrorOptions {
  * serialized snapshot and then the live stream.
  *
  * `epoch` is random per mirror: a client resuming with a seq from a previous
- * mirror (host restart, feature toggled) always gets a snapshot.
+ * mirror (host restart, mirrors torn down after the last viewer left) always
+ * gets a snapshot.
  *
  * Ordering: xterm parses writes asynchronously but in order, invoking each
  * write's callback right after that chunk is parsed. Resizes and snapshot
  * reads are therefore queued behind pending writes via `write('', cb)` so the
  * headless state at a snapshot matches exactly the events up to its seq.
+ *
+ * Cold mirrors (seeding): a mirror created for a PTY that already had output
+ * starts empty. `markSeed()` records the ring position at the moment the
+ * renderer is asked for its serialized screen; `seed(data)` then builds the
+ * headless screen as that serialization followed by every event recorded
+ * after the mark. The renderer's screen covers exactly the bytes before the
+ * mark (see RemoteHost.requestSeed for why), so nothing is lost or doubled.
+ * No client is ever live on a cold mirror (RemoteHost.open waits for
+ * `seeded`), so the seed needs no stream event of its own.
  */
 export class PtyMirror {
     readonly epoch = crypto.randomBytes(6).toString('hex')
     readonly ring: StreamRing
+    /** Resolves once the mirror is warm (seeded, or disposed). */
+    readonly seeded: Promise<void>
     private term: Terminal
     private serializer = new SerializeAddon()
     private disposed = false
+    private resolveSeeded!: () => void
+    /** Ring seq / size when the current seed was requested. */
+    private seedFrom = 0
+    private seedCols: number
+    private seedRows: number
     /** True until seeded — see MirrorOptions.cold. */
     cold: boolean
 
     constructor (public cols: number, public rows: number, opts: MirrorOptions = {}) {
         this.ring = new StreamRing(opts.ringBytes)
         this.cold = !!opts.cold
+        this.seedCols = cols
+        this.seedRows = rows
+        this.seeded = new Promise(resolve => {
+            this.resolveSeeded = resolve
+        })
+        if (!this.cold) {
+            this.resolveSeeded()
+        }
         this.term = new Terminal({
             cols,
             rows,
@@ -114,7 +145,7 @@ export class PtyMirror {
     }
 
     feed (data: string): StreamEvent {
-        if (!this.disposed) {
+        if (!this.disposed && !this.cold) {
             this.term.write(data)
         }
         return this.ring.pushData(data)
@@ -127,14 +158,18 @@ export class PtyMirror {
         }
         this.cols = cols
         this.rows = rows
-        if (!this.disposed) {
-            this.term.write('', () => {
-                if (!this.disposed) {
-                    this.term.resize(cols, rows)
-                }
-            })
+        if (!this.disposed && !this.cold) {
+            this.queueResize(cols, rows)
         }
         return this.ring.pushResize(cols, rows)
+    }
+
+    private queueResize (cols: number, rows: number): void {
+        this.term.write('', () => {
+            if (!this.disposed) {
+                this.term.resize(cols, rows)
+            }
+        })
     }
 
     snapshot (): Promise<Snapshot> {
@@ -156,26 +191,44 @@ export class PtyMirror {
         })
     }
 
+    /** The renderer is being asked for its screen right now: a seed answers
+     *  for the stream up to here. Re-marking (a newer request) moves it. */
+    markSeed (): void {
+        if (this.cold) {
+            this.seedFrom = this.ring.lastSeq
+            this.seedCols = this.cols
+            this.seedRows = this.rows
+        }
+    }
+
     /**
-     * Seed a cold mirror with a serialized screen from the Mac's renderer
-     * (which has the PTY's full history). Replaces whatever the mirror built
-     * since it was created — the renderer's buffer already contains those
-     * bytes. Bumps the seq with a full-redraw event so a client that resumes
-     * across the seed is sent a fresh snapshot instead (its ring gap).
+     * Warm a cold mirror: the renderer's serialized screen (taken at the
+     * last `markSeed`), then every event recorded since. `''` = no seed
+     * (renderer never answered): just the events since the mark. If the ring
+     * already evicted part of that window (huge output while seeding), what
+     * it still holds is replayed — a gap a full-screen redraw heals. Returns
+     * false for a warm or disposed mirror.
      */
-    seed (data: string): StreamEvent | null {
+    seed (data: string): boolean {
         if (!this.cold || this.disposed) {
-            return null
+            return false
         }
         this.cold = false
-        this.term.write('', () => {
-            if (!this.disposed) {
-                this.term.reset()
+        if (this.term.cols !== this.seedCols || this.term.rows !== this.seedRows) {
+            this.term.resize(this.seedCols, this.seedRows)
+        }
+        if (data) {
+            this.term.write(data)
+        }
+        for (const ev of this.ring.eventsAfter(this.seedFrom)) {
+            if (ev.kind === 'data') {
+                this.term.write(ev.data)
+            } else {
+                this.queueResize(ev.cols, ev.rows)
             }
-        })
-        this.term.write(data)
-        // Anyone live gets the same bytes: a full clear + the seed.
-        return this.ring.pushData('\x1b[H\x1b[2J\x1b[3J' + data)
+        }
+        this.resolveSeeded()
+        return true
     }
 
     /** Events after (epoch, seq), or null → client needs a snapshot. */
@@ -191,6 +244,7 @@ export class PtyMirror {
             return
         }
         this.disposed = true
+        this.resolveSeeded()
         this.term.dispose()
     }
 }

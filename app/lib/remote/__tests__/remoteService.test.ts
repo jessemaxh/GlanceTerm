@@ -111,6 +111,15 @@ async function login (s: RemoteService, bindHost = '127.0.0.1', ip = LAN.address
     return r.body.token
 }
 
+async function openWs (s: RemoteService, token: string): Promise<WebSocket> {
+    const port = s.hostForTests!.port
+    const ws = new WebSocket(`wss://127.0.0.1:${port}/ws`, ['glanceterm.v1', `auth.${token}`], { headers: { Origin: `https://127.0.0.1:${port}` }, ...caOpts(s, LAN.address) } as any)
+    await new Promise((resolve, reject) => { ws.once('open', resolve); ws.once('error', reject) })
+    return ws
+}
+
+const flush = () => new Promise(r => setTimeout(r, 20))
+
 function listening (s: RemoteService): string[] {
     return s.hostForTests!.listening().map(l => l.address).sort()
 }
@@ -234,28 +243,47 @@ describe('HTTPS on every listener with the local CA', () => {
     })
 })
 
-describe('M5: mirroring only while a device is logged in', () => {
-    it('no observer with nobody logged in; login turns it on (and asks for seeds); revoking the last device turns it off', async () => {
+describe('M5: observer while a device is logged in, mirrors while a browser is connected', () => {
+    it('no observer with nobody logged in; login installs it but mirrors nothing; a connection mirrors (and asks for seeds); revoking the last device turns it all off', async () => {
         const s = await start([LAN.key])
         expect(s.status().mirroring).toBe(false)
         expect(ptys.observer).toBeNull()
-        await login(s)
+        const token = await login(s)
+        expect(ptys.observer).not.toBeNull()
+        // Logged in, nobody connected: output is not parsed anywhere.
+        ptys.observer!.onPtyData('old', Buffer.from('unseen'))
+        expect(s.status().mirroring).toBe(false)
+        expect(s.hostForTests!.hasMirror('old')).toBe(false)
+        await flush()
+        expect(events.some(e => e[0] === 'remote:request-seed')).toBe(false)
+
+        await openWs(s, token)
+        await flush()
         expect(s.status().mirroring).toBe(true)
         expect(s.hostForTests!.hasMirror('old')).toBe(true)
-        expect(events.some(e => e[0] === 'remote:request-seed')).toBe(true)
-        s.seed([{ ptyId: 'old', data: 'HISTORY' }])
-        expect((await (s.hostForTests as any).mirrors.get('old').snapshot()).data).toContain('HISTORY')
+        const seedReq = events.find(e => e[0] === 'remote:request-seed')!
+        expect(typeof seedReq[1]).toBe('number')
+        ptys.observer!.onPtyData('old', Buffer.from(' +after'))
+        s.seed([{ ptyId: 'old', data: 'HISTORY' }], (seedReq[1] as number) - 1) // stale → ignored
+        expect((s.hostForTests as any).mirrors.get('old').cold).toBe(true)
+        s.seed([{ ptyId: 'old', data: 'HISTORY' }], seedReq[1])
+        expect((await (s.hostForTests as any).mirrors.get('old').snapshot()).data).toContain('HISTORY +after')
         s.revoke(devices!.list()[0].id)
         expect(s.status().mirroring).toBe(false)
+        expect(s.hostForTests!.hasMirror('old')).toBe(false)
         expect(ptys.observer).toBeNull()
     })
 })
 
 describe('M4: losing every network keeps the host and its mirrors', () => {
-    it('listeners close, mirrors survive, serving resumes', async () => {
+    it('listeners close, mirrors survive (within the grace period), serving resumes', async () => {
         const s = await start([LAN.key])
-        await login(s)
+        const token = await login(s)
+        await openWs(s, token)
+        await flush()
         const host = s.hostForTests!
+        const seedId = events.find(e => e[0] === 'remote:request-seed')![1]
+        s.seed([{ ptyId: 'old', data: '' }], seedId)
         ptys.observer!.onPtyData('old', Buffer.from('before sleep'))
         candidates = []
         await s.recheckNow()

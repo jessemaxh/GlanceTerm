@@ -657,9 +657,20 @@ export class XTermFrontend extends Frontend {
     }
 
     /** Full serialized screen (incl. alt buffer + modes), used to seed the
-     *  remote-access mirror of a PTY that predates mirroring. */
-    serializeForRemote (): string {
-        return this.serializeAddon.serialize({ scrollback: 1000 })
+     *  remote-access mirror of a PTY that predates mirroring. Taken once
+     *  every chunk already handed to xterm is parsed (the empty write's
+     *  callback runs right after them, before any later chunk), so it covers
+     *  exactly the output received before this call. */
+    serializeForRemote (): Promise<string> {
+        return new Promise(resolve => {
+            this.xterm.write('', () => {
+                let data = ''
+                try {
+                    data = this.serializeAddon.serialize({ scrollback: 1000 })
+                } catch { /* disposed meanwhile */ }
+                resolve(data)
+            })
+        })
     }
 
     saveState (): any {

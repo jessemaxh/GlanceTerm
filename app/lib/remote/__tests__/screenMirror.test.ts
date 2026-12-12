@@ -98,21 +98,65 @@ describe('PtyMirror', () => {
 
     it('M4/M5: a cold mirror is seeded with the renderer screen once; a warm one ignores seeds', async () => {
         const cold = new PtyMirror(40, 5, { cold: true })
-        cold.feed('partial-tail')
-        const ev = cold.seed('FULL HISTORY\r\nprompt$ ')
-        expect(ev?.kind).toBe('data')
+        let warmed = false
+        void cold.seeded.then(() => { warmed = true })
+        // Output after the seed request: not in the renderer's screen.
+        cold.feed('+tail')
+        await Promise.resolve()
+        expect(warmed).toBe(false)
+        expect(cold.seed('FULL HISTORY\r\nprompt$ ')).toBe(true)
+        await cold.seeded
+        expect(warmed).toBe(true)
         const snap = await cold.snapshot()
+        expect(snap.seq).toBe(1)
         expect(snap.data).toContain('FULL HISTORY')
-        expect(snap.data).not.toContain('partial-tail')
-        expect(cold.seed('again')).toBeNull()
-        cold.feed('more')
-        expect((await cold.snapshot()).data).toContain('prompt$ more')
+        expect(snap.data).toContain('prompt$ +tail')
+        expect(cold.seed('again')).toBe(false)
+        cold.feed(' more')
+        expect((await cold.snapshot()).data).toContain('prompt$ +tail more')
         cold.dispose()
 
         const warm = new PtyMirror(40, 5)
         warm.feed('live')
-        expect(warm.seed('x')).toBeNull()
+        expect(warm.seed('x')).toBe(false)
         expect((await warm.snapshot()).data).toContain('live')
         warm.dispose()
+    })
+
+    it('seeding: a re-request moves the cut — nothing lost, nothing doubled', async () => {
+        const m = new PtyMirror(40, 5, { cold: true })
+        m.feed('A')
+        // A newer request: the renderer's answer now covers 'A' too.
+        m.markSeed()
+        m.feed('B')
+        m.seed('screen:A')
+        const data = (await m.snapshot()).data
+        expect(data).toContain('screen:AB')
+        expect(data).not.toContain('AA')
+        m.dispose()
+    })
+
+    it('seeding replays resizes in order and starts from the size at the cut', async () => {
+        const m = new PtyMirror(20, 5, { cold: true })
+        m.feed('x')
+        m.resize(30, 6)
+        m.feed('y')
+        m.seed('S')
+        const snap = await m.snapshot()
+        expect(snap).toMatchObject({ cols: 30, rows: 6, seq: 3 })
+        expect(snap.data).toContain('Sxy')
+        m.dispose()
+    })
+
+    it('no seed (timeout): only the events since the cut; a disposed mirror resolves `seeded`', async () => {
+        const m = new PtyMirror(20, 5, { cold: true })
+        m.feed('tail')
+        m.seed('')
+        expect((await m.snapshot()).data).toContain('tail')
+        m.dispose()
+        const d = new PtyMirror(20, 5, { cold: true })
+        d.dispose()
+        await d.seeded
+        expect(d.seed('x')).toBe(false)
     })
 })

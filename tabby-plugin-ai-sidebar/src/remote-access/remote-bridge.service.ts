@@ -103,11 +103,14 @@ export class RemoteBridgeService implements OnDestroy {
         this.ipc.on('remote:close-tab', (_e: unknown, req: { reqId: number, pty: string, confirmed: boolean, device: string }) => {
             this.zone.run(() => void this.closeTabForRemote(req))
         })
-        this.ipc.on('remote:request-seed', () => {
-            const seeds = collectSeeds(this.innerTabs())
-            if (seeds.length) {
-                this.ipc.send('remote:seed', seeds)
-            }
+        // Sent when the first browser connects; `seedId` is echoed so main
+        // can drop a late answer to an older request.
+        this.ipc.on('remote:request-seed', (_e: unknown, seedId: number) => {
+            void collectSeeds(this.innerTabs()).then(seeds => {
+                if (seeds.length) {
+                    this.ipc?.send('remote:seed', seeds, seedId)
+                }
+            }).catch(() => undefined)
         })
         void firstValueFrom(this.config.ready$).then(() => {
             this.sync()

@@ -73,7 +73,7 @@ export function toRemoteTabs (
 
 interface RemoteCapableFrontend {
     setGridCap?: (cap: { cols: number, rows: number } | null) => void
-    serializeForRemote?: () => string
+    serializeForRemote?: () => string | Promise<string>
 }
 
 function frontendOf (innerTab: unknown): RemoteCapableFrontend | null {
@@ -108,12 +108,18 @@ export function applyGridCap (
     return n
 }
 
-/** Serialized screens of every local tab, to seed main's mirrors. */
-export function collectSeeds (
+/**
+ * Serialized screens of every local tab, to seed main's mirrors. Every
+ * frontend is asked synchronously, in this call, so each screen covers
+ * exactly the output that reached this window before main's seed request
+ * (see app/lib/remote/remoteHost.ts requestSeed).
+ */
+export async function collectSeeds (
     innerTabs: unknown[],
     getPtyId: (innerTab: unknown) => string | null = ptyIdOf,
-): { ptyId: string, data: string }[] {
-    const out: { ptyId: string, data: string }[] = []
+    timeoutMs = 2000,
+): Promise<{ ptyId: string, data: string }[]> {
+    const pending: Promise<{ ptyId: string, data: string } | null>[] = []
     for (const t of innerTabs) {
         const ptyId = getPtyId(t)
         const f = frontendOf(t)
@@ -121,10 +127,19 @@ export function collectSeeds (
             continue
         }
         try {
-            out.push({ ptyId, data: f.serializeForRemote() })
+            // A frontend that never answers (disposed xterm) must not hold
+            // back the other tabs' seeds.
+            const screen = Promise.race([
+                Promise.resolve(f.serializeForRemote()),
+                new Promise<null>(resolve => setTimeout(() => resolve(null), timeoutMs)),
+            ])
+            pending.push(screen.then(
+                data => typeof data === 'string' ? { ptyId, data } : null,
+                () => null,
+            ))
         } catch { /* frontend not attached yet */ }
     }
-    return out
+    return (await Promise.all(pending)).filter((s): s is { ptyId: string, data: string } => !!s)
 }
 
 // Terminal-generated replies that reach the frontend's input stream but are

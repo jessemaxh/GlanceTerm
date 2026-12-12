@@ -66,7 +66,28 @@ export interface RemoteHostOptions {
     tabActions?: TabActions
     /** Override the runaway guard (tests). */
     tabGuard?: TabCreationGuard
+    /** Ask the Mac's renderers for their serialized screens (cold mirrors);
+     *  they answer through `seedPty(…, seedId)`. */
+    requestSeed?: (seedId: number) => void
+    /** A cold mirror nobody seeded by then is served without history. */
+    seedTimeoutMs?: number
+    /** How long mirrors outlive the last connected client (see
+     *  MIRROR_GRACE_MS). */
+    mirrorGraceMs?: number
 }
+
+/**
+ * Mirrors (headless xterm per PTY) exist only while a client is connected:
+ * with remote access on but nobody connected, PTY output costs nothing
+ * beyond a map lookup. After the last client leaves they are kept this long
+ * so a reconnect after a network blip, a tab switch on the phone or a short
+ * sleep resumes from its seq instead of re-seeding; a sleeping laptop is
+ * noticed by the 20 s ping (≤ 40 s), so 60 s covers that too.
+ */
+export const MIRROR_GRACE_MS = 60_000
+/** Renderers answer a seed request within milliseconds; this only bounds
+ *  how long a browser waits when a window can't answer at all. */
+export const SEED_TIMEOUT_MS = 3_000
 
 /** Request path without query/fragment, parsed without `new URL` (which
  *  throws on inputs like `//%`). Non-origin-form targets → ''. */
@@ -166,6 +187,14 @@ export class RemoteHost {
     private running = false
     private perIpSockets = new Map<string, number>()
     private tabGuard: TabCreationGuard
+    /** Actual size of every known PTY (mirrors are created from it). */
+    private ptySizes = new Map<string, { cols: number, rows: number }>()
+    /** True while mirrors run (a client is connected, or within the grace). */
+    private mirrorsOn = false
+    /** Current seed request; replies to an older one are ignored. */
+    private seedId = 0
+    private seedTimer: ReturnType<typeof setTimeout> | null = null
+    private idleTimer: ReturnType<typeof setTimeout> | null = null
 
     constructor (private opts: RemoteHostOptions) {
         this.limiter = opts.limiter ?? new FailureLimiter()
@@ -496,26 +525,126 @@ export class RemoteHost {
     // ─── PTY side (called by PTYManager) ─────────────────────────────────
 
     /**
-     * A PTY exists with this actual size. Creates its mirror. `cold` = the
-     * PTY already had output before mirroring started, so the mirror is
-     * empty until the renderer seeds it with its own screen (`seedPty`).
+     * A PTY exists with this actual size. While mirrors run it gets one at
+     * once: warm for a PTY just spawned, or `cold` = it already had output,
+     * so the mirror is seeded from the renderer's screen (`seedPty`).
      */
     trackPty (id: string, cols: number, rows: number, cold = false): void {
-        if (!this.mirrors.has(id)) {
-            this.mirrors.set(id, new PtyMirror(cols, rows, { ...this.opts.mirror, cold }))
+        if (!this.ptySizes.has(id)) {
+            this.ptySizes.set(id, { cols, rows })
         }
         this.arbiter.track(id, cols, rows)
+        if (this.mirrorsOn && !this.mirrors.has(id)) {
+            this.addMirror(id, cold)
+            if (cold) {
+                this.requestSeed()
+            }
+        }
     }
 
-    /** Replace a cold mirror's screen with the Mac renderer's serialized
-     *  buffer. No-op for a mirror that was there from the PTY's start. */
-    seedPty (id: string, data: string): boolean {
-        const m = this.mirrors.get(id)
-        const ev = m && typeof data === 'string' ? m.seed(data) : null
-        if (ev) {
-            this.fanOut(id, ev)
+    private addMirror (id: string, cold: boolean): PtyMirror {
+        const size = this.ptySizes.get(id) ?? { cols: 80, rows: 24 }
+        const m = new PtyMirror(size.cols, size.rows, { ...this.opts.mirror, cold })
+        this.mirrors.set(id, m)
+        return m
+    }
+
+    /** True while mirrors run (connected client or grace period). */
+    get mirrorsActive (): boolean {
+        return this.mirrorsOn
+    }
+
+    /** First client connected: mirror every known PTY, seeded from the
+     *  renderers (all cold — they had output we never saw). */
+    private startMirrors (): void {
+        if (this.mirrorsOn) {
+            return
         }
-        return !!ev
+        this.mirrorsOn = true
+        for (const id of this.ptySizes.keys()) {
+            if (!this.mirrors.has(id)) {
+                this.addMirror(id, true)
+            }
+        }
+        this.requestSeed()
+        this.opts.onChange?.()
+    }
+
+    /**
+     * Ask the renderers for the screens of every cold mirror.
+     *
+     * Race-free seeding: each cold mirror marks its ring position NOW, and
+     * the request goes out on `setImmediate`. PTYManager hands a chunk to
+     * the mirror and sends it to the renderer on a later `setImmediate`, and
+     * immediates run in order, so every chunk before the mark reaches the
+     * renderer before the request, every chunk after it reaches it after.
+     * The renderer serializes once the chunks it already received are
+     * parsed; the mirror replays its ring after the mark on top of that.
+     * A newer request re-marks and supersedes replies to older ones.
+     */
+    private requestSeed (): void {
+        const id = ++this.seedId
+        for (const m of this.mirrors.values()) {
+            m.markSeed()
+        }
+        setImmediate(() => {
+            if (id === this.seedId && this.mirrorsOn) {
+                try {
+                    this.opts.requestSeed?.(id)
+                } catch { /* the timeout below still warms the mirrors */ }
+            }
+        })
+        if (this.seedTimer) {
+            clearTimeout(this.seedTimer)
+        }
+        this.seedTimer = setTimeout(() => {
+            this.seedTimer = null
+            for (const m of this.mirrors.values()) {
+                m.seed('')
+            }
+        }, this.opts.seedTimeoutMs ?? SEED_TIMEOUT_MS)
+    }
+
+    /** Dispose every mirror (output stops being parsed); PTY sizes and the
+     *  arbiter are untouched. A client that comes back later gets a fresh
+     *  snapshot: new mirrors have a new epoch. */
+    private stopMirrors (): void {
+        this.clearMirrorTimers()
+        this.seedId++
+        const was = this.mirrorsOn
+        this.mirrorsOn = false
+        for (const m of this.mirrors.values()) {
+            m.dispose()
+        }
+        this.mirrors.clear()
+        if (was) {
+            this.opts.onChange?.()
+        }
+    }
+
+    private clearMirrorTimers (): void {
+        if (this.seedTimer) {
+            clearTimeout(this.seedTimer)
+            this.seedTimer = null
+        }
+        if (this.idleTimer) {
+            clearTimeout(this.idleTimer)
+            this.idleTimer = null
+        }
+    }
+
+    /** Seed a cold mirror with the Mac renderer's serialized buffer, if it
+     *  answers the current request. No-op for a warm mirror. */
+    seedPty (id: string, data: string, seedId: number): boolean {
+        if (seedId !== this.seedId || typeof data !== 'string') {
+            return false
+        }
+        return this.mirrors.get(id)?.seed(data) ?? false
+    }
+
+    /** Current seed request id (tests). */
+    get currentSeedId (): number {
+        return this.seedId
     }
 
     hasMirror (id: string): boolean {
@@ -535,13 +664,14 @@ export class RemoteHost {
         }
         // Every PTY back to the mini's own size.
         this.arbiter.releaseAll()
-        for (const m of this.mirrors.values()) {
-            m.dispose()
-        }
-        this.mirrors.clear()
+        this.ptySizes.clear()
+        this.stopMirrors()
     }
 
     onPtyData (id: string, data: Buffer | string): void {
+        if (!this.mirrors.size) {
+            return
+        }
         const m = this.mirrors.get(id)
         if (!m) {
             return
@@ -552,6 +682,7 @@ export class RemoteHost {
 
     onPtyExit (id: string): void {
         this.arbiter.remove(id)
+        this.ptySizes.delete(id)
         const m = this.mirrors.get(id)
         if (m) {
             m.dispose()
@@ -569,10 +700,13 @@ export class RemoteHost {
 
     /** The mini's renderer resized its view of this PTY. */
     reportMiniSize (id: string, cols: number, rows: number): void {
-        if (!this.mirrors.has(id)) {
-            this.mirrors.set(id, new PtyMirror(cols, rows, this.opts.mirror))
-        }
+        const known = this.ptySizes.has(id)
         this.arbiter.setMini(id, cols, rows)
+        if (!known && this.mirrorsOn && !this.mirrors.has(id)) {
+            // A PTY we never saw spawn: it may have output already.
+            this.addMirror(id, true)
+            this.requestSeed()
+        }
     }
 
     /** Local keyboard input / paste on the Mac into this PTY's tab. */
@@ -586,6 +720,7 @@ export class RemoteHost {
     }
 
     private applySize (id: string, cols: number, rows: number): void {
+        this.ptySizes.set(id, { cols, rows })
         try {
             this.opts.backend.resize(id, cols, rows)
         } catch { /* PTY exiting — the size no longer matters */ }
@@ -944,6 +1079,11 @@ export class RemoteHost {
         }
         this.clients.set(client.id, client)
         this.opts.devices.touch(device.id)
+        if (this.idleTimer) {
+            clearTimeout(this.idleTimer)
+            this.idleTimer = null
+        }
+        this.startMirrors()
         ws.on('pong', () => {
             client.alive = true
         })
@@ -979,6 +1119,14 @@ export class RemoteHost {
             return
         }
         this.arbiter.removeViewer(c.id)
+        if (!this.clients.size && this.mirrorsOn && !this.idleTimer) {
+            this.idleTimer = setTimeout(() => {
+                this.idleTimer = null
+                if (!this.clients.size) {
+                    this.stopMirrors()
+                }
+            }, this.opts.mirrorGraceMs ?? MIRROR_GRACE_MS)
+        }
         this.opts.onChange?.()
     }
 
@@ -1115,6 +1263,13 @@ export class RemoteHost {
         }
         c.pty = id
         this.arbiter.setViewer(id, c.id, Number(msg.cols), Number(msg.rows), c.visible)
+        if (mirror.cold) {
+            // Never serve (or resume against) a mirror without its history.
+            await mirror.seeded
+            if (c.openGen !== gen || !this.clients.has(c.id) || this.mirrors.get(id) !== mirror) {
+                return
+            }
+        }
 
         const missed = mirror.resume(msg.epoch, msg.seq)
         if (missed) {

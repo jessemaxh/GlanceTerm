@@ -48,7 +48,8 @@ export interface RemoteStatus {
     tlsNames: string[]
     tlsValidTo: number | null
     tlsProblem: string | null
-    /** True while PTY output is being mirrored (≥ 1 logged-in device). */
+    /** True while PTY output is being mirrored (a browser is connected, or
+     *  just left — see remoteHost.MIRROR_GRACE_MS). */
     mirroring: boolean
     devices: PublicDevice[]
     connected: ConnectedClient[]
@@ -125,8 +126,10 @@ function describeBindError (address: string, port: number, e: any): string {
  *     re-issued when that set changes or nears expiry, the CA stays. The
  *     Tailscale listener uses the tailnet certificate instead, if present.
  *   - Lifetimes: the host lives while the setting is on; address changes
- *     only open/close listeners (M4). Mirrors + resize arbitration run only
- *     while at least one device is logged in (M5).
+ *     only open/close listeners (M4). The PTY observer + resize
+ *     arbitration run while at least one device is logged in (M5); the
+ *     headless mirrors only while a browser is actually connected (plus a
+ *     grace period, see remoteHost.MIRROR_GRACE_MS).
  */
 export class RemoteService {
     private config: RemoteConfig = sanitizeConfig({})
@@ -146,7 +149,8 @@ export class RemoteService {
     private limiter = new FailureLimiter()
     private gate: LoginGate | null = null
     private statusTimer: ReturnType<typeof setTimeout> | null = null
-    private mirroring = false
+    /** PTY observer installed (≥ 1 logged-in device). */
+    private observing = false
     private busy: Promise<void> = Promise.resolve()
     private caNotice: string | null = null
     private pendingActions = new Map<number, { resolve: (r: any) => void, timer: ReturnType<typeof setTimeout> }>()
@@ -355,13 +359,14 @@ export class RemoteService {
         this.host?.removeTabSource(source)
     }
 
-    seed (items: unknown): void {
-        if (!Array.isArray(items) || !this.host) {
+    /** A renderer's answer to `remote:request-seed` (`seedId` echoed). */
+    seed (items: unknown, seedId: unknown): void {
+        if (!Array.isArray(items) || !this.host || typeof seedId !== 'number') {
             return
         }
         for (const it of items) {
             if (typeof it?.ptyId === 'string' && typeof it.data === 'string' && it.data.length < 8 * 1024 * 1024) {
-                this.host.seedPty(it.ptyId, it.data)
+                this.host.seedPty(it.ptyId, it.data, seedId)
             }
         }
     }
@@ -500,6 +505,8 @@ export class RemoteService {
                 this.changed()
             },
             onEffectiveSize: (id, size) => this.deps.broadcast('remote:grid-cap', id, size),
+            // Renderers answer with `remote:seed` (their serialized screens).
+            requestSeed: seedId => this.deps.broadcast('remote:request-seed', seedId),
             tabActions: this.tabActions(),
         })
         this.setState('starting', '')
@@ -580,17 +587,18 @@ export class RemoteService {
         this.changed()
     }
 
-    /** Mirror PTYs iff at least one device is logged in (see class doc). */
+    /** Observe PTYs iff at least one device is logged in (see class doc).
+     *  The host creates mirrors only once a browser connects. */
     private updateMirroring (): void {
         const host = this.host
         const want = !!host && this.deps.devices().active().length > 0
-        if (want === this.mirroring || !host) {
+        if (want === this.observing || !host) {
             if (!host) {
-                this.mirroring = false
+                this.observing = false
             }
             return
         }
-        this.mirroring = want
+        this.observing = want
         if (want) {
             for (const p of this.deps.ptys.list()) {
                 host.trackPty(p.id, p.cols, p.rows, true)
@@ -601,8 +609,6 @@ export class RemoteService {
                 onPtyExit: id => host.onPtyExit(id),
                 reportMiniSize: (id, cols, rows) => host.reportMiniSize(id, cols, rows),
             })
-            // Renderers answer with `remote:seed` (their serialized screens).
-            this.deps.broadcast('remote:request-seed')
         } else {
             // Observer off FIRST: from here on renderer resizes go straight
             // to the PTY; stopMirroring() then restores every PTY's size.
@@ -614,7 +620,7 @@ export class RemoteService {
     private async stopHost (): Promise<void> {
         this.clearTimer()
         this.deps.ptys.setObserver(null)
-        this.mirroring = false
+        this.observing = false
         const host = this.host
         this.host = null
         this.served = []
@@ -682,7 +688,7 @@ export class RemoteService {
             tlsNames: this.tailnetTls?.names ?? [],
             tlsValidTo: this.tailnetTls?.validTo ?? null,
             tlsProblem: this.tlsProblem,
-            mirroring: this.mirroring,
+            mirroring: !!host?.mirrorsActive,
             devices: this.deps.devices().list(),
             connected: host?.connectedClients() ?? [],
         }

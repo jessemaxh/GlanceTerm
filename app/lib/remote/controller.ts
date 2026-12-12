@@ -73,9 +73,9 @@ export class RemoteController {
                 svc.localInput(ptyId)
             } catch { /* activity hint only */ }
         })
-        ipcMain.on('remote:seed', (_e, items) => {
+        ipcMain.on('remote:seed', (_e, items, seedId) => {
             try {
-                svc.seed(items)
+                svc.seed(items, seedId)
             } catch { /* a bad seed must not throw out of IPC */ }
         })
         ipcMain.handle('remote:status', () => svc.statusFresh())

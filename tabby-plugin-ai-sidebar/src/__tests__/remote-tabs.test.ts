@@ -68,11 +68,22 @@ describe('applyGridCap (M3)', () => {
 })
 
 describe('collectSeeds (M4/M5)', () => {
-    it('serializes every local tab with a frontend', () => {
+    it('serializes every local tab with a frontend', async () => {
         const a = { session: { getID: () => 'p1' }, frontend: { serializeForRemote: () => 'screen-1' } }
         const b = { session: { getID: () => 'p2' }, frontend: { serializeForRemote: () => { throw new Error('x') } } }
         const ssh = { frontend: { serializeForRemote: () => 'nope' } }
-        expect(collectSeeds([a, b, ssh])).toEqual([{ ptyId: 'p1', data: 'screen-1' }])
+        const c = { session: { getID: () => 'p3' }, frontend: { serializeForRemote: () => Promise.resolve('screen-3') } }
+        const d = { session: { getID: () => 'p4' }, frontend: { serializeForRemote: () => Promise.reject(new Error('gone')) } }
+        expect(await collectSeeds([a, b, ssh, c, d])).toEqual([{ ptyId: 'p1', data: 'screen-1' }, { ptyId: 'p3', data: 'screen-3' }])
+    })
+
+    it('asks every frontend synchronously (one consistent cut across tabs)', () => {
+        const asked: string[] = []
+        const tab = (id: string) => ({ session: { getID: () => id }, frontend: { serializeForRemote: () => { asked.push(id); return new Promise<string>(() => undefined) } } })
+        const all = collectSeeds([tab('p1'), tab('p2')], undefined, 10)
+        expect(asked).toEqual(['p1', 'p2'])
+        // Frontends that never answer are skipped after the timeout.
+        return expect(all).resolves.toEqual([])
     })
 })
 

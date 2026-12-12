@@ -7,7 +7,7 @@ import * as path from 'path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { WebSocket } from 'ws'
 
-import { RemoteHost, PtyBackend, LOGIN_FAILED, MAX_PER_IP, requestPath } from '../remoteHost'
+import { RemoteHost, RemoteHostOptions, PtyBackend, LOGIN_FAILED, MAX_PER_IP, requestPath } from '../remoteHost'
 import * as net from 'net'
 import { DeviceStore, FailureLimiter } from '../devices'
 import { CredentialStore, LoginGate, LoginGateOptions } from '../credentials'
@@ -38,6 +38,8 @@ interface Ctx {
     base: string
     origin: string
     dir: string
+    /** Seed request ids the host sent (`requestSeed`). */
+    seedRequests: number[]
 }
 
 // eslint-disable-next-line @typescript-eslint/init-declarations
@@ -52,11 +54,12 @@ async function makeGate (dir: string, opts: LoginGateOptions = { baseDelayMs: 0 
     return new LoginGate(creds, opts)
 }
 
-async function makeHost (limiter?: FailureLimiter, gateOpts?: LoginGateOptions): Promise<Ctx> {
+async function makeHost (limiter?: FailureLimiter, gateOpts?: LoginGateOptions, extra: Partial<RemoteHostOptions> = {}): Promise<Ctx> {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gt-remote-host-'))
     const backend = new FakeBackend()
     const devices = new DeviceStore(path.join(dir, 'remote-devices.json'))
     const gate = await makeGate(dir, gateOpts)
+    const seedRequests: number[] = []
     const host = new RemoteHost({
         backend,
         devices,
@@ -67,10 +70,14 @@ async function makeHost (limiter?: FailureLimiter, gateOpts?: LoginGateOptions):
         port: 0,
         allowLoopback: true,
         hostName: 'mini',
+        requestSeed: id => seedRequests.push(id),
+        // No renderer here: cold mirrors go warm (without history) quickly.
+        seedTimeoutMs: 20,
+        ...extra,
     })
     await host.start()
     const base = `http://127.0.0.1:${host.port}`
-    return { host, backend, devices, gate, base, origin: base, dir }
+    return { host, backend, devices, gate, base, origin: base, dir, seedRequests }
 }
 
 function request (method: string, url: string, opts: { headers?: Record<string, string>, body?: unknown } = {}): Promise<{ status: number, body: any, headers: http.IncomingHttpHeaders }> {
@@ -287,17 +294,22 @@ describe('streaming', () => {
     it('snapshot then live stream; input reaches the PTY', async () => {
         ctx.backend.live.add('p1')
         ctx.host.trackPty('p1', 100, 30)
-        ctx.host.onPtyData('p1', Buffer.from('earlier output\r\n'))
         const token = await pair(ctx)
         const c = await viewer(token)
+        // A PTY spawned while a client is connected is mirrored from byte 0.
+        ctx.backend.live.add('p2')
+        ctx.host.trackPty('p2', 100, 30)
+        ctx.host.onPtyData('p2', Buffer.from('earlier output\r\n'))
         c.send({ t: 'visible', visible: true })
-        c.send({ t: 'open', pty: 'p1', cols: 100, rows: 30 })
+        c.send({ t: 'open', pty: 'p2', cols: 100, rows: 30 })
         const snap = await c.nextOf('snapshot')
         expect(snap.data).toContain('earlier output')
         expect(snap.seq).toBe(1)
-        ctx.host.onPtyData('p1', 'live!')
+        ctx.host.onPtyData('p2', 'live!')
         const d = await c.nextOf('data')
-        expect(d).toMatchObject({ pty: 'p1', seq: 2, data: 'live!' })
+        expect(d).toMatchObject({ pty: 'p2', seq: 2, data: 'live!' })
+        c.send({ t: 'open', pty: 'p1', cols: 100, rows: 30 })
+        await c.nextOf('snapshot')
         c.send({ t: 'input', pty: 'p1', data: 'ls\r' })
         await tick()
         expect(ctx.backend.writes).toEqual([['p1', 'ls\r']])
@@ -428,6 +440,133 @@ describe('streaming', () => {
         ctx.host.onPtyExit('p1')
         expect(await a.nextOf('exit')).toEqual({ t: 'exit', pty: 'p1' })
         a.ws.close()
+    })
+})
+
+describe('mirrors only while a client is connected', () => {
+    async function hostWith (extra: Partial<RemoteHostOptions>) {
+        await ctx.host.stop()
+        fs.rmSync(ctx.dir, { recursive: true, force: true })
+        ctx = await makeHost(undefined, undefined, extra)
+        ctx.backend.live.add('p1')
+        ctx.host.trackPty('p1', 80, 24)
+    }
+    async function viewer (token: string) {
+        const c = connect(ctx, token)
+        await c.opened()
+        await c.nextOf('hello')
+        return c
+    }
+
+    it('no client → no mirror, PTY output is not parsed', async () => {
+        await hostWith({})
+        await pair(ctx)
+        ctx.host.onPtyData('p1', 'nobody is watching')
+        expect(ctx.host.mirrorsActive).toBe(false)
+        expect(ctx.host.hasMirror('p1')).toBe(false)
+        // A PTY spawned now isn't mirrored either; sizes still arbitrate.
+        ctx.host.trackPty('p2', 80, 24)
+        ctx.host.reportMiniSize('p2', 120, 40)
+        expect(ctx.host.hasMirror('p2')).toBe(false)
+        expect(ctx.backend.sizes.get('p2')).toEqual([120, 40])
+        await tick()
+        expect(ctx.seedRequests).toEqual([])
+    })
+
+    it('first connection seeds every PTY from the renderer; output during seeding is neither lost nor doubled', async () => {
+        await hostWith({ seedTimeoutMs: 5000 })
+        const token = await pair(ctx)
+        const c = await viewer(token)
+        expect(ctx.host.mirrorsActive).toBe(true)
+        expect(ctx.host.hasMirror('p1')).toBe(true)
+        await tick()
+        expect(ctx.seedRequests).toHaveLength(1)
+        // Arrives after the request went out: not in the renderer's screen.
+        ctx.host.onPtyData('p1', ' +during')
+        c.send({ t: 'visible', visible: true })
+        c.send({ t: 'open', pty: 'p1', cols: 80, rows: 24 })
+        await tick()
+        // The client waits for the seed instead of getting an empty screen.
+        expect(ctx.host.seedPty('p1', 'stale', ctx.seedRequests[0] - 1)).toBe(false)
+        expect(ctx.host.seedPty('p1', 'HISTORY\r\n$', ctx.seedRequests[0])).toBe(true)
+        const snap = await c.nextOf('snapshot')
+        expect(snap.data).toContain('HISTORY')
+        expect(snap.data).toContain('$ +during')
+        expect(snap.data).not.toContain('stale')
+        expect(snap.seq).toBe(1)
+        // A second connection reuses the warm mirrors (no new request).
+        const c2 = await viewer(token)
+        await tick()
+        expect(ctx.seedRequests).toHaveLength(1)
+        c.ws.close()
+        c2.ws.close()
+    })
+
+    it('mirrors survive the last disconnect for the grace period, then are torn down', async () => {
+        await hostWith({ mirrorGraceMs: 150 })
+        const token = await pair(ctx)
+        let c = await viewer(token)
+        c.ws.close()
+        await tick(50)
+        expect(ctx.host.mirrorsActive).toBe(true)
+        // A reconnect inside the grace cancels the teardown.
+        c = await viewer(token)
+        await tick(200)
+        expect(ctx.host.hasMirror('p1')).toBe(true)
+        c.ws.close()
+        await tick(250)
+        expect(ctx.host.mirrorsActive).toBe(false)
+        expect(ctx.host.hasMirror('p1')).toBe(false)
+        ctx.host.onPtyData('p1', 'ignored')
+        expect(ctx.host.hasMirror('p1')).toBe(false)
+        // The arbiter still knows the PTY: the next connection mirrors it.
+        c = await viewer(token)
+        expect(ctx.host.hasMirror('p1')).toBe(true)
+        c.ws.close()
+    })
+
+    it('resuming against a torn-down mirror yields a fresh snapshot, never a delta', async () => {
+        await hostWith({ mirrorGraceMs: 50, seedTimeoutMs: 5000 })
+        const token = await pair(ctx)
+        let c = await viewer(token)
+        await tick()
+        ctx.host.seedPty('p1', '', ctx.host.currentSeedId)
+        c.send({ t: 'visible', visible: true })
+        c.send({ t: 'open', pty: 'p1', cols: 80, rows: 24 })
+        const snap = await c.nextOf('snapshot')
+        ctx.host.onPtyData('p1', 'one')
+        const d1 = await c.nextOf('data')
+        c.ws.close()
+        await tick(150)
+        expect(ctx.host.hasMirror('p1')).toBe(false)
+        ctx.host.onPtyData('p1', 'while nobody watched')
+
+        c = await viewer(token)
+        await tick()
+        const seedId = ctx.seedRequests[ctx.seedRequests.length - 1]
+        expect(ctx.host.seedPty('p1', 'one / while nobody watched', seedId)).toBe(true)
+        c.send({ t: 'visible', visible: true })
+        c.send({ t: 'open', pty: 'p1', cols: 80, rows: 24, epoch: snap.epoch, seq: d1.seq })
+        const again = await c.next()
+        expect(again.t).toBe('snapshot')
+        expect(again.epoch).not.toBe(snap.epoch)
+        expect(again.data).toContain('while nobody watched')
+        c.ws.close()
+    })
+
+    it('a seed answering a request from before a teardown is ignored', async () => {
+        await hostWith({ mirrorGraceMs: 30, seedTimeoutMs: 5000 })
+        const token = await pair(ctx)
+        let c = await viewer(token)
+        await tick()
+        const old = ctx.seedRequests[0]
+        c.ws.close()
+        await tick(100)
+        c = await viewer(token)
+        expect(ctx.host.seedPty('p1', 'old screen', old)).toBe(false)
+        await tick()
+        expect(ctx.host.seedPty('p1', 'new screen', ctx.host.currentSeedId)).toBe(true)
+        c.ws.close()
     })
 })
 
@@ -713,10 +852,11 @@ describe('M3: effective size is reported for the Mac renderer', () => {
         const host = new RemoteHost({
             backend, devices, login: gate, assets: {}, addresses: [{ address: '127.0.0.1', kind: 'loopback' }], port: 0,
             onEffectiveSize: (id, size) => caps.push([id, size]),
+            seedTimeoutMs: 20,
         })
         await host.start()
         try {
-            ctx = { host, backend, devices, gate, base: `http://127.0.0.1:${host.port}`, origin: `http://127.0.0.1:${host.port}`, dir }
+            ctx = { host, backend, devices, gate, base: `http://127.0.0.1:${host.port}`, origin: `http://127.0.0.1:${host.port}`, dir, seedRequests: [] }
             host.reportMiniSize('p1', 200, 50)
             caps.length = 0
             const token = await pair(ctx)
