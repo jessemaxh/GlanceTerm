@@ -32,6 +32,10 @@ export interface DeviceRecord {
     lastSeenAt: number
     /** Absolute expiry: login + 30 days. Re-login required after. */
     expiresAt: number
+    /** Source IP of the last authenticated request / connection. */
+    lastIp?: string
+    /** Computer name looked up for `lastIp` (mDNS / MagicDNS), if any. */
+    peerName?: string | null
 }
 
 export interface PublicDevice {
@@ -41,13 +45,18 @@ export interface PublicDevice {
     createdAt: number
     lastSeenAt: number
     expiresAt: number
+    lastIp: string | null
+    peerName: string | null
 }
 
 /** Device tokens expire this long after login (absolute, not sliding). */
 export const TOKEN_LIFETIME_MS = 30 * 24 * 3600_000
 
 function toPublic (d: DeviceRecord): PublicDevice {
-    return { id: d.id, name: d.name, userAgent: d.userAgent, createdAt: d.createdAt, lastSeenAt: d.lastSeenAt, expiresAt: d.expiresAt }
+    return {
+        id: d.id, name: d.name, userAgent: d.userAgent, createdAt: d.createdAt, lastSeenAt: d.lastSeenAt, expiresAt: d.expiresAt,
+        lastIp: d.lastIp ?? null, peerName: d.peerName ?? null,
+    }
 }
 
 /**
@@ -88,7 +97,7 @@ export class DeviceStore {
         this.lastFlush = this.now()
     }
 
-    create (name: string, userAgent: string): { device: PublicDevice, token: string } {
+    create (name: string, userAgent: string, ip?: string): { device: PublicDevice, token: string } {
         const token = crypto.randomBytes(32).toString('base64url')
         const now = this.now()
         const record: DeviceRecord = {
@@ -99,6 +108,7 @@ export class DeviceStore {
             createdAt: now,
             lastSeenAt: now,
             expiresAt: now + TOKEN_LIFETIME_MS,
+            ...ip ? { lastIp: ip.slice(0, 64), peerName: null } : {},
         }
         this.devices.push(record)
         this.save()
@@ -141,16 +151,37 @@ export class DeviceStore {
         return found && found.expiresAt > this.now() ? toPublic(found) : null
     }
 
-    /** Update last-seen. Persisted at most once a minute to avoid write churn. */
-    touch (id: string): void {
+    /**
+     * Update last-seen (persisted at most once a minute to avoid write
+     * churn) and the last IP. A new IP is persisted at once and clears the
+     * looked-up computer name. Returns true when the device has no computer
+     * name for its current IP (the caller may look one up).
+     */
+    touch (id: string, ip?: string): boolean {
         const d = this.devices.find(x => x.id === id)
         if (!d) {
-            return
+            return false
         }
         d.lastSeenAt = this.now()
-        if (this.now() - this.lastFlush > 60_000) {
+        if (ip && d.lastIp !== ip) {
+            d.lastIp = ip.slice(0, 64)
+            d.peerName = null
+            this.save()
+        } else if (this.now() - this.lastFlush > 60_000) {
             this.save()
         }
+        return !!d.lastIp && !d.peerName
+    }
+
+    /** Store a looked-up computer name, only if the IP is still current. */
+    setPeerName (id: string, ip: string, name: string): boolean {
+        const d = this.devices.find(x => x.id === id)
+        if (!d || d.lastIp !== ip || d.peerName === name) {
+            return false
+        }
+        d.peerName = name.slice(0, 63)
+        this.save()
+        return true
     }
 
     revoke (id: string): boolean {

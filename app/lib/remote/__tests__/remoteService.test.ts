@@ -228,6 +228,18 @@ describe('approved networks only', () => {
     })
 })
 
+describe('signed-in devices show IP and computer name', () => {
+    it('login records the IP; the computer name is looked up for it', async () => {
+        candidates = [LAN]
+        const s = await start([LAN.key])
+        await login(s)
+        const d = s.status().devices[0]
+        expect(d.lastIp).toBe('127.0.0.1')
+        await new Promise(resolve => setTimeout(resolve, 50))
+        expect(s.status().devices[0].peerName).toBeTruthy()
+    })
+})
+
 describe('HTTPS on every listener with the local CA', () => {
     it('leaf covers the served IPs; a new served address re-issues the leaf but keeps the CA', async () => {
         const s = await start([LAN.key])

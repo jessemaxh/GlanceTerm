@@ -7,6 +7,7 @@ import { WebSocketServer, WebSocket } from 'ws'
 import { CloseCode, ClientMessage, HostMessage, RemoteTab, RemoteTabWithWindow } from './protocol'
 import { DeviceStore, FailureLimiter, PublicDevice } from './devices'
 import { peerAllowed } from './network'
+import { normalizeIp, resolvePeerName } from './peerName'
 import { TabActions, TabCreationGuard } from './tabActions'
 import { MirrorOptions, PtyMirror, StreamEvent } from './screenMirror'
 import { SizeArbiter } from './sizeArbiter'
@@ -53,6 +54,9 @@ export interface RemoteHostOptions {
     allowLoopback?: boolean
     /** Display name of this machine (shown in the web app). */
     hostName?: string
+    /** Computer-name lookup for a device's IP (default: mDNS / MagicDNS,
+     *  see peerName.ts). Tests stub it. */
+    peerName?: (ip: string) => Promise<string | null>
     mirror?: MirrorOptions
     /** Something user-visible changed (clients, devices) — refresh settings. */
     onChange?: () => void
@@ -848,6 +852,38 @@ export class RemoteHost {
         }
     }
 
+    /** Last-seen + last IP; looks up the computer name when missing. */
+    private seen (deviceId: string, rawIp: string): void {
+        const ip = normalizeIp(rawIp)
+        const before = this.opts.devices.get(deviceId)?.lastIp
+        if (this.opts.devices.touch(deviceId, ip)) {
+            this.lookUpPeerName(deviceId, ip)
+        }
+        if (before !== ip) {
+            this.opts.onChange?.()
+        }
+    }
+
+    /** At most one lookup per device+IP every 10 min (a failed mDNS query
+     *  costs 1.5 s of an idle UDP socket, nothing else). */
+    private peerLookups = new Map<string, number>()
+    private lookUpPeerName (deviceId: string, ip: string): void {
+        const key = `${deviceId}|${ip}`
+        const now = Date.now()
+        if ((this.peerLookups.get(key) ?? 0) > now - 10 * 60_000) {
+            return
+        }
+        this.peerLookups.set(key, now)
+        if (this.peerLookups.size > 200) {
+            this.peerLookups.clear()
+        }
+        void (this.opts.peerName ?? resolvePeerName)(ip).then(name => {
+            if (name && this.opts.devices.setPeerName(deviceId, ip, name)) {
+                this.opts.onChange?.()
+            }
+        }).catch(() => undefined)
+    }
+
     private ipOf (req: http.IncomingMessage): string {
         return req.socket.remoteAddress ?? 'unknown'
     }
@@ -973,7 +1009,8 @@ export class RemoteHost {
             const result = await this.opts.login.attempt(ip, body?.username, body?.password)
             if (result === 'ok') {
                 const name = typeof body?.name === 'string' && body.name.trim() ? body.name.trim() : 'Browser'
-                const { device, token } = this.opts.devices.create(name, String(req.headers['user-agent'] ?? ''))
+                const { device, token } = this.opts.devices.create(name, String(req.headers['user-agent'] ?? ''), normalizeIp(ip))
+                this.lookUpPeerName(device.id, normalizeIp(ip))
                 this.opts.onChange?.()
                 this.json(res, 200, { token, device, host: this.opts.hostName ?? '' }, req)
                 return
@@ -1001,7 +1038,7 @@ export class RemoteHost {
             this.json(res, 401, { error: 'Not logged in' }, req)
             return
         }
-        this.opts.devices.touch(device.id)
+        this.seen(device.id, ip)
 
         if (pathname === '/api/session' && req.method === 'GET') {
             this.json(res, 200, { device, host: this.opts.hostName ?? '' }, req)
@@ -1078,7 +1115,7 @@ export class RemoteHost {
             alive: true,
         }
         this.clients.set(client.id, client)
-        this.opts.devices.touch(device.id)
+        this.seen(device.id, ip)
         if (this.idleTimer) {
             clearTimeout(this.idleTimer)
             this.idleTimer = null

@@ -37,7 +37,7 @@ export interface RemoteStatus {
     tlsValidTo: number | null
     tlsProblem: string | null
     mirroring: boolean
-    devices: { id: string, name: string, userAgent: string, createdAt: number, lastSeenAt: number, expiresAt: number }[]
+    devices: { id: string, name: string, userAgent: string, createdAt: number, lastSeenAt: number, expiresAt: number, lastIp: string | null, peerName: string | null }[]
     connected: { deviceId: string, name: string, visible: boolean, pty: string | null }[]
 }
 

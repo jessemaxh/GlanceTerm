@@ -182,11 +182,14 @@ import { RemoteAccessConfig, RemoteBridgeService, RemoteNetwork, RemoteStatus } 
                 <div *ngFor="let d of s.devices" class="d-flex align-items-center py-2 border-bottom">
                     <div class="flex-grow-1 small" style="min-width: 0">
                         <div>
-                            {{ d.name }}
+                            <b *ngIf="d.peerName">{{ d.peerName }}</b>
+                            <span [class.text-muted]="d.peerName" [class.ms-1]="d.peerName">{{ browserLabel(d) }}</span>
                             <span *ngIf="isConnected(s, d.id)" class="badge bg-success ms-1">connected</span>
                             <span *ngIf="d.expiresAt <= now()" class="badge bg-secondary ms-1">expired</span>
                         </div>
                         <div class="text-muted text-truncate" [title]="d.userAgent">
+                            <ng-container *ngIf="d.lastIp; else noIp">{{ d.lastIp }}<span *ngIf="isTailnetIp(d.lastIp)"> (Tailscale)</span></ng-container>
+                            <ng-template #noIp>IP unknown until it connects again</ng-template> ·
                             signed in {{ d.createdAt | date:'mediumDate' }} · last seen {{ d.lastSeenAt | date:'short' }} ·
                             expires {{ d.expiresAt | date:'mediumDate' }}
                         </div>
@@ -313,6 +316,22 @@ export class RemoteSettingsComponent implements OnInit, OnDestroy {
     /** Approved networks that are not on this Mac right now. */
     missingApproved (s: RemoteStatus): string[] {
         return this.cfg.approvedNetworks.filter(k => !s.networks.some(n => n.key === k))
+    }
+
+    /** "Chrome on Mac" → "Chrome 158 on Mac" (two browsers of the same
+     *  kind on different machines usually differ in version). */
+    browserLabel (d: { name: string, userAgent: string }): string {
+        const m = /(Edg|OPR|Firefox|Chrome|Version)\/(\d+)/.exec(d.userAgent)
+        const kind = d.name.split(' ')[0]
+        if (!m || !d.name.includes(' on ')) {
+            return d.name
+        }
+        return d.name.replace(kind, `${kind} ${m[2]}`)
+    }
+
+    isTailnetIp (ip: string): boolean {
+        const m = /^100\.(\d+)\./.exec(ip)
+        return !!m && Number(m[1]) >= 64 && Number(m[1]) <= 127
     }
 
     missingLabel (key: string): string {
