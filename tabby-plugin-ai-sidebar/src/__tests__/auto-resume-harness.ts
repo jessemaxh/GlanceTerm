@@ -1,7 +1,7 @@
 import { Subject } from 'rxjs'
 import { vi } from 'vitest'
 
-import { AutoResumeService } from '../auto-resume.service'
+import { AutoResumeService, ForegroundCheck } from '../auto-resume.service'
 import type { AiTool, TabState } from '../tab-monitor'
 import { TabStatus } from '../tab-monitor'
 
@@ -46,7 +46,14 @@ import { TabStatus } from '../tab-monitor'
  *      resulting per-tab side effects.
  *
  * Timers: scheduleResume waits 2 s before sendInput. Tests opt into
- * `vi.useFakeTimers()` and call `harness.advance(2000)` to flush.
+ * `vi.useFakeTimers()` and call `await harness.advance(2000)` to flush (async
+ * because the send first awaits the foreground probe).
+ *
+ * Fresh-shell gates: each fake tab carries a `session` whose `ptyOrigin`
+ * defaults to `'spawned'` (a real app restart). Pass `ptyOrigin: 'restored'`
+ * to model a window reload that re-attached to a live pty. The secondary
+ * foreground probe is replaced by `harness.foreground` (default: the shell is
+ * in the foreground), settable per tab via `harness.foregroundByTab`.
  */
 
 export interface FakeTab {
@@ -69,6 +76,9 @@ export interface FakeTab {
      *  presence keeps the service's try/catch from logging on every warm-up. */
     emitFocused (): void
     emitBlurred (): void
+    /** Minimal tabby-local Session stand-in: only `ptyOrigin` is read by the
+     *  primary gate. Null models a lazy tab whose session hasn't started. */
+    session: { ptyOrigin?: 'pending' | 'spawned' | 'restored' } | null
 }
 
 export interface FakeStateOverrides {
@@ -125,6 +135,10 @@ export interface AddTabOpts {
     /** Seed the per-tab resume command, simulating what RecoveryProvider
      *  restores onto the recovered instance from the token. */
     resumeCommand?: string
+    /** The session's PTY origin. Default `'spawned'` (fresh shell after an
+     *  app restart); `'restored'` = re-attached after a window reload;
+     *  `null` = no session yet. */
+    ptyOrigin?: 'pending' | 'spawned' | 'restored' | null
 }
 
 export class AutoResumeHarness {
@@ -147,6 +161,13 @@ export class AutoResumeHarness {
         current: [] as TabState[],
     }
 
+    /** What the secondary foreground probe reports, unless overridden for a
+     *  tab in `foregroundByTab`. */
+    foreground: ForegroundCheck = { ok: true, reason: 'test: shell in foreground' }
+    readonly foregroundByTab = new Map<FakeTab, ForegroundCheck>()
+    /** Tabs the probe was asked about, in call order. */
+    readonly probed: FakeTab[] = []
+
     private service: AutoResumeService | null = null
     private nextId = 0
 
@@ -166,7 +187,7 @@ export class AutoResumeHarness {
         // flag is honoured so the seed of `app.activeTab` catches it.
         if (opts.preexistingTabs) {
             for (const t of opts.preexistingTabs) {
-                const tab = this.makeTab(t.title, t.resumeCommand)
+                const tab = this.makeTab(t.title, t.resumeCommand, t.ptyOrigin)
                 this.app.tabs.push(tab)
                 if (t.active) this.app.activeTab = tab
             }
@@ -181,6 +202,11 @@ export class AutoResumeHarness {
             this.app as any,
             this.monitor as any,
         )
+        this.service.shellForegroundProbe = async inner => {
+            const tab = inner as unknown as FakeTab
+            this.probed.push(tab)
+            return this.foregroundByTab.get(tab) ?? this.foreground
+        }
         return this.service
     }
 
@@ -188,7 +214,7 @@ export class AutoResumeHarness {
      *  must call this BEFORE `start()`; with `restored: 'opened'` either
      *  before or after — the harness emits `tabOpened$` in both cases. */
     addTab (opts: AddTabOpts = {}): FakeTab {
-        const tab = this.makeTab(opts.title, opts.resumeCommand)
+        const tab = this.makeTab(opts.title, opts.resumeCommand, opts.ptyOrigin)
         if (opts.restored === 'preexisting') {
             this.app.tabs.push(tab)
         } else if (opts.restored === 'opened' || opts.restored === undefined) {
@@ -213,12 +239,17 @@ export class AutoResumeHarness {
         this.monitor.states$.next(states)
     }
 
-    /** Fast-forward the fake timer past RESUME_DELAY_MS / WARMUP_DELAY_MS. */
-    advance (ms: number): void {
-        vi.advanceTimersByTime(ms)
+    /** Fast-forward the fake timer past RESUME_DELAY_MS / WARMUP_DELAY_MS,
+     *  flushing the async foreground probe inside the resume timer. */
+    async advance (ms: number): Promise<void> {
+        await vi.advanceTimersByTimeAsync(ms)
     }
 
-    private makeTab (title?: string, resumeCommand?: string): FakeTab {
+    private makeTab (
+        title?: string,
+        resumeCommand?: string,
+        ptyOrigin: 'pending' | 'spawned' | 'restored' | null = 'spawned',
+    ): FakeTab {
         const id = `tab-${++this.nextId}`
         const tab: FakeTab = {
             id,
@@ -229,6 +260,7 @@ export class AutoResumeHarness {
             sendInput (s: string) { this.sentInputs.push(s) },
             emitFocused () { /* no-op stub — see FakeTab docstring */ },
             emitBlurred () { /* no-op stub — see FakeTab docstring */ },
+            session: ptyOrigin === null ? null : { ptyOrigin },
         }
         return tab
     }

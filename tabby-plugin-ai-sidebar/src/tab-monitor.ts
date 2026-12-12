@@ -936,8 +936,18 @@ export class TabMonitor implements OnDestroy {
         // the user quits it and starts another, truePID is a dead pid for good
         // and the new agent is never a candidate. When it has died, fall back
         // to the shell leader and its live children from the snapshot.
+        //
+        // The same fallback covers truePID not being known YET. A freshly
+        // created proxy only settles truePID after its 2 s delay, longer than
+        // PTY_IPC_TIMEOUT_MS, so right after a window reload the first ticks
+        // timed out here with no cached pid and scanned nothing. A tab whose
+        // shell was running claude then read as "no agent" while the cwd read
+        // later in the same tick (by then truePID had settled) succeeded, and
+        // auto-resume typed `claude --resume …` into the live claude
+        // (2026-12-12). Scanning the shell's children finds the agent at once.
         let shellPid: number | null = null
-        if (truePid !== null && snapshot.pidParent.size > 0 && !snapshot.pidParent.has(truePid)) {
+        const truePidGone = truePid !== null && snapshot.pidParent.size > 0 && !snapshot.pidParent.has(truePid)
+        if (truePid === null || truePidGone) {
             try {
                 const pid = sess.pty?.getPID ? await withTimeout(Promise.resolve(sess.pty.getPID()), PTY_IPC_TIMEOUT_MS, null) : null
                 if (typeof pid === 'number' && pid > 0) {
@@ -948,7 +958,10 @@ export class TabMonitor implements OnDestroy {
         const fg = resolveForeground(truePid, shellPid, snapshot)
         if (fg.childPids) {
             truePid = fg.pid
-            if (truePid !== null) {
+            // Cache only on the dead-truePID path. While truePID is merely
+            // unresolved, caching the shell would make the next tick treat it
+            // as a live truePID and skip this children scan.
+            if (truePid !== null && truePidGone) {
                 this.shellPidCache.set(t.inner, truePid)
             }
             children = fg.childPids.map(pid => ({ pid, ppid: truePid ?? -1, command: '' }))
@@ -1839,17 +1852,18 @@ async function buildProcessTreeSnapshot (): Promise<ProcessTreeSnapshot> {
  */
 /**
  * Pick the pid to scan from. Normally the pty's truePID. When truePID has died
- * but the shell leader is alive (see makeState), use the shell and return its
- * live children from the snapshot, since tabby's getChildProcesses() keys off
- * the dead truePID. `childPids` is null when no fallback applies.
+ * (or is not resolved yet, `null`) but the shell leader is alive (see
+ * makeState), use the shell and return its live children from the snapshot,
+ * since tabby's getChildProcesses() keys off truePID. `childPids` is null when
+ * no fallback applies.
  */
 export function resolveForeground (
     truePid: number | null,
     shellPid: number | null,
     snapshot: ProcessTreeSnapshot,
 ): { pid: number | null, childPids: number[] | null } {
-    if (truePid === null || shellPid === null || snapshot.pidParent.size === 0 ||
-        snapshot.pidParent.has(truePid) || !snapshot.pidParent.has(shellPid)) {
+    if (shellPid === null || snapshot.pidParent.size === 0 ||
+        truePid !== null && snapshot.pidParent.has(truePid) || !snapshot.pidParent.has(shellPid)) {
         return { pid: truePid, childPids: null }
     }
     const childPids: number[] = []

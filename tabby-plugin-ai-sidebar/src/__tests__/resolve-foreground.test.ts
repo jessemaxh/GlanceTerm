@@ -33,4 +33,19 @@ describe('resolveForeground', () => {
         expect(resolveForeground(20166, SHELL, s)).toEqual({ pid: 20166, childPids: null })
         expect(resolveForeground(20166, null, s)).toEqual({ pid: 20166, childPids: null })
     })
+
+    // Right after a window reload the re-created proxy has not settled truePID
+    // (2 s delay > the 1 s IPC timeout), so makeState has none. The shell's
+    // children must still be scanned or a live claude reads as "no agent"
+    // (the 2026-12-12 auto-resume incident).
+    it('scans the shell and its children while truePID is not resolved yet', () => {
+        const s = snap([[SHELL, 1], [45221, SHELL], [999, 2]])
+        expect(resolveForeground(null, SHELL, s)).toEqual({ pid: SHELL, childPids: [45221] })
+    })
+
+    it('stays unresolved when neither truePID nor the shell is known', () => {
+        const s = snap([[SHELL, 1], [45221, SHELL]])
+        expect(resolveForeground(null, null, s)).toEqual({ pid: null, childPids: null })
+        expect(resolveForeground(null, SHELL, snap([]))).toEqual({ pid: null, childPids: null })
+    })
 })

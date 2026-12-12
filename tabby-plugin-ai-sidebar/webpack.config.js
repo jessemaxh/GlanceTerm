@@ -39,6 +39,7 @@ module.exports = {
         'fs', 'path', 'os', 'child_process',
         'electron',
         '@electron/remote',
+        '@tabby-gang/windows-process-tree',
         /^@angular/,
         /^@ng-bootstrap/,
         /^rxjs/,

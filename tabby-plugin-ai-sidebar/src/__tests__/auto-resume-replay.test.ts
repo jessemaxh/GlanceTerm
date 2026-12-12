@@ -269,7 +269,7 @@ describe('AutoResumeService — integration', () => {
                 makeTabState(b, { cwd: '/repo' }),
             ])
             // 250 ms warm-up (b) + 2 s resume; 3 s flushes both.
-            h.advance(3000)
+            await h.advance(3000)
             expect(a.sentInputs).toEqual(['claude --resume A\r'])
             expect(b.sentInputs).toEqual(['codex --model gpt-5\r'])
         })
@@ -292,7 +292,7 @@ describe('AutoResumeService — integration', () => {
                 makeTabState(b, { cwd: '/repo' }),
                 makeTabState(c, { cwd: '/repo' }),
             ])
-            h.advance(3000)
+            await h.advance(3000)
             expect(a.sentInputs).toEqual(['claude\r'])
             expect(b.sentInputs).toEqual(['claude\r'])
             expect(c.sentInputs).toEqual(['claude\r'])
@@ -307,7 +307,7 @@ describe('AutoResumeService — integration', () => {
                 makeTabState(a, { cwd: '/repo' }),
                 makeTabState(b, { cwd: '/repo' }),
             ])
-            h.advance(3000)
+            await h.advance(3000)
             expect(a.sentInputs).toEqual([])
             expect(b.sentInputs).toEqual([])
         })
@@ -320,7 +320,7 @@ describe('AutoResumeService — integration', () => {
             const a = h.addTab({ restored: 'preexisting', active: true, resumeCommand: 'claude --resume foo' })
             h.start()
             h.emitTick([makeTabState(a, { cwd: '/repo' })])
-            h.advance(2000)
+            await h.advance(2000)
             expect(a.sentInputs).toEqual(['claude --resume foo\r'])
         })
 
@@ -335,11 +335,11 @@ describe('AutoResumeService — integration', () => {
             // the focus-driven path explicitly.
             h.emitTick([makeTabState(a, { cwd: '/repo' })])
             // Before warm-up fires (250 ms) and before focus, nothing.
-            h.advance(100)
+            await h.advance(100)
             expect(a.sentInputs).toEqual([])
 
             h.focus(a)
-            h.advance(2000)
+            await h.advance(2000)
             expect(a.sentInputs).toEqual(['claude\r'])
         })
 
@@ -351,7 +351,7 @@ describe('AutoResumeService — integration', () => {
             const a = h.addTab({ restored: 'preexisting', active: true /* no resumeCommand */ })
             h.start()
             h.emitTick([makeTabState(a, { cwd: '/repo' })])
-            h.advance(3000)
+            await h.advance(3000)
             expect(a.sentInputs).toEqual([])
         })
 
@@ -364,7 +364,7 @@ describe('AutoResumeService — integration', () => {
             const a = h.addTab({ restored: 'opened', resumeCommand: 'claude' })
             h.focus(a)
             h.emitTick([makeTabState(a, { cwd: '/repo' })])
-            h.advance(2000)
+            await h.advance(2000)
             expect(a.sentInputs).toEqual([])
         })
 
@@ -375,7 +375,7 @@ describe('AutoResumeService — integration', () => {
             for (let i = 0; i < 5; i++) {
                 h.emitTick([makeTabState(a, { cwd: '/repo' })])
             }
-            h.advance(2000)
+            await h.advance(2000)
             expect(a.sentInputs).toEqual(['claude\r'])
         })
 
@@ -386,7 +386,7 @@ describe('AutoResumeService — integration', () => {
             const a = h.addTab({ restored: 'preexisting', active: true, resumeCommand: 'claude' })
             h.start()
             h.emitTick([makeTabState(a, { aiTool: 'claude', cwd: '/repo', aiCommandLine: 'claude' })])
-            h.advance(2000)
+            await h.advance(2000)
             expect(a.sentInputs).toEqual([])
         })
     })
@@ -420,7 +420,7 @@ describe('AutoResumeService — integration', () => {
                 makeTabState(a2, { cwd: '/repo' }),
                 makeTabState(b2, { cwd: '/repo' }),
             ])
-            session2.advance(3000)
+            await session2.advance(3000)
             expect(a2.sentInputs).toEqual(['claude --resume foo\r'])
             expect(b2.sentInputs).toEqual(['codex --model gpt-5\r'])
         })
@@ -452,7 +452,7 @@ describe('AutoResumeService — integration', () => {
                 makeTabState(b2, { cwd: '/repo' }),
                 makeTabState(c2, { cwd: '/repo' }),
             ])
-            session2.advance(3000)
+            await session2.advance(3000)
             expect(a2.sentInputs).toEqual(['claude\r'])
             expect(b2.sentInputs).toEqual([])
             expect(c2.sentInputs).toEqual([])
@@ -473,7 +473,7 @@ describe('AutoResumeService — integration', () => {
             const a2 = session2.addTab({ restored: 'preexisting', active: true, resumeCommand: a1.glancetermResumeCommand })
             session2.start()
             session2.emitTick([makeTabState(a2, { cwd: '/repo' })])
-            session2.advance(3000)
+            await session2.advance(3000)
             expect(a2.sentInputs).toEqual([])
         })
     })
@@ -497,7 +497,7 @@ describe('AutoResumeService — integration', () => {
             const a2 = session2.addTab({ restored: 'preexisting', active: true, resumeCommand: cmd })
             session2.start()
             session2.emitTick([makeTabState(a2, { cwd: '/repo' })])
-            session2.advance(2000)
+            await session2.advance(2000)
             expect(a2.sentInputs).toEqual(['codex --model gpt-5 --sandbox workspace-write\r'])
         })
     })
