@@ -55,6 +55,10 @@ jobs:
       - name: Install dependencies
         run: yarn install --network-timeout 1000000
 
+      - name: Test — tabby-terminal
+        working-directory: tabby-terminal
+        run: yarn test
+
       - name: Test — ai-sidebar
         working-directory: tabby-plugin-ai-sidebar
         run: yarn test
