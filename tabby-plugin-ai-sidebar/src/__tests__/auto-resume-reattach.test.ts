@@ -175,6 +175,32 @@ describe('AutoResumeService — fresh-shell gates', () => {
             expect(a.sentInputs).toEqual(['claude\r'])
         })
 
+        it('ngOnDestroy cancels pending resume and retry timers', async () => {
+            const h = new AutoResumeHarness()
+            const a = h.addTab({ restored: 'preexisting', active: true, resumeCommand: 'claude' })
+            h.foreground = { ok: false, reason: 'busy' }
+            const svc = h.start()
+            h.emitTick([makeTabState(a, { cwd: '/repo' })])
+            await h.advance(2000)
+            expect(h.probed.length).toBe(1)
+            svc.ngOnDestroy()
+            h.foreground = { ok: true, reason: 'idle' }
+            await h.advance(10_000)
+            expect(h.probed.length).toBe(1)
+            expect(a.sentInputs).toEqual([])
+        })
+
+        it('ngOnDestroy before the resume delay elapses sends nothing', async () => {
+            const h = new AutoResumeHarness()
+            const a = h.addTab({ restored: 'preexisting', active: true, resumeCommand: 'claude' })
+            const svc = h.start()
+            h.emitTick([makeTabState(a, { cwd: '/repo' })])
+            svc.ngOnDestroy()
+            await h.advance(10_000)
+            expect(h.probed).toEqual([])
+            expect(a.sentInputs).toEqual([])
+        })
+
         it('stops at once on a fatal failure (no retries)', async () => {
             const h = new AutoResumeHarness()
             const a = h.addTab({ restored: 'preexisting', active: true, resumeCommand: 'claude' })
@@ -278,10 +304,16 @@ describe('AutoResumeService — fresh-shell gates', () => {
         })
 
         it('analyzeForeground: a shell started by an agent is not the tab shell', () => {
-            const t = parsePsTable(ps([
+            // Plain tab shell → rejected before any descendant walk.
+            const plain = parsePsTable(ps([
                 [100, 1, 100, 400, 'zsh'], [300, 100, 300, 400, 'claude'], [400, 300, 400, 400, 'zsh'],
             ]))
-            const r = analyzeForeground(t, 100)
+            expect(analyzeForeground(plain, 100).ok).toBe(false)
+            // Under a wrapper, the walk still refuses to pass through claude.
+            const wrapped = parsePsTable(ps([
+                [90, 1, 90, 400, 'login'], [100, 90, 100, 400, '-zsh'], [300, 100, 300, 400, 'claude'], [400, 300, 400, 400, 'zsh'],
+            ]))
+            const r = analyzeForeground(wrapped, 90)
             expect(r.ok).toBe(false)
             expect(r.reason).toContain('claude')
         })
@@ -289,6 +321,57 @@ describe('AutoResumeService — fresh-shell gates', () => {
         it('analyzeForeground: a foreground shell that is not ours, or a missing leader', () => {
             expect(analyzeForeground(parsePsTable(ps([[100, 1, 100, 900, 'zsh'], [900, 1, 900, 900, 'zsh']])), 100).ok).toBe(false)
             expect(analyzeForeground(parsePsTable(ps([[100, 1, 100, 900, 'zsh']])), 100).ok).toBe(false)
+            expect(analyzeForeground(parsePsTable(ps([[100, 1, 100, 900, 'login'], [900, 1, 900, 900, 'zsh']])), 100).ok).toBe(false)
+            expect(analyzeForeground(parsePsTable(ps([[100, 1, 100, 900, 'login']])), 100).ok).toBe(false)
+        })
+
+        // Re-review regression (617b32cc1): a plain zsh running `bash -c
+        // 'sleep 3; true'` has the bash as its foreground leader (ppid = zsh)
+        // with sleep in the same group. The walk used to accept it, so the
+        // resume text could be typed into an agent launched via `bash -c` or
+        // a non-exec wrapper script.
+        it('analyzeForeground: zsh → bash -c → sleep in the foreground is rejected', () => {
+            const t = parsePsTable(ps([
+                [100, 1, 100, 200, '-zsh'], [200, 100, 200, 200, '/bin/bash'], [201, 200, 200, 200, 'sleep'],
+            ]))
+            expect(analyzeForeground(t, 100).ok).toBe(false)
+        })
+
+        it('analyzeForeground: a non-exec `cc` script running claude is rejected', () => {
+            const t = parsePsTable(ps([
+                [100, 1, 100, 200, 'zsh'], [200, 100, 200, 200, 'bash'], [201, 200, 200, 200, 'claude'],
+            ]))
+            expect(analyzeForeground(t, 100).ok).toBe(false)
+        })
+
+        it('analyzeForeground: plain zsh with a shell job in the foreground is rejected', () => {
+            // `bash` typed at the prompt: the child shell sits at ITS prompt,
+            // alone in its group, no children — still not the tab's shell.
+            const t = parsePsTable(ps([[100, 1, 100, 200, 'zsh'], [200, 100, 200, 200, 'bash']]))
+            expect(analyzeForeground(t, 100).ok).toBe(false)
+        })
+
+        it('analyzeForeground: wrapper whose foreground shell group has another member is rejected', () => {
+            const t = parsePsTable(ps([
+                [100, 1, 100, 200, '/usr/bin/login'], [200, 100, 200, 200, 'bash'], [201, 200, 200, 200, 'sleep'],
+            ]))
+            const r = analyzeForeground(t, 100)
+            expect(r.ok).toBe(false)
+            expect(r.reason).toContain('sleep')
+        })
+
+        it('analyzeForeground: wrapper whose foreground shell has a child is rejected', () => {
+            const t = parsePsTable(ps([
+                [100, 1, 100, 200, '/usr/bin/script'], [200, 100, 200, 200, 'zsh'], [300, 200, 300, 0, 'claude'],
+            ]))
+            const r = analyzeForeground(t, 100)
+            expect(r.ok).toBe(false)
+            expect(r.reason).toContain('child')
+        })
+
+        it('analyzeForeground: `script` wrapper with zsh at its prompt is accepted', () => {
+            const t = parsePsTable(ps([[100, 1, 100, 200, '/usr/bin/script'], [200, 100, 200, 200, '-zsh']]))
+            expect(analyzeForeground(t, 100).ok).toBe(true)
         })
 
         it('analyzeForeground: shell missing or without a tty fails closed', () => {

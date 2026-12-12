@@ -1,6 +1,6 @@
 {
   "extends": "../tsconfig.json",
-  "exclude": ["node_modules", "dist", "typings", "src/**/__tests__/**"],
+  "exclude": ["node_modules", "dist", "typings", "src/**/__tests__/**", "vitest.config.ts"],
   "compilerOptions": {
     "baseUrl": "src",
     "emitDeclarationOnly": true,

@@ -205,6 +205,10 @@ export class AutoResumeService implements OnDestroy {
     /** Pending replay timers, keyed by inner tab so we can cancel cleanly on
      *  tab close and so split panes don't clobber each other's timers. */
     private readonly pendingTimers = new WeakMap<BaseTabComponent, ReturnType<typeof setTimeout>>()
+    /** Every live resume / foreground-retry timer, so ngOnDestroy can cancel
+     *  them all (the WeakMap above can't be enumerated). */
+    private readonly sendTimers = new Set<ReturnType<typeof setTimeout>>()
+    private destroyed = false
     /** Outer tabs we've already kicked through the startup warm-up dance
      *  (`emitFocused()` → `emitBlurred()` to force Tabby's lazy
      *  `frontend.attach` to fire on a non-active recovered tab). WeakSet so
@@ -313,7 +317,12 @@ export class AutoResumeService implements OnDestroy {
     }
 
     ngOnDestroy (): void {
+        this.destroyed = true
         this.sub?.unsubscribe()
+        for (const t of this.sendTimers) {
+            clearTimeout(t)
+        }
+        this.sendTimers.clear()
     }
 
     private get enabled (): boolean {
@@ -517,15 +526,20 @@ export class AutoResumeService implements OnDestroy {
 
         // Cancel any previous pending timer for the same inner tab.
         const existing = this.pendingTimers.get(s.innerTab)
-        if (existing) clearTimeout(existing)
+        if (existing) {
+            clearTimeout(existing)
+            this.sendTimers.delete(existing)
+        }
 
         const label = this.label(s.outerTab)
         diag(`scheduleResume ${label}: will type ${JSON.stringify(command)} in ${AutoResumeService.RESUME_DELAY_MS}ms`)
         const t = setTimeout(() => {
             this.pendingTimers.delete(s.innerTab)
+            this.sendTimers.delete(t)
             void this.sendWhenShellForeground(s.innerTab, command, label, 1)
         }, AutoResumeService.RESUME_DELAY_MS)
         this.pendingTimers.set(s.innerTab, t)
+        this.sendTimers.add(t)
     }
 
     /**
@@ -548,6 +562,9 @@ export class AutoResumeService implements OnDestroy {
         const max = AutoResumeService.FOREGROUND_ATTEMPTS
         const check: ForegroundCheck = await this.shellForegroundProbe(inner)
             .catch((e: any) => ({ ok: false, reason: `foreground probe threw: ${e?.message ?? e}` }))
+        if (this.destroyed) {
+            return
+        }
         if (!check.ok) {
             if (check.fatal) {
                 diag(`SEND skip ${label}: ${check.reason}`)
@@ -560,9 +577,11 @@ export class AutoResumeService implements OnDestroy {
             diag(`SEND retry ${label} (${attempt}/${max}): ${check.reason}`)
             const t = setTimeout(() => {
                 this.pendingTimers.delete(inner)
+                this.sendTimers.delete(t)
                 void this.sendWhenShellForeground(inner, command, label, attempt + 1)
             }, AutoResumeService.FOREGROUND_RETRY_MS)
             this.pendingTimers.set(inner, t)
+            this.sendTimers.add(t)
             return
         }
         const tab = inner as unknown as { sendInput?: (s: string) => void }
@@ -627,9 +646,13 @@ function procName (comm: string): string {
  * the controlling terminal's foreground group. Accepted:
  *   - `tpgid` is the PTY process's own group: it sits at its prompt. Background
  *     helpers (gitstatusd) don't take the foreground, so they don't block.
- *   - wrapper profiles that fork rather than exec the shell: the foreground
- *     group's leader is a known shell binary descending from the PTY process
- *     through only shells / known wrappers.
+ *   - ONLY when the PTY process itself is a known wrapper (`login`, `script`)
+ *     that forked rather than exec'd the shell: the foreground group's leader
+ *     is a known shell binary descending from the wrapper through only shells
+ *     / wrappers, the group holds no other process, and the leader has no
+ *     children. A plain shell whose foreground is ANOTHER shell (`bash -c …`,
+ *     a non-exec `cc` script running claude, a shell job) is rejected — that
+ *     shell is running something, not sitting at a prompt.
  * Anything else (an agent, an editor, a prompt hook, an unreadable table) is a
  * failure. Pure; exported for tests.
  */
@@ -644,6 +667,12 @@ export function analyzeForeground (table: Map<number, PsRow>, shellPid: number):
     if (shell.tpgid === shell.pgid) {
         return { ok: true, reason: `shell ${shellPid} is in the foreground` }
     }
+    const tabProc = procName(shell.comm)
+    if (!WRAPPER_NAMES.has(tabProc)) {
+        const fg = table.get(shell.tpgid)
+        const what = fg ? `${procName(fg.comm) || '?'} (pid ${fg.pid})` : `group ${shell.tpgid}`
+        return { ok: false, reason: `foreground is ${what}, not the shell ${shellPid}; something is running in the tab` }
+    }
     const leader = table.get(shell.tpgid)
     if (!leader) {
         return { ok: false, reason: `foreground group ${shell.tpgid} has no live leader` }
@@ -651,6 +680,14 @@ export function analyzeForeground (table: Map<number, PsRow>, shellPid: number):
     const leaderName = procName(leader.comm)
     if (!SHELL_NAMES.has(leaderName)) {
         return { ok: false, reason: `foreground is ${leaderName || '?'} (pid ${leader.pid}), not the shell` }
+    }
+    for (const row of table.values()) {
+        if (row.pid !== leader.pid && row.pgid === shell.tpgid) {
+            return { ok: false, reason: `foreground group ${shell.tpgid} also runs ${procName(row.comm) || '?'} (pid ${row.pid})` }
+        }
+        if (row.ppid === leader.pid) {
+            return { ok: false, reason: `foreground shell ${leader.pid} has a child ${procName(row.comm) || '?'} (pid ${row.pid}) running` }
+        }
     }
     let cur = leader.ppid
     for (let depth = 0; cur !== shellPid; depth++) {
@@ -664,7 +701,7 @@ export function analyzeForeground (table: Map<number, PsRow>, shellPid: number):
         }
         cur = row.ppid
     }
-    return { ok: true, reason: `shell ${leaderName} ${leader.pid} (under wrapper ${shellPid}) is in the foreground` }
+    return { ok: true, reason: `shell ${leaderName} ${leader.pid} (under wrapper ${tabProc} ${shellPid}) is in the foreground` }
 }
 
 function psTable (): Promise<string> {
