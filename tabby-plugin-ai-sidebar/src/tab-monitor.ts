@@ -904,9 +904,11 @@ export class TabMonitor implements OnDestroy {
             return this.placeholderState(t)
         }
 
-        // 1. truePID = the pty's foreground process leader. We also use it
-        //    as our shell-pid cache value (informational) AND include it in
-        //    the AI-tool scan — see (2) below.
+        // 1. truePID = the pty's shell (tabby-electron skips launcher wrappers
+        //    like `login` but never descends into a program the shell runs;
+        //    see tabby-electron/src/truePid.ts). We also use it as our
+        //    shell-pid cache value (informational) AND include it in the
+        //    AI-tool scan — see (2) below.
         let truePid: number | null = null
         try {
             const pid = await withTimeout(Promise.resolve(sess.pty?.getTruePID?.()), PTY_IPC_TIMEOUT_MS, null)
@@ -923,19 +925,17 @@ export class TabMonitor implements OnDestroy {
         //    for several tools (claude returns the version string), so
         //    re-read the real cmdline via ps.
         //
-        //    IMPORTANT: scan both `children` AND `truePID` itself. When the
-        //    user runs an AI CLI like `claude` from a shell, the tty's
-        //    foreground process group leader becomes claude — so getTruePID
-        //    returns claude's pid, and `getChildProcesses` (which filters by
-        //    `ppid === truePID`) only returns claude's OWN children (zsh,
-        //    caffeinate). If we only inspect children we never see claude.
+        //    Scan both `children` AND `truePID` itself (+ ancestors). The
+        //    agent is normally a child of truePID (the shell). Before the
+        //    tabby-electron fix, a window reload could latch truePID onto a
+        //    running claude (or one of its helpers), in which case claude is
+        //    truePID or an ancestor rather than a child; keep covering both.
         let children: ChildProcessInfo[] = []
         // tabby-electron resolves truePID ONCE per pty proxy, 2 s after it is
-        // created. A window reload re-creates the proxy for a pty whose shell
-        // is already running an agent, so truePID latches onto that agent; once
-        // the user quits it and starts another, truePID is a dead pid for good
-        // and the new agent is never a candidate. When it has died, fall back
-        // to the shell leader and its live children from the snapshot.
+        // created, and now falls back to the pty pid itself if that process
+        // has died. Older builds could latch a dead pid for good, so keep the
+        // plugin-side fallback: when truePID has died, use the shell leader
+        // and its live children from the snapshot.
         //
         // The same fallback covers truePID not being known YET. A freshly
         // created proxy only settles truePID after its 2 s delay, longer than
@@ -988,19 +988,8 @@ export class TabMonitor implements OnDestroy {
         // children. First AI match wins, so the most "active" candidate
         // (the foreground program itself) gets priority over its parent
         // shell when both look AI-ish.
-        const candidates: ChildProcessInfo[] = []
-        const seenPids = new Set<number>()
-        const pushCand = (pid: number) => {
-            if (pid > 0 && !seenPids.has(pid)) {
-                seenPids.add(pid)
-                candidates.push({ pid, ppid: -1, command: '' })
-            }
-        }
-        if (truePid !== null) {
-            pushCand(truePid)
-            for (const a of ancestorsOf(truePid, snapshot, 6)) pushCand(a)
-        }
-        for (const c of children) pushCand(c.pid)
+        const candidates: ChildProcessInfo[] = agentScanPids(truePid, children.map(c => c.pid), snapshot)
+            .map(pid => ({ pid, ppid: -1, command: '' }))
 
         const realCmds = await realCommandsFor(candidates.map(c => c.pid))
 
@@ -1012,6 +1001,22 @@ export class TabMonitor implements OnDestroy {
             if (!real) continue
             const match = detectAiToolFromCommand(real)
             if (match) { aiTool = match; aiPid = c.pid; aiCommandLine = real; break }
+        }
+
+        // truePID normally is the interactive shell, so the agent is a direct
+        // child. When it stopped on a launcher instead (login/sudo/screen/…
+        // with an unrecognised or multi-process child, or `sh -c …` / a
+        // profile script running a shell), the agent sits one level lower.
+        if (!aiTool && truePid !== null && isLauncherCommandLine(realCmds.get(truePid) ?? '')) {
+            const deeper = grandchildPids(children.map(c => c.pid), snapshot).filter(pid => !candidates.some(c => c.pid === pid))
+            if (deeper.length) {
+                const deeperCmds = await realCommandsFor(deeper)
+                for (const pid of deeper) {
+                    const real = deeperCmds.get(pid)
+                    const match = real ? detectAiToolFromCommand(real) : null
+                    if (match) { aiTool = match; aiPid = pid; aiCommandLine = real!; break }
+                }
+            }
         }
 
         // --- detection hysteresis -------------------------------------------
@@ -1873,6 +1878,113 @@ export function resolveForeground (
         }
     }
     return { pid: shellPid, childPids }
+}
+
+/**
+ * AI-tool scan candidates, in priority order: truePID, its ancestors (closest
+ * first, up to 6), then its direct children. Deduplicated, positive pids only.
+ * See makeState for why each group is there.
+ */
+export function agentScanPids (
+    truePid: number | null,
+    childPids: number[],
+    snapshot: ProcessTreeSnapshot,
+): number[] {
+    const out: number[] = []
+    const push = (pid: number) => {
+        if (pid > 0 && !out.includes(pid)) {
+            out.push(pid)
+        }
+    }
+    if (truePid !== null) {
+        push(truePid)
+        for (const a of ancestorsOf(truePid, snapshot, 6)) push(a)
+    }
+    for (const c of childPids) push(c)
+    return out
+}
+
+/** Children of `childPids` in the snapshot (one level below them), in order. */
+export function grandchildPids (childPids: number[], snapshot: ProcessTreeSnapshot): number[] {
+    const out: number[] = []
+    for (const [pid, ppid] of snapshot.pidParent) {
+        if (childPids.includes(ppid) && !out.includes(pid)) {
+            out.push(pid)
+        }
+    }
+    return out
+}
+
+// ---- copied from tabby-electron/src/truePid.ts --------------------------
+// The plugin can't import from the vendored package (it would pull another
+// package's sources into this plugin's typings build), so these are verbatim
+// copies. __tests__/truepid-sync.test.ts reads truePid.ts and fails if the
+// name sets or isNonInteractiveShellArgv drift apart.
+export const LAUNCH_SHELL_NAMES: ReadonlySet<string> = new Set([
+    'sh', 'bash', 'zsh', 'fish', 'dash', 'ash', 'ksh', 'mksh', 'pdksh', 'oksh', 'yash',
+    'tcsh', 'csh', 'nu', 'xonsh', 'elvish', 'ion', 'oil', 'osh',
+    'pwsh', 'powershell', 'cmd',
+])
+export const LAUNCH_WRAPPER_NAMES: ReadonlySet<string> = new Set([
+    'login', 'env', 'sudo', 'su', 'doas', 'script', 'nice', 'nohup', 'setsid', 'sg', 'newgrp', 'screen',
+    'wsl', 'wslhost', 'ubuntu', 'debian', 'kali',
+])
+
+export function isNonInteractiveShellArgv (argv: string[]): boolean {
+    // Options that consume the next token: bash/zsh -o/-O, bash --rcfile/
+    // --init-file, zsh --emulate, fish -C/--init-command.
+    const takesValue = new Set(['-o', '+o', '-O', '+O', '--rcfile', '--init-file', '--emulate', '-C', '--init-command'])
+    for (let i = 1; i < argv.length; i++) {
+        const a = argv[i]
+        if (a === '--') {
+            return i + 1 < argv.length
+        }
+        if (takesValue.has(a)) {
+            i++
+            continue
+        }
+        if (a === '--command') {
+            return true
+        }
+        if (a.startsWith('--') || a === '-' || a === '+') {
+            continue
+        }
+        if (/^[-+][a-zA-Z]+$/.test(a)) {
+            if (a.startsWith('-') && a.includes('c')) {
+                return true
+            }
+            if (a.startsWith('-') && a.includes('s')) {
+                return false // commands come from stdin: the user's terminal
+            }
+            continue
+        }
+        if (a) {
+            return true // first operand: a script path
+        }
+    }
+    return false
+}
+// ---- end of copy ---------------------------------------------------------
+
+/**
+ * Does this `ps` command line belong to a launcher rather than an interactive
+ * shell: a wrapper like login/sudo/screen, or a POSIX shell running `-c …` or
+ * a script (see isNonInteractiveShellArgv)? Windows shells never count: their
+ * argv isn't POSIX-style.
+ */
+export function isLauncherCommandLine (cmdline: string): boolean {
+    const argv = cmdline.trim().split(/\s+/).filter(Boolean)
+    if (!argv.length) {
+        return false
+    }
+    const name = (argv[0].split(/[\\/]/).pop() ?? '').replace(/^-/, '').toLowerCase().replace(/\.exe$/, '')
+    if (LAUNCH_WRAPPER_NAMES.has(name)) {
+        return true
+    }
+    if (!LAUNCH_SHELL_NAMES.has(name) || ['pwsh', 'powershell', 'cmd'].includes(name)) {
+        return false
+    }
+    return isNonInteractiveShellArgv(argv)
 }
 
 function ancestorsOf (pid: number, snapshot: ProcessTreeSnapshot, maxDepth: number): number[] {
