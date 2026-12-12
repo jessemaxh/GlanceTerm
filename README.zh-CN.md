@@ -41,6 +41,7 @@
 - 🔄 **重启不丢** —— 重开后每个 agent 恢复到它**之前那个**会话(`claude --resume`、`codex resume`、`opencode --session`)
 - 🤖 **多 agent** —— Claude Code 一等公民且已测试;Codex / Gemini CLI / opencode 也有 adapter
 - 🌳 **Worktree 隔离(可选)** —— 右键让 agent 在自己的 git worktree + 分支里跑,多个 agent 同时改一个工程互不冲突;关掉干净的自动清理,其余在管理面板里统一管
+- 🌐 **远程访问(可选)** —— 在手机或另一台电脑的浏览器里查看任意标签页、直接输入,走家里局域网或 Tailscale
 - 🧩 **零工作流改动** —— 照样敲 `claude`,hook 首次启动自动装
 - 📊 **Token 用量** —— in / cache / out 按 agent · 会话 · 项目拆分,支持 CSV 导出
 - 🛡️ **可选自动批准**(有审计日志,**默认关**)· 📸 **截图直接粘给 agent** · 旁边开 shell
@@ -56,6 +57,26 @@
 │   needs you    │                                  │
 └────────────────┴──────────────────────────────────┘
 ```
+
+## 🌐 远程访问(可选)
+
+不在电脑前?用**手机或另一台电脑的浏览器**打开你的标签页 —— 看到所有标签页,点开任意一个直接输入。
+另一台设备上什么都不用装。
+
+<p align="center">
+  <img src="assets/screenshots/remote-web.png" alt="GlanceTerm 远程访问:桌面浏览器和手机" width="900">
+</p>
+
+- **默认关闭。** 在侧栏 ⚙ → **Remote Access** 里打开,设置用户名和密码。
+- **只在你勾选的网络上提供** —— 家里的 Wi-Fi / 有线网和 **Tailscale**;绝不暴露到公网。出门在外想用,就让两台设备都登录 Tailscale。
+- **全程 HTTPS** —— 用 Mac 本机生成、只能用于内网地址的证书(每台设备装一次,登录页有步骤说明),或者用 tailnet 自带的证书。
+- **手机好用** —— 底部按键栏提供 Esc、Tab、Ctrl、方向键、回车和 Ctrl+C,能直接操作 agent 的菜单和确认提示。
+- **一切在你掌控** —— 设置里列出每台已登录设备的 IP 和电脑名,点 Revoke 立刻下线;登录有防暴力破解限制。
+- **不用时零开销** —— 只有浏览器连着时才转发终端输出。
+
+<p align="center">
+  <img src="assets/screenshots/remote-settings.png" alt="Remote Access 设置:已批准的网络及地址、已登录设备" width="560">
+</p>
 
 ## 安装
 

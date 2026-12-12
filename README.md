@@ -42,6 +42,7 @@ and **one click jumps you to the tab that needs you**.
 - 🔄 **Restart-safe** — reopen and every agent resumes its *exact* prior session (`claude --resume`, `codex resume`, `opencode --session`)
 - 🤖 **Multi-agent** — Claude Code first-class & tested; Codex / Gemini CLI / opencode adapters too
 - 🌳 **Worktree isolation (optional)** — right-click → run an agent in its own git worktree + branch, so several agents work one project without clobbering each other; auto-cleans a clean one on close, with a manager panel for the rest
+- 🌐 **Remote access (opt-in)** — check on and type into any tab from a browser on your phone or another computer, over your home network or Tailscale
 - 🧩 **Zero workflow change** — keep typing `claude`; the hook self-installs on first launch
 - 📊 **Token usage** — in / cache / out per agent · session · project, with CSV export
 - 🛡️ **Opt-in auto-approve** (audit-logged, **off by default**) · 📸 **screenshot-to-paste** · split shell
@@ -57,6 +58,27 @@ and **one click jumps you to the tab that needs you**.
 │   needs you    │                                  │
 └────────────────┴──────────────────────────────────┘
 ```
+
+## 🌐 Remote access (opt-in)
+
+Away from your desk? Open your tabs from a **browser on your phone or another
+computer** — see every tab, open one, and type into it. Nothing to install on the
+other device.
+
+<p align="center">
+  <img src="assets/screenshots/remote-web.png" alt="GlanceTerm remote access in a desktop browser and on a phone" width="900">
+</p>
+
+- **Off by default.** Turn it on in the sidebar ⚙ → **Remote Access** and set a username + password.
+- **Only on networks you tick** — your home Wi-Fi / Ethernet and **Tailscale**; never the public internet. To use it away from home, put both devices on Tailscale.
+- **HTTPS everywhere**, with a certificate authority created on your Mac and limited to private addresses (install it once per device — the login page walks you through it), or your tailnet's certificate.
+- **Phone-friendly** — a key bar adds Esc, Tab, Ctrl, arrows, Enter and Ctrl+C for agent menus and prompts.
+- **You stay in control** — settings show each signed-in device with its IP and computer name, and Revoke signs it out instantly. Logins are rate-limited.
+- **No cost when unused** — terminal output is mirrored only while a browser is connected.
+
+<p align="center">
+  <img src="assets/screenshots/remote-settings.png" alt="Remote Access settings: approved networks with their addresses, and signed-in devices" width="560">
+</p>
 
 ## Install
 
