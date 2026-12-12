@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.3.19](https://github.com/jessemaxh/GlanceTerm/compare/v0.3.18...v0.3.19) (2026-12-12)
+
+
+### Features
+
+* **remote:** view and control GlanceTerm tabs from a browser (LAN + Tailscale) ([#144](https://github.com/jessemaxh/GlanceTerm/issues/144)) ([66e4130](https://github.com/jessemaxh/GlanceTerm/commit/66e41308b569a2284629854127049f63de321693))
+
+
+### Bug Fixes
+
+* **auto-resume:** never replay into a tab that re-attached to a live pty ([#146](https://github.com/jessemaxh/GlanceTerm/issues/146)) ([028505a](https://github.com/jessemaxh/GlanceTerm/commit/028505ad8413a224fcd2ed5932f74237ec6a4a16))
+* **perf:** restart the GPU process when a renderer's compositor spins ([#147](https://github.com/jessemaxh/GlanceTerm/issues/147)) ([cde83b5](https://github.com/jessemaxh/GlanceTerm/commit/cde83b5df1510b7ab1471c25db9286baf118bd88))
+* **pty:** keep truePID on the shell instead of descending into running programs ([#148](https://github.com/jessemaxh/GlanceTerm/issues/148)) ([addac67](https://github.com/jessemaxh/GlanceTerm/commit/addac678e6c9c33444c6b9201eebd2651c9e3951))
+* **sidebar:** follow a tab's session after Claude moves it to the background ([#142](https://github.com/jessemaxh/GlanceTerm/issues/142)) ([f0205f8](https://github.com/jessemaxh/GlanceTerm/commit/f0205f8dc62de2423d954da90df169e8c6e4351c))
+* **terminal:** recover the WebGL renderer after a GPU context loss ([#145](https://github.com/jessemaxh/GlanceTerm/issues/145)) ([6b9680a](https://github.com/jessemaxh/GlanceTerm/commit/6b9680a51ba8ae5a6f1653a4962b582c60a7adce))
+
 ## [0.3.18](https://github.com/jessemaxh/GlanceTerm/compare/v0.3.17...v0.3.18) (2026-11-13)
 
 
