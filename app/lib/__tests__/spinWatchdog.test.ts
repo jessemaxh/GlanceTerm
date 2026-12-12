@@ -69,6 +69,32 @@ describe('SpinWatchdog glue', () => {
         expect(fake.ipcHandlers.has(SET_ENABLED_CHANNEL)).toBe(true)
     })
 
+    describe('held-back log lines', () => {
+        it('are released by the first renderer report even while disabled, then written directly', () => {
+            const wd = make()
+            wd.applyConfig({ ai: { gpuSpinWatchdog: false } })
+            wd.onGpuGone('crashed', 1)
+            expect(logs).toHaveLength(0)
+            fake.ipcHandlers.get(SET_ENABLED_CHANNEL)!({}, false)
+            expect(logs.some(l => l.includes('not caused by us'))).toBe(true)
+            const n = logs.length
+            wd.onGpuGone('crashed', 1)
+            expect(logs).toHaveLength(n + 1)
+            expect(wd.isEnabled).toBe(false)
+        })
+
+        it('are released by a one-shot timer when no renderer reports', async () => {
+            vi.useFakeTimers()
+            const wd = make()
+            wd.applyConfig({ encrypted: true } as any)
+            wd.onGpuGone('crashed', 1)
+            expect(logs).toHaveLength(0)
+            await vi.advanceTimersByTimeAsync(30_000)
+            expect(logs.some(l => l.includes('not caused by us'))).toBe(true)
+            expect(wd.isEnabled).toBe(false)
+        })
+    })
+
     describe('killGpu guards', () => {
         it('kills the GPU process with SIGTERM', () => {
             fake.metrics = [{ pid: 101, type: 'Tab', cpu: {} }, { pid: 555, type: 'GPU', cpu: {} }]

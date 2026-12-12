@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { SpinDetector, SpinConfig, SpinEvent, DEFAULT_SPIN_CONFIG, RendererSample, spinConfigFromEnv } from '../spinDetector'
+import { SpinDetector, SpinConfig, SpinEvent, DEFAULT_SPIN_CONFIG, RendererSample, spinConfigFromEnv, MAX_INCONCLUSIVE_STREAK } from '../spinDetector'
 
 const S = 1000
 const MIN = 60 * S
@@ -41,6 +41,16 @@ class Harness {
 }
 
 const kinds = (evs: SpinEvent[], kind: SpinEvent['kind']) => evs.filter(e => e.kind === kind)
+
+/** Step until a kill happens (true) or `maxMs` passes (false). */
+function runUntilKill (h: Harness, maxMs: number): boolean {
+    for (let t = 0; t < maxMs; t += h.det.cfg.intervalMs) {
+        if (kinds(h.run(h.det.cfg.intervalMs), 'kill').length) {
+            return true
+        }
+    }
+    return false
+}
 
 function setup (renderers: FakeRenderer[], cfg: Partial<SpinConfig> = {}): Harness {
     const h = new Harness(new SpinDetector({ ...DEFAULT_SPIN_CONFIG, ...cfg }), renderers)
@@ -198,6 +208,79 @@ describe('SpinDetector', () => {
         expect(v[0].inconclusive).toBe(true)
         expect(v[0].results[0].effective).toBeNull()
         expect(v[0].results[0].afterMainPct).toBeCloseTo(60, 0)
+        expect(h.det.ineffectiveCount).toBe(0)
+    })
+
+    it('waits for a main-thread reading on verify instead of going inconclusive at once', () => {
+        const r = new FakeRenderer(101, 105, 5)
+        const h = setup([r])
+        h.run(10 * MIN)
+        expect(kinds(h.events, 'kill')).toHaveLength(1)
+        r.procPct = 10
+        r.mainReadable = false // probes time out for a while after the restart
+        expect(kinds(h.run(4 * MIN), 'verified')).toHaveLength(0)
+        r.mainReadable = true
+        const v = kinds(h.run(3 * MIN), 'verified') as any[]
+        expect(v).toHaveLength(1)
+        expect(v[0].inconclusive).toBe(false)
+        expect(v[0].effective).toBe(true)
+        expect(v[0].results[0].afterMainPct).toBeCloseTo(5, 0)
+    })
+
+    it('goes inconclusive only at the 3x cap when the main thread stays unreadable', () => {
+        const r = new FakeRenderer(101, 105, 5)
+        const h = setup([r])
+        h.run(10 * MIN)
+        r.mainReadable = false
+        expect(kinds(h.run(8.5 * MIN), 'verified')).toHaveLength(0)
+        const v = kinds(h.run(1 * MIN), 'verified') as any[]
+        expect(v).toHaveLength(1)
+        expect(v[0].inconclusive).toBe(true)
+        expect(v[0].results[0].afterMainPct).toBeNull()
+        expect(h.det.ineffectiveCount).toBe(0)
+    })
+
+    it('counts the next verify as ineffective after too many inconclusive ones in a row, so the give-up still bounds it', () => {
+        const r = new FakeRenderer(101, 105, 5)
+        const h = setup([r], { cooldownMs: 0 })
+        const verified: any[] = []
+        for (let cycle = 0; cycle < 2 * (MAX_INCONCLUSIVE_STREAK + 1) + 2; cycle++) {
+            r.mainPct = 5
+            if (!runUntilKill(h, 30 * MIN)) {
+                break
+            }
+            // Every restart is followed by unrelated main-thread work.
+            r.mainPct = 60
+            verified.push(...kinds(h.run(3.5 * MIN), 'verified'))
+        }
+        const streak = MAX_INCONCLUSIVE_STREAK
+        expect(verified.slice(0, streak).every(v => v.inconclusive)).toBe(true)
+        expect(verified[streak]).toMatchObject({ inconclusive: false, effective: false, forcedIneffective: true, ineffectiveCount: 1 })
+        expect(verified.slice(streak + 1, 2 * streak + 1).every(v => v.inconclusive)).toBe(true)
+        expect(verified[2 * streak + 1]).toMatchObject({ forcedIneffective: true, ineffectiveCount: 2 })
+        expect(h.det.hasGivenUp).toBe(true)
+        expect(kinds(h.events, 'kill')).toHaveLength(2 * (streak + 1))
+    })
+
+    it('a judged verify resets the inconclusive streak', () => {
+        const r = new FakeRenderer(101, 105, 5)
+        const h = setup([r], { cooldownMs: 0 })
+        const verified: any[] = []
+        const cycle = (afterMain: number, afterProc: number) => {
+            r.mainPct = 5
+            r.procPct = 105
+            expect(runUntilKill(h, 30 * MIN)).toBe(true)
+            r.mainPct = afterMain
+            r.procPct = afterProc
+            verified.push(...kinds(h.run(3.5 * MIN), 'verified'))
+        }
+        for (let i = 0; i < MAX_INCONCLUSIVE_STREAK; i++) {
+            cycle(60, 110)
+        }
+        cycle(5, 10) // effective
+        cycle(60, 110) // inconclusive again, streak restarted
+        expect(verified.map(v => v.inconclusive)).toEqual([true, true, true, false, true])
+        expect(verified[3].effective).toBe(true)
         expect(h.det.ineffectiveCount).toBe(0)
     })
 

@@ -40,6 +40,8 @@ import { SpinDetector, SpinEvent, SpinReport, RendererSample, spinConfigFromEnv 
 const LOG_AREA = 'spin-watchdog'
 const MAIN_THREAD_PROBE_TIMEOUT_MS = 5000
 const QUIET_LOG_MS = 30 * 60_000
+/** Fallback for releasing held-back startup log lines when no renderer reports. */
+const DEFERRED_LOG_FLUSH_MS = 30_000
 /** Don't restart the GPU within this long after a GPU loss we did not cause. */
 export const GPU_LOSS_QUIET_MS = 15 * 60_000
 /** A GPU 'child-process-gone' this soon after our own SIGTERM is ours. */
@@ -131,7 +133,14 @@ export class SpinWatchdog {
                 this.onGpuGone(details.reason, details.exitCode)
             }
         })
+        // Held-back lines are released by whichever comes first: the first
+        // renderer report (proof a renderer ran DebugLog.init() and rotated
+        // the log), the first tick, or this one-shot timer. Independent of
+        // the toggle, so lines like a foreign GPU loss are not lost when the
+        // watchdog is off.
+        setTimeout(() => this.flushDeferred(), DEFERRED_LOG_FLUSH_MS).unref()
         ipcMain.on(SET_ENABLED_CHANNEL, (_event, value: unknown) => {
+            this.flushDeferred()
             if (typeof value === 'boolean') {
                 this.setRendererSetting(value)
             }
@@ -209,13 +218,7 @@ export class SpinWatchdog {
 
     /** @internal exported for tests */
     async tick (): Promise<void> {
-        if (this.deferred) {
-            const held = this.deferred
-            this.deferred = null
-            for (const line of held) {
-                this.log(line)
-            }
-        }
+        this.flushDeferred()
         if (this.running || !this.enabled || this.detector.hasGivenUp) {
             return
         }
@@ -339,6 +342,8 @@ export class SpinWatchdog {
                 const detail = ev.results.map(r => `${r.label ?? '?'} pid=${r.pid} ${f1(r.beforePct)}% -> ${f1(r.afterPct)}% (main-thread ${r.afterMainPct === null ? '?' : f1(r.afterMainPct) + '%'})`).join('; ')
                 if (ev.inconclusive) {
                     this.log(`verify: inconclusive, not counted (${detail || 'trigger renderers gone'}); renderer gone or main thread busy after the restart`)
+                } else if (ev.forcedIneffective) {
+                    this.log(`verify: inconclusive again, counted as INEFFECTIVE after too many inconclusive checks in a row (${detail || 'trigger renderers gone'}); ineffective so far=${ev.ineffectiveCount}`)
                 } else {
                     this.log(`verify: ${ev.effective ? 'EFFECTIVE' : 'INEFFECTIVE'} (${detail}); ineffective so far=${ev.ineffectiveCount}`)
                 }
@@ -377,6 +382,17 @@ export class SpinWatchdog {
         }
         this.lastQuietLog.set(key, now)
         this.log(msg)
+    }
+
+    private flushDeferred (): void {
+        if (!this.deferred) {
+            return
+        }
+        const held = this.deferred
+        this.deferred = null
+        for (const line of held) {
+            this.deps.log(line)
+        }
     }
 
     private log (msg: string): void {

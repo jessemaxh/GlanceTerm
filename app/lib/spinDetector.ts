@@ -88,7 +88,7 @@ export type SpinEvent =
     | { kind: 'blocked', reports: SpinReport[], reason: string }
     /** Result of the post-kill check. Inconclusive (not counted) when no
      *  trigger renderer could be judged: all gone, or all busy after the kill. */
-    | { kind: 'verified', effective: boolean, inconclusive: boolean, results: VerifyResult[], ineffectiveCount: number }
+    | { kind: 'verified', effective: boolean, inconclusive: boolean, forcedIneffective?: boolean, results: VerifyResult[], ineffectiveCount: number }
     /** Too many ineffective kills: the watchdog stops acting for this session. */
     | { kind: 'gave-up', ineffectiveCount: number }
 
@@ -96,6 +96,9 @@ export type SpinEvent =
 function pct (cpuSec: number, wallMs: number): number {
     return wallMs > 0 ? cpuSec * 1000 / wallMs * 100 : 0
 }
+
+/** Consecutive inconclusive verifies tolerated; the next one counts as ineffective. */
+export const MAX_INCONCLUSIVE_STREAK = 3
 
 interface Point {
     t: number
@@ -114,6 +117,7 @@ export class SpinDetector {
     private lastActionAt: number | null = null
     private pending: PendingVerify | null = null
     private ineffective = 0
+    private inconclusiveStreak = 0
     private gaveUp = false
 
     constructor (public readonly cfg: SpinConfig = DEFAULT_SPIN_CONFIG) { }
@@ -139,6 +143,7 @@ export class SpinDetector {
         this.resetHistory()
         this.gaveUp = false
         this.ineffective = 0
+        this.inconclusiveStreak = 0
     }
 
     /**
@@ -274,6 +279,7 @@ export class SpinDetector {
         const pending = this.pending!
         const results: VerifyResult[] = []
         let waiting = false
+        const capped = now - pending.actionAt >= this.cfg.verifyDelayMs * 3
         for (const [pid, before] of pending.before) {
             const pts = this.history.get(pid)
             if (!pts) {
@@ -287,7 +293,19 @@ export class SpinDetector {
                 continue
             }
             const afterPct = pct(last.proc - first.proc, span)
-            const afterMainPct = first.main !== undefined && last.main !== undefined ? pct(last.main - first.main, span) : null
+            // Main-thread average over the post-kill points that have a
+            // reading (a probe can time out or still be in flight on any one
+            // sample). No usable reading yet: wait, like for missing data,
+            // up to the 3x cap, instead of giving up on judging at once.
+            const withMain = pts.filter(p => p.main !== undefined)
+            const mFirst = withMain[0]
+            const mLast = withMain[withMain.length - 1]
+            const mainSpan = withMain.length >= 2 ? mLast.t - mFirst.t : 0
+            const afterMainPct = mainSpan >= this.cfg.verifyDelayMs / 2 ? pct(mLast.main! - mFirst.main!, mainSpan) : null
+            if (afterMainPct === null && !capped) {
+                waiting = true
+                continue
+            }
             // Unrelated work on the main thread (an output storm, a busy
             // agent UI) also burns renderer CPU and would read as "the
             // restart did not help". Don't judge, so it can't use up the
@@ -300,19 +318,29 @@ export class SpinDetector {
             results.push({ pid, label: before.label, beforePct: before.procPct, afterPct, afterMainPct, effective })
         }
         const judged = results.filter(r => r.effective !== null)
-        if (!judged.length && waiting && now - pending.actionAt < this.cfg.verifyDelayMs * 3) {
+        if (!judged.length && waiting && !capped) {
             return [] // keep waiting a little for the slow ones
         }
         this.pending = null
+        let forcedIneffective = false
         if (!judged.length) {
-            return [{ kind: 'verified', effective: false, inconclusive: true, results, ineffectiveCount: this.ineffective }]
+            // Inconclusive results never count, so a trigger that keeps
+            // ending up unjudgeable could restart the GPU once an hour
+            // forever. Bound it: after MAX_INCONCLUSIVE_STREAK in a row, the
+            // next one counts as ineffective, so the give-up still applies.
+            this.inconclusiveStreak++
+            if (this.inconclusiveStreak <= MAX_INCONCLUSIVE_STREAK) {
+                return [{ kind: 'verified', effective: false, inconclusive: true, results, ineffectiveCount: this.ineffective }]
+            }
+            forcedIneffective = true
         }
-        const effective = judged.every(r => r.effective)
+        this.inconclusiveStreak = 0
+        const effective = !forcedIneffective && judged.every(r => r.effective)
         const events: SpinEvent[] = []
         if (!effective) {
             this.ineffective++
         }
-        events.push({ kind: 'verified', effective, inconclusive: false, results, ineffectiveCount: this.ineffective })
+        events.push({ kind: 'verified', effective, inconclusive: false, forcedIneffective, results, ineffectiveCount: this.ineffective })
         if (this.ineffective >= this.cfg.maxIneffective) {
             this.gaveUp = true
             events.push({ kind: 'gave-up', ineffectiveCount: this.ineffective })
