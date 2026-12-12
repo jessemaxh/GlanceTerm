@@ -203,9 +203,13 @@ describe('WebglRendererController', () => {
         timers.advance(1)
         expect(h.webgls).toHaveLength(2)
         expect(ctl.addon).toBe(h.webgls[1])
-        expect(h.webgls[1].clears).toBe(1)
+        // The shared atlas is not cleared per terminal; the settle pass does it.
+        expect(h.webgls[1].clears).toBe(0)
         expect(h.redraws).toBe(2)
         expect(ctl.mode).toBe('webgl')
+        timers.advance(500)
+        expect(h.webgls[1].clears).toBe(1)
+        expect(h.redraws).toBe(3)
     })
 
     it('reacts to the DOM webglcontextlost event (deferred) and ignores duplicates', () => {
@@ -296,7 +300,7 @@ describe('WebglRendererController', () => {
         expect(h.webgls[0].clears).toBe(1)
         timers.advance(1000)
         ctl.clearTextureAtlas()
-        expect(h.webgls[1].clears).toBe(2)
+        expect(h.webgls[1].clears).toBe(1)
     })
 
     it('dispose cancels pending recreation and removes listeners', () => {
@@ -376,6 +380,8 @@ describe('WebglRendererController', () => {
         expect(ctl.mode).toBe('webgl')
         expect(h.canvases[0].disposed).toBe(true)
         expect(ctl.addon).toBe(h.webgls[0])
+        expect(h.webgls[0].clears).toBe(0)
+        timers.advance(500)
         expect(h.webgls[0].clears).toBe(1)
     })
 
@@ -473,6 +479,9 @@ describe('RecreateQueue', () => {
         expect(ran).toEqual(['v1', 'v2'])
         timers.advance(300)
         expect(ran).toEqual(['v1', 'v2', 'h1', 'h2', 'h3'])
+        // Only the (debounced) settle timer is left.
+        expect(timers.pendingCount).toBe(1)
+        timers.advance(500)
         expect(timers.pendingCount).toBe(0)
     })
 
@@ -555,5 +564,77 @@ describe('probeWebgl2', () => {
         withContext(gl, () => expect(probeWebgl2()).toBe(true))
         expect(state.deleted).toBe(1)
         expect(state.released).toBe(true)
+    })
+})
+
+describe('settle pass', () => {
+    function multi (n: number, hidden: number[] = []) {
+        const timers = new FakeTimers()
+        const queue = new RecreateQueue(150, timers, 500)
+        const terms = Array.from({ length: n }, (_, i) => {
+            const h = makeHost({ visible: () => !hidden.includes(i) })
+            const ctl = new WebglRendererController(h.host, new FakeEventTarget(), queue, options, timers)
+            ctl.start()
+            return { h, ctl }
+        })
+        return { timers, queue, terms }
+    }
+
+    it('runs once after a burst of recreations and covers every terminal, hidden ones included', () => {
+        const { timers, terms } = multi(4, [2, 3])
+        // One GPU process: everything is lost at once.
+        for (const t of terms) {
+            t.h.webgls[0].loseContext()
+        }
+        // Recreations at 1000, 1150, 1300, 1450; no atlas clears during the burst.
+        timers.advance(1450)
+        expect(terms.every(t => t.h.webgls.length === 2)).toBe(true)
+        expect(terms.every(t => t.h.webgls[1].clears === 0)).toBe(true)
+        timers.advance(499)
+        expect(terms.every(t => t.h.webgls[1].clears === 0)).toBe(true)
+        timers.advance(1)
+        expect(terms.map(t => t.h.webgls[1].clears)).toEqual([1, 1, 1, 1])
+        const redraws = terms.map(t => t.h.redraws)
+        // Never re-triggered by itself.
+        timers.advance(3_600_000)
+        expect(terms.map(t => t.h.webgls[1].clears)).toEqual([1, 1, 1, 1])
+        expect(terms.map(t => t.h.redraws)).toEqual(redraws)
+        expect(timers.pendingCount).toBe(0)
+    })
+
+    it('also repaints terminals that were not recreated', () => {
+        const { timers, terms } = multi(3)
+        terms[0].h.webgls[0].loseContext()
+        timers.advance(1000 + 500)
+        expect(terms[1].h.webgls[0].clears).toBe(1)
+        expect(terms[2].h.webgls[0].clears).toBe(1)
+        expect(terms[0].h.webgls[1].clears).toBe(1)
+    })
+
+    it('a later job starts a new settle pass; a disposed terminal is skipped', () => {
+        const { timers, terms } = multi(2)
+        terms[0].h.webgls[0].loseContext()
+        timers.advance(1500)
+        expect(terms[1].h.webgls[0].clears).toBe(1)
+        terms[0].ctl.dispose()
+        terms[1].h.webgls[0].loseContext()
+        timers.advance(1500)
+        expect(terms[1].h.webgls[1].clears).toBe(1)
+        expect(terms[0].h.webgls[1].clears).toBe(1)
+        expect(terms[0].h.webgls[1].disposed).toBe(true)
+    })
+
+    it('one throwing terminal does not skip the others', () => {
+        const { timers, terms } = multi(3)
+        terms[0].h.host.redraw = () => {
+            throw new Error('boom')
+        }
+        terms[0].h.webgls[0].clearTextureAtlas = () => {
+            throw new Error('boom')
+        }
+        terms[1].h.webgls[0].loseContext()
+        timers.advance(1500)
+        expect(terms[2].h.webgls[0].clears).toBe(1)
+        expect(terms[1].h.webgls[1].clears).toBe(1)
     })
 })

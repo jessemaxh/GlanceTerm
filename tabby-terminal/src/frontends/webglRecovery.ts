@@ -95,6 +95,11 @@ export const defaultRecoveryOptions: RecoveryOptions = {
     displayChangeUpgradeDelayMs: 2000,
 }
 
+/** Something the queue repaints in its settle pass (one per terminal). */
+export interface Settleable {
+    settle: () => void
+}
+
 interface QueueEntry {
     notBefore: number
     isVisible: () => boolean
@@ -105,16 +110,37 @@ interface QueueEntry {
  * Runs queued jobs one at a time, at least spacingMs apart. A job never runs
  * before its notBefore time. Among the jobs that are due, a visible terminal
  * goes first; otherwise the oldest job goes first.
+ *
+ * Settle pass: settleDelayMs after the last job of a burst ran, every
+ * registered terminal (visible or not, recreated or not) gets its texture
+ * atlas cleared and all rows repainted, in one synchronous loop. xterm shares
+ * one texture atlas between all terminals with the same font/theme config.
+ * Clearing it from one terminal resets the shared glyph pages, but only that
+ * terminal drops its render model; the others keep cell vertices that point
+ * at the old glyph positions and draw wrong glyph fragments once the pages
+ * are re-uploaded. Clearing every terminal in the same task, before any frame
+ * renders, keeps all models consistent with the atlas.
  */
 export class RecreateQueue {
     private entries: QueueEntry[] = []
     private timer: any = undefined
     private lastRunAt = -Infinity
+    private settleables = new Set<Settleable>()
+    private settleTimer: any = undefined
 
     constructor (
         private spacingMs = 150,
         private timers: Timers = defaultTimers,
+        private settleDelayMs = 500,
     ) { }
+
+    /** Adds a terminal to the settle pass. Returns the function that removes it. */
+    register (settleable: Settleable): () => void {
+        this.settleables.add(settleable)
+        return () => {
+            this.settleables.delete(settleable)
+        }
+    }
 
     get size (): number {
         return this.entries.length
@@ -171,6 +197,25 @@ export class RecreateQueue {
         } catch {
             // Jobs handle their own errors; never let one stall the queue.
         }
+        this.armSettle()
+    }
+
+    /** Debounced: a burst of jobs leads to one settle pass after its last job. */
+    private armSettle (): void {
+        if (this.settleTimer !== undefined) {
+            this.timers.clearTimeout(this.settleTimer)
+        }
+        this.settleTimer = this.timers.setTimeout(() => {
+            this.settleTimer = undefined
+            // Settling never enqueues jobs, so it cannot re-trigger itself.
+            for (const s of [...this.settleables]) {
+                try {
+                    s.settle()
+                } catch {
+                    // One broken terminal must not skip the others.
+                }
+            }
+        }, this.settleDelayMs)
     }
 }
 
@@ -224,6 +269,8 @@ export class WebglRendererController {
     private disposed = false
     private _mode: RendererMode = 'webgl'
 
+    private unregisterSettle?: () => void
+
     private onDomContextLost = () => {
         // Let xterm's own listener on the canvas run first, then replace the
         // addon. Waiting for onContextLoss would leave the terminal black for
@@ -258,6 +305,7 @@ export class WebglRendererController {
         // webglcontextlost does not bubble; a capture listener on an ancestor
         // still sees it.
         this.eventTarget?.addEventListener('webglcontextlost', this.onDomContextLost, { capture: true })
+        this.unregisterSettle = this.queue.register(this)
         if (!this.tryLoadWebgl()) {
             this.fallBack('WebGL renderer could not be created')
         }
@@ -265,6 +313,19 @@ export class WebglRendererController {
 
     clearTextureAtlas (): void {
         this.current?.clearTextureAtlas()
+    }
+
+    /** Called by the queue's settle pass, for every terminal at once. */
+    settle (): void {
+        if (this.disposed) {
+            return
+        }
+        try {
+            this.current?.clearTextureAtlas()
+        } catch (error) {
+            this.host.log('warn', 'Clearing the texture atlas failed', error)
+        }
+        this.safeRedraw()
     }
 
     /**
@@ -313,6 +374,8 @@ export class WebglRendererController {
         }
         this.disposed = true
         this.eventTarget?.removeEventListener('webglcontextlost', this.onDomContextLost, { capture: true })
+        this.unregisterSettle?.()
+        this.unregisterSettle = undefined
         if (this.deferredLoss !== undefined) {
             this.timers.clearTimeout(this.deferredLoss)
             this.deferredLoss = undefined
@@ -337,7 +400,10 @@ export class WebglRendererController {
         const addon = this.tryLoadWebgl()
         if (addon) {
             this.host.log('info', 'WebGL renderer recreated')
-            addon.clearTextureAtlas()
+            // No clearTextureAtlas() here: the atlas is shared with the other
+            // terminals and clearing it from one corrupts the rest. A fresh
+            // renderer uploads every atlas page anyway; the queue's settle
+            // pass clears and repaints all terminals together afterwards.
             this.safeRedraw()
             return
         }
@@ -380,7 +446,7 @@ export class WebglRendererController {
         }
         this.failedAttempts = 0
         this.host.log('info', 'Switched back to the WebGL renderer')
-        addon.clearTextureAtlas()
+        // See recreate(): the settle pass handles the atlas.
         this.safeRedraw()
     }
 
@@ -423,7 +489,6 @@ export class WebglRendererController {
             this.current = addon
             this._mode = 'fallback'
             this.host.log('warn', `${reason}; using the canvas renderer for this terminal`)
-            addon.clearTextureAtlas()
         } catch (error) {
             this.safeDispose(addon)
             this.current = undefined
