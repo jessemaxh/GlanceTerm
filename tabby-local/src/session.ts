@@ -57,6 +57,17 @@ export class Session extends BaseSession {
      * the original spawn — we can't change a live process's env vars).
      */
     public readonly glancetermTabId: string = randomUUID()
+    /**
+     * GlanceTerm — where this session's PTY came from. `'restored'` means
+     * `start()` re-attached to a PTY that already existed in the main process
+     * (renderer/window reload, tab moved to another window): the shell and
+     * whatever runs in it (often a live `claude`) are NOT new. `'spawned'`
+     * means a brand-new shell was started — including an app restart, where
+     * the persisted `restoreFromPTYID` no longer exists and we fall through to
+     * spawn. `'pending'` until `start()` has decided. The ai-sidebar
+     * AutoResumeService only types a resume command into `'spawned'` sessions.
+     */
+    ptyOrigin: 'pending' | 'spawned' | 'restored' = 'pending'
 
     constructor (
         injector: Injector,
@@ -74,6 +85,9 @@ export class Session extends BaseSession {
         if (options.restoreFromPTYID) {
             pty = await this.ptyInterface.restore(options.restoreFromPTYID)
             options.restoreFromPTYID = null
+            if (pty) {
+                this.ptyOrigin = 'restored'
+            }
         }
 
         if (!pty) {
@@ -131,6 +145,7 @@ export class Session extends BaseSession {
             })
 
             this.guessedCWD = cwd ?? null
+            this.ptyOrigin = 'spawned'
         }
 
         this.pty = pty
