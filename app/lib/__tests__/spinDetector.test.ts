@@ -185,6 +185,54 @@ describe('SpinDetector', () => {
         expect(v[0].results.find(r => r.pid === 101).effective).toBe(true)
     })
 
+    it('does not count a verify whose main thread was busy after the kill (unrelated load)', () => {
+        const r = new FakeRenderer(101, 105, 5)
+        const h = setup([r])
+        h.run(10 * MIN)
+        // An output storm starts right after the restart: CPU stays high, but
+        // the main thread is the one working.
+        r.procPct = 110
+        r.mainPct = 60
+        const v = kinds(h.run(4 * MIN), 'verified') as any[]
+        expect(v).toHaveLength(1)
+        expect(v[0].inconclusive).toBe(true)
+        expect(v[0].results[0].effective).toBeNull()
+        expect(v[0].results[0].afterMainPct).toBeCloseTo(60, 0)
+        expect(h.det.ineffectiveCount).toBe(0)
+    })
+
+    it('postpones a kill while the caller blocks it, then acts once unblocked', () => {
+        const r = new FakeRenderer(101, 105, 5)
+        const det = new SpinDetector(DEFAULT_SPIN_CONFIG)
+        let now = 0
+        det.observe(now, [r.sample()])
+        const evs: SpinEvent[] = []
+        for (let i = 0; i < 30; i++) {
+            now += 30 * S
+            r.advance(30 * S)
+            evs.push(...det.observe(now, [r.sample()], now < 13 * MIN ? 'recent GPU crash' : undefined))
+        }
+        const blocked = kinds(evs, 'blocked') as any[]
+        expect(blocked.length).toBeGreaterThan(0)
+        expect(blocked[0].reason).toBe('recent GPU crash')
+        const killIdx = evs.findIndex(e => e.kind === 'kill')
+        expect(killIdx).toBeGreaterThan(evs.lastIndexOf(blocked[blocked.length - 1]))
+        expect(kinds(evs, 'kill')).toHaveLength(1)
+    })
+
+    it('rearm() lifts a give-up', () => {
+        const r = new FakeRenderer(101, 105, 5)
+        const h = setup([r])
+        h.run(90 * MIN)
+        expect(h.det.hasGivenUp).toBe(true)
+        h.det.rearm()
+        expect(h.det.hasGivenUp).toBe(false)
+        expect(h.det.ineffectiveCount).toBe(0)
+        // The hourly rate limit still applies from the last kill (at 70 min).
+        expect(kinds(h.run(30 * MIN), 'kill')).toHaveLength(0)
+        expect(kinds(h.run(20 * MIN), 'kill')).toHaveLength(1)
+    })
+
     it('treats a counter that goes backwards (pid reuse) as a new renderer', () => {
         const r = new FakeRenderer(101, 105, 5)
         const h = setup([r])

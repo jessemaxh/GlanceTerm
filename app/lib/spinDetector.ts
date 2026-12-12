@@ -70,7 +70,11 @@ export interface VerifyResult {
     label?: string
     beforePct: number
     afterPct: number
-    effective: boolean
+    /** Main-thread average since the kill; null when it could not be read. */
+    afterMainPct: number | null
+    /** null = not judged: the main thread was busy (or unreadable) after the
+     *  kill, so unrelated work may hide the effect either way. */
+    effective: boolean | null
 }
 
 export type SpinEvent =
@@ -80,8 +84,11 @@ export type SpinEvent =
     | { kind: 'suppressed', reports: SpinReport[] }
     /** Spin detected but an earlier kill is still in its cooldown or verification. */
     | { kind: 'cooldown', reports: SpinReport[], remainingMs: number }
-    /** Result of the post-kill check. `results` is empty when every trigger renderer went away (inconclusive, not counted). */
-    | { kind: 'verified', effective: boolean, results: VerifyResult[], ineffectiveCount: number }
+    /** Spin detected but the caller vetoed acting now (e.g. a recent GPU crash); retried on later samples. */
+    | { kind: 'blocked', reports: SpinReport[], reason: string }
+    /** Result of the post-kill check. Inconclusive (not counted) when no
+     *  trigger renderer could be judged: all gone, or all busy after the kill. */
+    | { kind: 'verified', effective: boolean, inconclusive: boolean, results: VerifyResult[], ineffectiveCount: number }
     /** Too many ineffective kills: the watchdog stops acting for this session. */
     | { kind: 'gave-up', ineffectiveCount: number }
 
@@ -119,18 +126,29 @@ export class SpinDetector {
         return this.ineffective
     }
 
-    /** Forget all measurements (e.g. the watchdog was switched off and on again). Keeps the rate limit and give-up state. */
+    /** Forget all measurements (e.g. the watchdog was switched off). Keeps the rate limit and give-up state. */
     resetHistory (): void {
         this.history.clear()
         this.labels.clear()
+        this.pending = null
+    }
+
+    /** The user switched the watchdog off and on again: allow it to act
+     *  again after an earlier give-up. The hourly rate limit still holds. */
+    rearm (): void {
+        this.resetHistory()
+        this.gaveUp = false
+        this.ineffective = 0
     }
 
     /**
      * Feed one sampling round. `samples` must contain every live window
      * renderer; a pid that is missing is treated as gone and its history is
-     * dropped. Returns the events to act on / log, in order.
+     * dropped. `blockedReason`, when set, vetoes a kill this round (the
+     * spin is reported as 'blocked' and nothing is recorded, so a later
+     * round can still act). Returns the events to act on / log, in order.
      */
-    observe (now: number, samples: RendererSample[]): SpinEvent[] {
+    observe (now: number, samples: RendererSample[], blockedReason?: string): SpinEvent[] {
         const events: SpinEvent[] = []
         this.ingest(now, samples)
 
@@ -165,6 +183,10 @@ export class SpinDetector {
         if (this.pending !== null || sinceAction < this.cfg.cooldownMs) {
             const remainingMs = Math.max(0, this.cfg.cooldownMs - sinceAction)
             events.push({ kind: 'cooldown', reports: spinning, remainingMs })
+            return events
+        }
+        if (blockedReason) {
+            events.push({ kind: 'blocked', reports: spinning, reason: blockedReason })
             return events
         }
 
@@ -251,40 +273,46 @@ export class SpinDetector {
     private verify (now: number): SpinEvent[] {
         const pending = this.pending!
         const results: VerifyResult[] = []
+        let waiting = false
         for (const [pid, before] of pending.before) {
             const pts = this.history.get(pid)
-            if (!pts || pts.length < 2) {
-                continue
+            if (!pts) {
+                continue // renderer gone
             }
             const first = pts[0]
             const last = pts[pts.length - 1]
-            if (last.t - first.t < this.cfg.verifyDelayMs / 2) {
-                continue // not enough post-kill data for this renderer
+            const span = last.t - first.t
+            if (span < this.cfg.verifyDelayMs / 2) {
+                waiting = true // not enough post-kill data for this renderer yet
+                continue
             }
-            const afterPct = pct(last.proc - first.proc, last.t - first.t)
-            // Helped = back under the spin threshold's lower bound AND at
-            // least halved. Both, so a renderer that is merely a bit less
-            // busy, or one that was barely above threshold, does not count.
-            const effective = afterPct < Math.min(this.cfg.minIntervalCpuPct, before.procPct / 2)
-            results.push({ pid, label: before.label, beforePct: before.procPct, afterPct, effective })
+            const afterPct = pct(last.proc - first.proc, span)
+            const afterMainPct = first.main !== undefined && last.main !== undefined ? pct(last.main - first.main, span) : null
+            // Unrelated work on the main thread (an output storm, a busy
+            // agent UI) also burns renderer CPU and would read as "the
+            // restart did not help". Don't judge, so it can't use up the
+            // ineffective-attempt budget.
+            const judgeable = afterMainPct !== null && afterMainPct < this.cfg.mainPct
+            // Helped = back under the per-interval floor AND at least
+            // halved. Both, so a renderer that is merely a bit less busy, or
+            // one that was barely above threshold, does not count.
+            const effective = judgeable ? afterPct < Math.min(this.cfg.minIntervalCpuPct, before.procPct / 2) : null
+            results.push({ pid, label: before.label, beforePct: before.procPct, afterPct, afterMainPct, effective })
         }
-        if (!results.length) {
-            // All trigger renderers vanished or lacked data. Keep waiting a
-            // bit if some are still alive, else drop it as inconclusive.
-            const anyAlive = [...pending.before.keys()].some(pid => this.history.has(pid))
-            if (anyAlive && now - pending.actionAt < this.cfg.verifyDelayMs * 3) {
-                return []
-            }
-            this.pending = null
-            return [{ kind: 'verified', effective: false, results, ineffectiveCount: this.ineffective }]
+        const judged = results.filter(r => r.effective !== null)
+        if (!judged.length && waiting && now - pending.actionAt < this.cfg.verifyDelayMs * 3) {
+            return [] // keep waiting a little for the slow ones
         }
         this.pending = null
-        const effective = results.every(r => r.effective)
+        if (!judged.length) {
+            return [{ kind: 'verified', effective: false, inconclusive: true, results, ineffectiveCount: this.ineffective }]
+        }
+        const effective = judged.every(r => r.effective)
         const events: SpinEvent[] = []
         if (!effective) {
             this.ineffective++
         }
-        events.push({ kind: 'verified', effective, results, ineffectiveCount: this.ineffective })
+        events.push({ kind: 'verified', effective, inconclusive: false, results, ineffectiveCount: this.ineffective })
         if (this.ineffective >= this.cfg.maxIneffective) {
             this.gaveUp = true
             events.push({ kind: 'gave-up', ineffectiveCount: this.ineffective })

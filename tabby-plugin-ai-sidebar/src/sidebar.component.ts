@@ -1722,7 +1722,7 @@ export class AiSidebarComponent implements OnInit, OnDestroy {
         void this.config.save()
     }
 
-    /** Read by the main-process spin watchdog (app/lib/spinWatchdog.ts) on every config save. */
+    /** Sent to the main-process spin watchdog by SpinWatchdogSettingService. */
     get gpuSpinWatchdog (): boolean {
         return this.config.store?.ai?.gpuSpinWatchdog !== false
     }

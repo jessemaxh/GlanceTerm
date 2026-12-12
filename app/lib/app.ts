@@ -12,7 +12,7 @@ import { saveConfig } from './config'
 import { Window, WindowOptions } from './window'
 import { pluginManager } from './pluginManager'
 import { PTYManager } from './pty'
-import { SpinWatchdog, watchdogEnabledInConfig } from './spinWatchdog'
+import { SpinWatchdog } from './spinWatchdog'
 
 /* eslint-disable block-scoped-var */
 
@@ -116,7 +116,7 @@ export class Application {
         screen.on('display-metrics-changed', () => this.broadcast('host:display-metrics-changed'))
         screen.on('display-added', () => this.broadcast('host:displays-changed'))
         screen.on('display-removed', () => this.broadcast('host:displays-changed'))
-        this.spinWatchdog.setEnabled(watchdogEnabledInConfig(this.configStore))
+        this.spinWatchdog.applyConfig(this.configStore)
     }
 
     async newWindow (options?: WindowOptions): Promise<Window> {
