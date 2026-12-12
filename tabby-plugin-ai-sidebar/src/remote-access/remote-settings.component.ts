@@ -200,7 +200,15 @@ import { RemoteAccessConfig, RemoteBridgeService, RemoteNetwork, RemoteStatus } 
         </div>
     `,
     styles: [`
-        .gt-remote code { font-size: 0.9em; }
+        /* Readable sizes: the bootstrap .small (12px) and 0.9em code (11px)
+           were too small for URLs and help text. */
+        .gt-remote { font-size: 15px; }
+        .gt-remote .small { font-size: 14px; }
+        .gt-remote code { font-size: 14px; }
+        .gt-remote .text-muted { color: #B4BAC2 !important; opacity: 1; }
+        .gt-remote .badge { font-size: 12px; }
+        .gt-remote .btn-sm, .gt-remote .form-control-sm { font-size: 14px; }
+        .gt-remote .btn-link.btn-sm { font-size: 13px; }
         .gt-fp { word-break: break-all; }
         .gt-net { padding: 3px 0; }
         .gt-url { padding-left: 1.5em; }
