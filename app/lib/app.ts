@@ -13,6 +13,7 @@ import { Window, WindowOptions } from './window'
 import { pluginManager } from './pluginManager'
 import { PTYManager } from './pty'
 import { RemoteController } from './remote/controller'
+import { SpinWatchdog } from './spinWatchdog'
 
 /* eslint-disable block-scoped-var */
 
@@ -25,6 +26,7 @@ export class Application {
     private ptyManager = new PTYManager()
     /** Remote browser access. Inert (no server, no observer) until enabled in settings. */
     readonly remoteAccess: RemoteController
+    private spinWatchdog = new SpinWatchdog()
     private windows: Window[] = []
     private cachedPlasmaVersion?: [number, number] | null
     private globalHotkey$ = new Subject<void>()
@@ -40,6 +42,7 @@ export class Application {
 
         ipcMain.handle('app:save-config', async (event, config) => {
             await saveConfig(config)
+            this.spinWatchdog.applyConfigYaml(config)
             this.broadcastExcept('host:config-change', event.sender, config)
         })
 
@@ -117,6 +120,7 @@ export class Application {
         screen.on('display-metrics-changed', () => this.broadcast('host:display-metrics-changed'))
         screen.on('display-added', () => this.broadcast('host:displays-changed'))
         screen.on('display-removed', () => this.broadcast('host:displays-changed'))
+        this.spinWatchdog.applyConfig(this.configStore)
     }
 
     async newWindow (options?: WindowOptions): Promise<Window> {

@@ -373,6 +373,13 @@ type FilterId = typeof FilterId[keyof typeof FilterId]
                         </div>
                         <input type="checkbox" class="gt-switch" [checked]="warnOnCloseRunning" (change)="toggleWarnOnCloseRunning()" aria-label="Warn when closing a tab with a running process"/>
                     </label>
+                    <label class="gt-setting-row">
+                        <div class="gt-setting-text">
+                            <div class="gt-setting-title">Fix runaway CPU automatically</div>
+                            <div class="gt-setting-desc">After long uptime, Chromium's window compositor can get stuck using a full CPU core. When GlanceTerm sees that for 10 minutes straight, it restarts the graphics process (at most once an hour). Your terminals and agents keep running. On by default.</div>
+                        </div>
+                        <input type="checkbox" class="gt-switch" [checked]="gpuSpinWatchdog" (change)="toggleGpuSpinWatchdog()" aria-label="Fix runaway CPU automatically"/>
+                    </label>
                     <div class="gt-setting-row gt-setting-row-action" (click)="openTokenStats()">
                         <div class="gt-setting-text">
                             <div class="gt-setting-title">Token usage</div>
@@ -1712,6 +1719,16 @@ export class AiSidebarComponent implements OnInit, OnDestroy {
 
     toggleWarnOnCloseRunning (): void {
         this.config.store.ai.warnOnCloseRunning = !this.warnOnCloseRunning
+        void this.config.save()
+    }
+
+    /** Sent to the main-process spin watchdog by SpinWatchdogSettingService. */
+    get gpuSpinWatchdog (): boolean {
+        return this.config.store?.ai?.gpuSpinWatchdog !== false
+    }
+
+    toggleGpuSpinWatchdog (): void {
+        this.config.store.ai.gpuSpinWatchdog = !this.gpuSpinWatchdog
         void this.config.save()
     }
 

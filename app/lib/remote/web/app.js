@@ -640,8 +640,13 @@
     }
 
     function settleRequest (msg) {
+        // reqId comes from the host; only ids we issued (integers kept in a
+        // Map, never an object lookup) resolve anything.
+        if (!Number.isInteger(msg.reqId)) {
+            return
+        }
         const done = pendingReqs.get(msg.reqId)
-        if (done) {
+        if (typeof done === 'function') {
             pendingReqs.delete(msg.reqId)
             done(msg)
         }

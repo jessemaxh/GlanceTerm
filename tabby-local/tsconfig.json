@@ -1,6 +1,7 @@
 {
   "extends": "../tsconfig.json",
-  "exclude": ["node_modules", "dist", "typings"],
+  "// exclude tests": "Vitest files type-check only with tabby-local's devDependencies installed; keep them out of the production webpack/typings programs so a build never needs vitest.",
+  "exclude": ["node_modules", "dist", "typings", "src/**/__tests__/**", "vitest.config.ts"],
   "compilerOptions": {
     "baseUrl": "src"
   }

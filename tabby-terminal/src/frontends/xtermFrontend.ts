@@ -15,6 +15,7 @@ import { CanvasAddon } from '@xterm/addon-canvas'
 import { BaseTerminalProfile } from '../api/interfaces'
 import { getXtermBackgroundColor } from '../helpers'
 import { generatePalette } from '../generatePalette'
+import { probeWebgl2, WebglRendererController } from './webglRecovery'
 import './xterm.css'
 
 const COLOR_NAMES = [
@@ -80,7 +81,7 @@ export class XTermFrontend extends Frontend {
     private naturalSize: { cols: number, rows: number } | null = null
     private serializeAddon = new SerializeAddon()
     private ligaturesAddon?: LigaturesAddon
-    private webGLAddon?: WebglAddon
+    private webglRenderer?: WebglRendererController
     private canvasAddon?: CanvasAddon
     private opened = false
     private resizeObserver?: any
@@ -280,12 +281,24 @@ export class XTermFrontend extends Frontend {
         this.configureColors(profile.terminalColorScheme)
 
         if (this.enableWebGL) {
-            this.webGLAddon = new WebglAddon()
-            this.xterm.loadAddon(this.webGLAddon)
+            // GlanceTerm: the controller recreates the WebGL addon after a
+            // context loss (GPU process crash, driver reset) and falls back to
+            // the canvas renderer if WebGL keeps failing. See webglRecovery.ts.
+            this.webglRenderer = new WebglRendererController({
+                canCreateWebgl: probeWebgl2,
+                createWebgl: () => new WebglAddon(),
+                createFallback: () => new CanvasAddon(),
+                load: addon => this.xterm.loadAddon(addon as WebglAddon | CanvasAddon),
+                redraw: () => this.xterm.refresh(0, this.xterm.rows - 1),
+                // Inactive tabs are moved off-screen (left: -1000%), not hidden.
+                isVisible: () => !!this.element?.isConnected && !!this.element.closest('.content-tab-active'),
+                log: (level, message, error) => console[level](`[terminal] ${message}`, ...error !== undefined ? [error] : []),
+            }, host)
+            this.webglRenderer.start()
             this.platformService.displayMetricsChanged$.pipe(
                 takeUntil(this.destroyed$),
             ).subscribe(() => {
-                this.webGLAddon?.clearTextureAtlas()
+                this.webglRenderer?.displayMetricsChanged()
             })
         } else {
             this.canvasAddon = new CanvasAddon()
@@ -376,7 +389,7 @@ export class XTermFrontend extends Frontend {
 
     destroy (): void {
         super.destroy()
-        this.webGLAddon?.dispose()
+        this.webglRenderer?.dispose()
         this.canvasAddon?.dispose()
         this.xterm.dispose()
     }

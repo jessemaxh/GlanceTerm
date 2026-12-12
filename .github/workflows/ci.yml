@@ -55,6 +55,23 @@ jobs:
       - name: Install dependencies
         run: yarn install --network-timeout 1000000
 
+      - name: Test — tabby-terminal
+        working-directory: tabby-terminal
+        run: yarn test
+
+      - name: Test — tabby-local
+        working-directory: tabby-local
+        run: yarn test
+
+      - name: Test — tabby-electron
+        working-directory: tabby-electron
+        run: yarn test
+
+      # Electron main-process logic (app/lib). app/ has no vitest of its own,
+      # so borrow tabby-terminal's (see app/vitest.config.ts).
+      - name: Test — app main process
+        run: tabby-terminal/node_modules/.bin/vitest run --root app
+
       - name: Test — ai-sidebar
         working-directory: tabby-plugin-ai-sidebar
         run: yarn test

@@ -41,6 +41,7 @@ import { WorktreeManagerComponent } from './worktree-manager.component'
 import { EscInterruptService } from './esc-interrupt.service'
 import { UpdateCheckService } from './update-check.service'
 import { AutoUpdateService } from './auto-update.service'
+import { SpinWatchdogSettingService } from './spin-watchdog-setting.service'
 import { UpdateForceModalComponent } from './update-force-modal.component'
 import { DebugLogService } from './debug-log.service'
 import { TokenStatsTabComponent } from './token-stats-tab.component'
@@ -156,6 +157,7 @@ class ToggleAiSidebarButtonProvider extends ToolbarButtonProvider {
         EscInterruptService,
         UpdateCheckService,
         AutoUpdateService,
+        SpinWatchdogSettingService,
         { provide: SidebarProvider,       useClass: AiSidebarContribProvider,      multi: true },
         { provide: ToolbarButtonProvider, useClass: ToggleAiSidebarButtonProvider, multi: true },
         { provide: HotkeyProvider,        useClass: AiSidebarHotkeyProvider,       multi: true },
@@ -211,6 +213,9 @@ export default class AiSidebarModule {
         // process only checks when the renderer asks, so this driver must be
         // alive even while the sidebar panel is hidden.
         _au: AutoUpdateService,
+        // Eager-inject so the main-process spin watchdog learns the (possibly
+        // encrypted) gpuSpinWatchdog setting at launch.
+        _sw: SpinWatchdogSettingService,
         // Eager-inject so the single worktree-lifecycle instance exists from
         // startup (cleanup is per-tab via inner.destroyed$, registered when a
         // worktree tab opens; this just pins the shared singleton).

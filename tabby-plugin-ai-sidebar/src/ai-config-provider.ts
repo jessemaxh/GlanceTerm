@@ -68,6 +68,12 @@ export class AiSidebarConfigProvider extends ConfigProvider {
             // here; flip ON in the gear menu to restore Tabby's per-tab warning.
             // Read by the vendored tabby-local TerminalTabComponent.canClose().
             warnOnCloseRunning: false,
+            // Compositor-spin watchdog (main process, app/lib/spinWatchdog.ts).
+            // After long uptime Chromium's renderer compositor thread can peg
+            // a core; restarting only the GPU process clears it. On by default:
+            // it acts at most once an hour, only on a sustained spin with an
+            // idle JS main thread, and stops after two attempts that don't help.
+            gpuSpinWatchdog: true,
             // NOTE: the re-runnable command per terminal is no longer stored
             // in config. It rides each tab's own Tabby recovery token
             // (TerminalTabComponent.glancetermResumeCommand) so two tabs

@@ -1,12 +1,13 @@
 import { Injectable, OnDestroy } from '@angular/core'
 import { Subscription } from 'rxjs'
+import { execFile } from 'child_process'
 import * as fsSync from 'fs'
 import * as os from 'os'
 import * as path from 'path'
 
 import { AppService, ConfigService, BaseTabComponent } from 'tabby-core'
 
-import { TabMonitor, TabState, AiTool } from './tab-monitor'
+import { TabMonitor, TabState, AiTool, withTimeout } from './tab-monitor'
 import { debugLog } from './debug-log.service'
 
 /**
@@ -86,6 +87,21 @@ function diag (msg: string): void {
  *        immediately (Tabby's recoverTabs() selectTab()'d it before this
  *        service existed).
  *
+ *      Fresh-shell gates (never type into a live agent):
+ *      - primary: the inner session's `ptyOrigin` must be `'spawned'`. A
+ *        window reload (or a tab moved to another window) re-attaches the
+ *        tab to its EXISTING pty through `restoreFromPTYID`; the shell and
+ *        any agent in it kept running, so that is not a restart. Such a tab
+ *        is marked attempted and never replays. `'pending'` waits.
+ *      - secondary, right before typing: the shell must still own the
+ *        terminal's foreground process group (`ps` pgid/tpgid; a known
+ *        shell under a `login`/`script` wrapper also counts). A busy or
+ *        unreadable foreground is retried a few times, a second apart (prompt
+ *        hooks briefly own the foreground); if it never clears, nothing is
+ *        typed.
+ *      The 2026-12-12 incident: a DevTools Cmd+R reload replayed into 7
+ *      tabs running claude, so the command was submitted as a prompt.
+ *
  *      Startup warm-up (the "restore all my agents on launch" path):
  *      Users expect EVERY recovered tab to get its agent back at startup,
  *      not just the focused one. The constructor synthesises a focus+blur
@@ -153,6 +169,10 @@ export class AutoResumeService implements OnDestroy {
      *  inits. 250 ms is conservative for Angular CD + the inner
      *  `setImmediate` chain to settle. */
     private static readonly WARMUP_DELAY_MS = 250
+    /** Foreground checks before giving up on typing (see
+     *  sendWhenShellForeground), and the pause between them. */
+    private static readonly FOREGROUND_ATTEMPTS = 5
+    private static readonly FOREGROUND_RETRY_MS = 1_000
 
     private readonly startupTs = Date.now()
     /** Inner terminal tabs we've already auto-resumed this service lifetime.
@@ -185,6 +205,10 @@ export class AutoResumeService implements OnDestroy {
     /** Pending replay timers, keyed by inner tab so we can cancel cleanly on
      *  tab close and so split panes don't clobber each other's timers. */
     private readonly pendingTimers = new WeakMap<BaseTabComponent, ReturnType<typeof setTimeout>>()
+    /** Every live resume / foreground-retry timer, so ngOnDestroy can cancel
+     *  them all (the WeakMap above can't be enumerated). */
+    private readonly sendTimers = new Set<ReturnType<typeof setTimeout>>()
+    private destroyed = false
     /** Outer tabs we've already kicked through the startup warm-up dance
      *  (`emitFocused()` → `emitBlurred()` to force Tabby's lazy
      *  `frontend.attach` to fire on a non-active recovered tab). WeakSet so
@@ -202,6 +226,10 @@ export class AutoResumeService implements OnDestroy {
     private readonly lastGateLog = new WeakMap<BaseTabComponent, string>()
 
     private sub: Subscription | null = null
+
+    /** Secondary gate, run right before typing. A field so tests can swap
+     *  in a fake; production uses {@link probeShellForeground}. */
+    shellForegroundProbe: (inner: BaseTabComponent) => Promise<ForegroundCheck> = probeShellForeground
 
     /** DIAG-only: short human label for a tab in the trace. */
     private label (tab: BaseTabComponent | null | undefined): string {
@@ -289,7 +317,12 @@ export class AutoResumeService implements OnDestroy {
     }
 
     ngOnDestroy (): void {
+        this.destroyed = true
         this.sub?.unsubscribe()
+        for (const t of this.sendTimers) {
+            clearTimeout(t)
+        }
+        this.sendTimers.clear()
     }
 
     private get enabled (): boolean {
@@ -387,14 +420,28 @@ export class AutoResumeService implements OnDestroy {
                 // DIAG: log exactly which gate is (un)satisfied, deduped so a
                 // tab that's simply waiting doesn't flood the log. This is the
                 // line that tells us WHY a restored tab didn't auto-resume.
+                const origin = ptyOriginOf(s.innerTab)
                 this.logReplayGate(
                     s.innerTab,
                     this.label(s.outerTab),
-                    `restored=1 focused=${this.focusedOuterTabs.has(s.outerTab) ? 1 : 0} cwd=${s.cwd ? 1 : 0} noAgent=${!s.aiTool ? 1 : 0} cmd=${command ? JSON.stringify(command) : '∅'}`,
+                    `restored=1 focused=${this.focusedOuterTabs.has(s.outerTab) ? 1 : 0} cwd=${s.cwd ? 1 : 0} noAgent=${!s.aiTool ? 1 : 0} pty=${origin} cmd=${command ? JSON.stringify(command) : '∅'}`,
                 )
+                // Primary fresh-shell gate. A re-attached pty (window reload,
+                // tab move) is NOT a restart: its shell, and any agent in it,
+                // kept running. Never replay there — and mark attempted so a
+                // later "no agent" tick can't fire it either. A session with
+                // no origin at all is not a local shell we spawned: skip too.
+                if (command && origin !== 'spawned' && origin !== 'pending') {
+                    this.attempted.add(s.innerTab)
+                    diag(`REPLAY skip ${this.label(s.outerTab)}: ${origin === 'restored'
+                        ? 're-attached to an existing PTY (window reload / tab move), shell is not fresh'
+                        : 'session has no PTY origin (not a freshly spawned local shell)'}`)
+                    continue
+                }
                 if (
                     this.focusedOuterTabs.has(s.outerTab)
                     && s.cwd && !s.aiTool
+                    && origin === 'spawned'
                     && command
                 ) {
                     this.attempted.add(s.innerTab)
@@ -479,24 +526,266 @@ export class AutoResumeService implements OnDestroy {
 
         // Cancel any previous pending timer for the same inner tab.
         const existing = this.pendingTimers.get(s.innerTab)
-        if (existing) clearTimeout(existing)
+        if (existing) {
+            clearTimeout(existing)
+            this.sendTimers.delete(existing)
+        }
 
         const label = this.label(s.outerTab)
         diag(`scheduleResume ${label}: will type ${JSON.stringify(command)} in ${AutoResumeService.RESUME_DELAY_MS}ms`)
-        const tab = s.innerTab as unknown as { sendInput?: (s: string) => void }
         const t = setTimeout(() => {
             this.pendingTimers.delete(s.innerTab)
-            try {
-                tab.sendInput?.(`${command}\r`)
-                diag(`SENT ${label}: typed ${JSON.stringify(command)}\\r into the shell`)
-            } catch (e: any) {
-                diag(`SENT-FAIL ${label}: ${e?.message ?? e}`)
-                // eslint-disable-next-line no-console
-                console.error('[glanceterm] auto-resume sendInput failed:', e?.message ?? e)
-            }
+            this.sendTimers.delete(t)
+            void this.sendWhenShellForeground(s.innerTab, command, label, 1)
         }, AutoResumeService.RESUME_DELAY_MS)
         this.pendingTimers.set(s.innerTab, t)
+        this.sendTimers.add(t)
     }
+
+    /**
+     * Secondary gate: type the command only once the shell itself is the
+     * terminal's foreground job. A genuinely fresh shell can briefly fail this
+     * — zsh `precmd` / bash `PROMPT_COMMAND` hooks (git status in a big repo,
+     * brew, keychain) and `.zshrc` commands run in their own foreground
+     * process group, and `ps` can be slow under load — so a failed check is
+     * retried up to FOREGROUND_ATTEMPTS times, FOREGROUND_RETRY_MS apart, and
+     * the send is dropped only if the foreground never becomes the shell. A
+     * `fatal` failure (the PTY is not a freshly spawned one) stops at once.
+     * Every probe re-checks the PTY origin. Fails closed throughout.
+     */
+    private async sendWhenShellForeground (
+        inner: BaseTabComponent,
+        command: string,
+        label: string,
+        attempt: number,
+    ): Promise<void> {
+        const max = AutoResumeService.FOREGROUND_ATTEMPTS
+        const check: ForegroundCheck = await this.shellForegroundProbe(inner)
+            .catch((e: any) => ({ ok: false, reason: `foreground probe threw: ${e?.message ?? e}` }))
+        if (this.destroyed) {
+            return
+        }
+        if (!check.ok) {
+            if (check.fatal) {
+                diag(`SEND skip ${label}: ${check.reason}`)
+                return
+            }
+            if (attempt >= max) {
+                diag(`SEND skip ${label}: shell never reached the foreground after ${max} checks (last: ${check.reason})`)
+                return
+            }
+            diag(`SEND retry ${label} (${attempt}/${max}): ${check.reason}`)
+            const t = setTimeout(() => {
+                this.pendingTimers.delete(inner)
+                this.sendTimers.delete(t)
+                void this.sendWhenShellForeground(inner, command, label, attempt + 1)
+            }, AutoResumeService.FOREGROUND_RETRY_MS)
+            this.pendingTimers.set(inner, t)
+            this.sendTimers.add(t)
+            return
+        }
+        const tab = inner as unknown as { sendInput?: (s: string) => void }
+        try {
+            tab.sendInput?.(`${command}\r`)
+            diag(`SENT ${label}: typed ${JSON.stringify(command)}\\r into the shell`)
+        } catch (e: any) {
+            diag(`SENT-FAIL ${label}: ${e?.message ?? e}`)
+            // eslint-disable-next-line no-console
+            console.error('[glanceterm] auto-resume sendInput failed:', e?.message ?? e)
+        }
+    }
+}
+
+export type PtyOrigin = 'spawned' | 'restored' | 'pending' | 'unknown'
+
+/** Where the inner tab's PTY came from — tabby-local `Session.ptyOrigin`.
+ *  `'pending'` while there is no session yet (Tabby starts sessions lazily on
+ *  first focus) or `start()` hasn't decided; `'unknown'` when the session has
+ *  no such field (not a local shell). Exported for tests. */
+export function ptyOriginOf (inner: BaseTabComponent): PtyOrigin {
+    const sess = (inner as unknown as { session?: { ptyOrigin?: unknown } | null }).session
+    if (!sess) {
+        return 'pending'
+    }
+    const o = sess.ptyOrigin
+    return o === 'spawned' || o === 'restored' || o === 'pending' ? o : 'unknown'
+}
+
+/** Result of the secondary gate. `fatal` marks a failure retrying can't fix
+ *  (the PTY is not a freshly spawned one). */
+export interface ForegroundCheck { ok: boolean, reason: string, fatal?: boolean }
+
+/** Interactive shells we accept as "the shell at its prompt", and wrappers
+ *  that may sit between the PTY's own process and that shell
+ *  (`/usr/bin/login -fp user zsh`, `script`). */
+const SHELL_NAMES = new Set(['zsh', 'bash', 'fish', 'sh', 'dash', 'ksh', 'tcsh', 'csh'])
+const WRAPPER_NAMES = new Set(['login'])
+/** Commands that run the real shell on a pty of their OWN: they stay in the
+ *  foreground of ours no matter what runs inside, so our pty tells us nothing. */
+const MULTIPLEXER_NAMES = new Set(['script', 'tmux', 'screen'])
+
+export interface PsRow { pid: number, ppid: number, pgid: number, tpgid: number, comm: string }
+
+/** Parse `ps -A -o pid=,ppid=,pgid=,tpgid=,comm=` output. Exported for tests. */
+export function parsePsTable (out: string): Map<number, PsRow> {
+    const rows = new Map<number, PsRow>()
+    for (const line of out.split('\n')) {
+        const m = /^\s*(\d+)\s+(\d+)\s+(-?\d+)\s+(-?\d+)\s+(.+?)\s*$/.exec(line)
+        if (m) {
+            const pid = parseInt(m[1], 10)
+            rows.set(pid, { pid, ppid: parseInt(m[2], 10), pgid: parseInt(m[3], 10), tpgid: parseInt(m[4], 10), comm: m[5] })
+        }
+    }
+    return rows
+}
+
+/** `/bin/zsh` → `zsh`, login-shell `-zsh` → `zsh`. */
+function procName (comm: string): string {
+    return (comm.split('/').pop() ?? '').replace(/^-/, '')
+}
+
+/**
+ * Does the tab's shell own the terminal's foreground process group? `tpgid` is
+ * the controlling terminal's foreground group. Accepted:
+ *   - `tpgid` is the PTY process's own group: it sits at its prompt. Background
+ *     helpers (gitstatusd) don't take the foreground, so they don't block.
+ *   - ONLY when the PTY process itself is `login` that forked rather than
+ *     exec'd the shell: the foreground group's leader is a known shell binary
+ *     descending from the wrapper through only shells / wrappers, and the
+ *     group holds no other process.
+ *   - Never when the PTY process is `script` / `tmux` / `screen`: those keep
+ *     the foreground of our pty while the real shell runs on their own pty. A plain shell whose foreground is ANOTHER shell (`bash -c …`,
+ *     a non-exec `cc` script running claude, a shell job) is rejected — that
+ *     shell is running something, not sitting at a prompt.
+ * Anything else (an agent, an editor, a prompt hook, an unreadable table) is a
+ * failure. Pure; exported for tests.
+ */
+export function analyzeForeground (table: Map<number, PsRow>, shellPid: number): ForegroundCheck {
+    const shell = table.get(shellPid)
+    if (!shell) {
+        return { ok: false, reason: `shell ${shellPid} not in the process table` }
+    }
+    if (!(shell.pgid > 0) || !(shell.tpgid > 0)) {
+        return { ok: false, reason: `shell ${shellPid} has no terminal foreground group (pgid=${shell.pgid} tpgid=${shell.tpgid})` }
+    }
+    const tabProc = procName(shell.comm)
+    if (MULTIPLEXER_NAMES.has(tabProc)) {
+        return { ok: false, reason: `the tab runs ${tabProc}, whose inner shell's state can't be read from this pty` }
+    }
+    if (shell.tpgid === shell.pgid) {
+        return { ok: true, reason: `shell ${shellPid} is in the foreground` }
+    }
+    if (!WRAPPER_NAMES.has(tabProc)) {
+        const fg = table.get(shell.tpgid)
+        const what = fg ? `${procName(fg.comm) || '?'} (pid ${fg.pid})` : `group ${shell.tpgid}`
+        return { ok: false, reason: `foreground is ${what}, not the shell ${shellPid}; something is running in the tab` }
+    }
+    const leader = table.get(shell.tpgid)
+    if (!leader) {
+        return { ok: false, reason: `foreground group ${shell.tpgid} has no live leader` }
+    }
+    const leaderName = procName(leader.comm)
+    if (!SHELL_NAMES.has(leaderName)) {
+        return { ok: false, reason: `foreground is ${leaderName || '?'} (pid ${leader.pid}), not the shell` }
+    }
+    for (const row of table.values()) {
+        // Anything the shell runs in the foreground joins this group; background
+        // helpers (gitstatusd) live in their own group and don't count.
+        if (row.pid !== leader.pid && row.pgid === shell.tpgid) {
+            return { ok: false, reason: `foreground group ${shell.tpgid} also runs ${procName(row.comm) || '?'} (pid ${row.pid})` }
+        }
+    }
+    let cur = leader.ppid
+    for (let depth = 0; cur !== shellPid; depth++) {
+        const row = table.get(cur)
+        if (!row || depth >= 8 || cur <= 1) {
+            return { ok: false, reason: `foreground shell ${leader.pid} does not descend from the tab's process ${shellPid}` }
+        }
+        const name = procName(row.comm)
+        if (!SHELL_NAMES.has(name) && !WRAPPER_NAMES.has(name)) {
+            return { ok: false, reason: `foreground shell ${leader.pid} runs under ${name} (pid ${row.pid}), not directly under the tab's shell` }
+        }
+        cur = row.ppid
+    }
+    return { ok: true, reason: `shell ${leaderName} ${leader.pid} (under wrapper ${tabProc} ${shellPid}) is in the foreground` }
+}
+
+function psTable (): Promise<string> {
+    return new Promise(resolve => {
+        execFile('ps', ['-A', '-o', 'pid=,ppid=,pgid=,tpgid=,comm='], { encoding: 'utf8', timeout: 1500, windowsHide: true },
+            (err, stdout) => resolve(err ? '' : String(stdout)))
+    })
+}
+
+/** Direct children of `pid` via `@tabby-gang/windows-process-tree` (the same
+ *  module tabby-electron uses), or null when it can't be read. */
+function windowsChildren (pid: number): Promise<number[] | null> {
+    let tree: any = null
+    try {
+        tree = require('@tabby-gang/windows-process-tree')  // eslint-disable-line @typescript-eslint/no-var-requires
+    } catch {
+        return Promise.resolve(null)
+    }
+    return withTimeout(new Promise<number[] | null>(resolve => {
+        try {
+            tree.getProcessTree(pid, (t: any) => resolve(t ? (t.children ?? []).map((c: any) => c.pid) : null))
+        } catch {
+            resolve(null)
+        }
+    }), 1500, null)
+}
+
+export interface ForegroundProbeDeps {
+    platform: string
+    psTable: () => Promise<string>
+    windowsChildren: (pid: number) => Promise<number[] | null>
+}
+
+/** Production deps for {@link probeShellForeground}. Exported for tests. */
+export const defaultProbeDeps: ForegroundProbeDeps = { platform: process.platform, psTable, windowsChildren }
+
+/**
+ * Secondary auto-resume gate, run right before typing: is the tab's shell a
+ * fresh, idle, foreground process? Re-checks the PTY origin (must be
+ * `'spawned'`, else a `fatal` failure), then on POSIX the terminal's
+ * foreground group ({@link analyzeForeground}); on Windows, where there is no
+ * such notion, that the shell process has no children (read from the shell
+ * pid itself, not tabby's latched truePID). Every uncertain outcome returns
+ * `ok: false`.
+ */
+export async function probeShellForeground (
+    inner: BaseTabComponent,
+    deps: ForegroundProbeDeps = defaultProbeDeps,
+): Promise<ForegroundCheck> {
+    const origin = ptyOriginOf(inner)
+    if (origin !== 'spawned') {
+        return { ok: false, fatal: true, reason: `PTY origin is ${origin}, not a freshly spawned shell` }
+    }
+    const sess = (inner as unknown as { session?: any }).session
+    let shellPid: number | null = null
+    try {
+        const pid = sess?.pty?.getPID ? await withTimeout(Promise.resolve(sess.pty.getPID()), 1000, null) : null
+        if (typeof pid === 'number' && pid > 0) {
+            shellPid = pid
+        }
+    } catch { /* fall through */ }
+    if (shellPid === null) {
+        return { ok: false, reason: 'shell pid unknown' }
+    }
+    if (deps.platform === 'win32') {
+        const children = await deps.windowsChildren(shellPid).catch(() => null)
+        if (!Array.isArray(children)) {
+            return { ok: false, reason: `could not list children of shell ${shellPid}` }
+        }
+        return children.length === 0
+            ? { ok: true, reason: `shell ${shellPid} has no children` }
+            : { ok: false, reason: `shell ${shellPid} has ${children.length} child process(es) running` }
+    }
+    const out = await deps.psTable().catch(() => '')
+    if (!out.trim()) {
+        return { ok: false, reason: 'process table unreadable (ps failed or timed out)' }
+    }
+    return analyzeForeground(parsePsTable(out), shellPid)
 }
 
 /**

@@ -343,7 +343,7 @@ export class RemoteSettingsComponent implements OnInit, OnDestroy {
     }
 
     missingLabel (key: string): string {
-        return key === 'tailscale' ? 'Tailscale' : key.replace('|', ' ')
+        return key === 'tailscale' ? 'Tailscale' : key.split('|').join(' ')
     }
 
     async forget (key: string, s: RemoteStatus): Promise<void> {
