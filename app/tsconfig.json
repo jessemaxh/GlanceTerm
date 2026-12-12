@@ -26,6 +26,8 @@
     "compileOnSave": false,
     "exclude": [
         "dist",
+        "lib/__tests__",
+        "vitest.config.ts",
         "node_modules",
         "*/node_modules",
         "tabby*",
