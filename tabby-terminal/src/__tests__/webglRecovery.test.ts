@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+    probeWebgl2,
     RecoveryOptions,
     RecreateQueue,
     RendererAddon,
@@ -402,8 +403,28 @@ describe('WebglRendererController', () => {
         expect(h.canvases).toHaveLength(2)
         expect(ctl.addon).toBe(h.canvases[1])
         fail = false
+        // Second fallback in a row: the cooldown doubles.
+        timers.advance(600_000)
+        expect(ctl.mode).toBe('fallback')
         timers.advance(600_000)
         expect(ctl.mode).toBe('webgl')
+    })
+
+    it('backs off the upgrade cooldown while upgrades keep failing, capped at 6x', () => {
+        const { h, ctl, timers } = setup({ failWebgl: () => true })
+        ctl.start()
+        const upgradesAfter = (ms: number) => {
+            const before = h.canvases.length
+            timers.advance(ms)
+            return h.canvases.length - before
+        }
+        expect(upgradesAfter(600_000)).toBe(1)       // 10 min
+        expect(upgradesAfter(1_199_999)).toBe(0)     // 20 min
+        expect(upgradesAfter(1)).toBe(1)
+        expect(upgradesAfter(2_400_000)).toBe(1)     // 40 min
+        expect(upgradesAfter(3_600_000)).toBe(1)     // 60 min (cap)
+        expect(upgradesAfter(3_600_000)).toBe(1)
+        expect(ctl.mode).toBe('fallback')
     })
 
     it('a display change triggers an early upgrade attempt', () => {
@@ -488,5 +509,51 @@ describe('RecreateQueue', () => {
         timers.advance(1000)
         expect(ran).toEqual([])
         expect(timers.pendingCount).toBe(0)
+    })
+})
+
+describe('probeWebgl2', () => {
+    function withContext (gl: any, fn: () => void) {
+        const g = global as any
+        const prev = g.document
+        g.document = { createElement: () => ({ getContext: () => gl }) }
+        try {
+            fn()
+        } finally {
+            g.document = prev
+        }
+    }
+    function fakeGl (opts: { lost?: boolean, program?: boolean }) {
+        const state = { released: false, deleted: 0 }
+        const gl = {
+            isContextLost: () => !!opts.lost,
+            createProgram: () => opts.program === false ? null : {},
+            deleteProgram: () => { state.deleted++ },
+            getExtension: () => ({ loseContext: () => { state.released = true } }),
+        }
+        return { gl, state }
+    }
+
+    it('fails when WebGL2 is unavailable', () => {
+        withContext(null, () => expect(probeWebgl2()).toBe(false))
+    })
+
+    it('fails on a context that is already lost, and still releases it', () => {
+        const { gl, state } = fakeGl({ lost: true })
+        withContext(gl, () => expect(probeWebgl2()).toBe(false))
+        expect(state.released).toBe(true)
+    })
+
+    it('fails when no program can be created', () => {
+        const { gl, state } = fakeGl({ program: false })
+        withContext(gl, () => expect(probeWebgl2()).toBe(false))
+        expect(state.released).toBe(true)
+    })
+
+    it('passes on a live context and cleans up', () => {
+        const { gl, state } = fakeGl({})
+        withContext(gl, () => expect(probeWebgl2()).toBe(true))
+        expect(state.deleted).toBe(1)
+        expect(state.released).toBe(true)
     })
 })

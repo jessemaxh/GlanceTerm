@@ -184,8 +184,22 @@ export const sharedRecreateQueue = new RecreateQueue()
  */
 export function probeWebgl2 (): boolean {
     const gl = document.createElement('canvas').getContext('webgl2')
-    gl?.getExtension('WEBGL_lose_context')?.loseContext()
-    return !!gl
+    if (!gl) {
+        return false
+    }
+    // While the GPU process restarts, getContext can hand back a context that
+    // is already lost; WebglAddon would then fail half-way (after attaching
+    // canvases and listeners it cannot free). Require a live, usable context.
+    let usable = !gl.isContextLost()
+    if (usable) {
+        const program = gl.createProgram()
+        usable = !!program
+        if (program) {
+            gl.deleteProgram(program)
+        }
+    }
+    gl.getExtension('WEBGL_lose_context')?.loseContext()
+    return usable
 }
 
 export type RendererMode = 'webgl' | 'fallback' | 'dom'
@@ -204,6 +218,8 @@ export class WebglRendererController {
     private deferredLoss: any = undefined
     private upgradeTimer: any = undefined
     private failedAttempts = 0
+    /** Fallbacks in a row without WebGL staying up; stretches the upgrade cooldown. */
+    private fallbackStreak = 0
     private lossTimes: number[] = []
     private disposed = false
     private _mode: RendererMode = 'webgl'
@@ -270,6 +286,10 @@ export class WebglRendererController {
         }
         const now = this.timers.now()
         const lived = now - this.currentCreatedAt
+        if (lived >= this.options.stableMs) {
+            // WebGL held up; a later fallback starts the cooldown from scratch.
+            this.fallbackStreak = 0
+        }
         this.host.log('warn', 'WebGL context lost; recreating the renderer')
         this.disposeCurrent()
         // xterm is now on its DOM renderer; repaint so content shows at once.
@@ -393,6 +413,7 @@ export class WebglRendererController {
     }
 
     private fallBack (reason: string): void {
+        this.fallbackStreak++
         this.cancelQueued()
         this.disposeCurrent()
         let addon: RendererAddon | undefined = undefined
@@ -415,10 +436,13 @@ export class WebglRendererController {
 
     private armUpgradeTimer (): void {
         this.clearUpgradeTimer()
+        // 1x, 2x, 4x, then 6x the cooldown (10, 20, 40, 60 min by default), so a
+        // setup where fresh WebGL contexts keep dying doesn't flicker forever.
+        const factor = Math.min(2 ** Math.max(this.fallbackStreak - 1, 0), 6)
         this.upgradeTimer = this.timers.setTimeout(() => {
             this.upgradeTimer = undefined
             this.queueUpgrade(0)
-        }, this.options.upgradeCooldownMs)
+        }, this.options.upgradeCooldownMs * factor)
     }
 
     private clearUpgradeTimer (): void {
