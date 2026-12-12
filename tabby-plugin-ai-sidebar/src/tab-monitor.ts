@@ -1003,6 +1003,22 @@ export class TabMonitor implements OnDestroy {
             if (match) { aiTool = match; aiPid = c.pid; aiCommandLine = real; break }
         }
 
+        // truePID normally is the interactive shell, so the agent is a direct
+        // child. When it stopped on a launcher instead (login/sudo/screen/…
+        // with an unrecognised or multi-process child, or `sh -c …` / a
+        // profile script running a shell), the agent sits one level lower.
+        if (!aiTool && truePid !== null && isLauncherCommandLine(realCmds.get(truePid) ?? '')) {
+            const deeper = grandchildPids(children.map(c => c.pid), snapshot).filter(pid => !candidates.some(c => c.pid === pid))
+            if (deeper.length) {
+                const deeperCmds = await realCommandsFor(deeper)
+                for (const pid of deeper) {
+                    const real = deeperCmds.get(pid)
+                    const match = real ? detectAiToolFromCommand(real) : null
+                    if (match) { aiTool = match; aiPid = pid; aiCommandLine = real!; break }
+                }
+            }
+        }
+
         // --- detection hysteresis -------------------------------------------
         // The command-read above (`realCommandsFor`) is one 500 ms-capped `ps`
         // call and the ONLY source of command text (candidates seed
@@ -1886,6 +1902,53 @@ export function agentScanPids (
     }
     for (const c of childPids) push(c)
     return out
+}
+
+/** Children of `childPids` in the snapshot (one level below them), in order. */
+export function grandchildPids (childPids: number[], snapshot: ProcessTreeSnapshot): number[] {
+    const out: number[] = []
+    for (const [pid, ppid] of snapshot.pidParent) {
+        if (childPids.includes(ppid) && !out.includes(pid)) {
+            out.push(pid)
+        }
+    }
+    return out
+}
+
+const LAUNCHER_NAMES = new Set(['login', 'env', 'sudo', 'su', 'doas', 'script', 'nice', 'nohup', 'setsid', 'sg', 'newgrp', 'screen'])
+const POSIX_SHELL_NAMES = new Set(['sh', 'bash', 'zsh', 'fish', 'dash', 'ash', 'ksh', 'mksh', 'yash', 'tcsh', 'csh', 'nu', 'xonsh', 'elvish'])
+
+/**
+ * Does this `ps` command line belong to a launcher rather than an interactive
+ * shell: a wrapper like login/sudo/screen, or a shell running `-c …` or a
+ * script? Mirrors (a simplified copy of) tabby-electron's truePid.ts lists;
+ * the plugin can't import from the vendored package at test time.
+ */
+export function isLauncherCommandLine (cmdline: string): boolean {
+    const argv = cmdline.trim().split(/\s+/).filter(Boolean)
+    if (!argv.length) {
+        return false
+    }
+    const name = (argv[0].split(/[\\/]/).pop() ?? '').replace(/^-/, '').toLowerCase().replace(/\.exe$/, '')
+    if (LAUNCHER_NAMES.has(name)) {
+        return true
+    }
+    if (!POSIX_SHELL_NAMES.has(name)) {
+        return false
+    }
+    for (let i = 1; i < argv.length; i++) {
+        const a = argv[i]
+        if (['-o', '+o', '-O', '+O', '--rcfile', '--init-file'].includes(a)) {
+            i++
+        } else if (a === '--command' || /^-[a-zA-Z]*c[a-zA-Z]*$/.test(a)) {
+            return true
+        } else if (/^-[a-zA-Z]*s[a-zA-Z]*$/.test(a)) {
+            return false
+        } else if (!a.startsWith('-') && !a.startsWith('+')) {
+            return true
+        }
+    }
+    return false
 }
 
 function ancestorsOf (pid: number, snapshot: ProcessTreeSnapshot, maxDepth: number): number[] {

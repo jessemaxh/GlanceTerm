@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { agentScanPids, detectAiToolFromCommand, resolveForeground } from '../tab-monitor'
+import { agentScanPids, detectAiToolFromCommand, grandchildPids, isLauncherCommandLine, resolveForeground } from '../tab-monitor'
 
 // Shell 66393 on a tab whose pty proxy was re-created by a window reload while
 // claude 20166 was running: truePID latched onto 20166. The user then quit it
@@ -80,5 +80,34 @@ describe('agentScanPids with truePID on the shell', () => {
 
     it('still detects claude when an old build latched truePID below it', () => {
         expect(detect(agentScanPids(SH, [], s))).toEqual({ tool: 'claude', pid: CLAUDE })
+    })
+})
+
+// When truePID stops on a launcher (sudo/login/screen, `sh -c …`), the agent
+// is a grandchild; makeState scans one level deeper in that case only.
+describe('launcher grandchild scan', () => {
+    it('recognises launchers and non-interactive shells', () => {
+        expect(isLauncherCommandLine('/usr/bin/login -fp me')).toBe(true)
+        expect(isLauncherCommandLine('sudo -s')).toBe(true)
+        expect(isLauncherCommandLine('SCREEN')).toBe(true)
+        expect(isLauncherCommandLine('/bin/sh -c \'cd x; zsh\'')).toBe(true)
+        expect(isLauncherCommandLine('bash -lc zsh')).toBe(true)
+        expect(isLauncherCommandLine('/bin/sh /Users/me/start.sh')).toBe(true)
+    })
+
+    it('does not treat interactive shells or programs as launchers', () => {
+        expect(isLauncherCommandLine('-zsh')).toBe(false)
+        expect(isLauncherCommandLine('/bin/zsh -l')).toBe(false)
+        expect(isLauncherCommandLine('bash --login -i')).toBe(false)
+        expect(isLauncherCommandLine('bash -o vi')).toBe(false)
+        expect(isLauncherCommandLine('claude --resume x')).toBe(false)
+        expect(isLauncherCommandLine('')).toBe(false)
+    })
+
+    it('finds claude one level below the launcher\'s child', () => {
+        // sudo 10 → zsh 11 → claude 12 → sh 13
+        const s = snap([[10, 1], [11, 10], [12, 11], [13, 12], [20, 1]])
+        expect(grandchildPids([11], s)).toEqual([12])
+        expect(grandchildPids([], s)).toEqual([])
     })
 })
