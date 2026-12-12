@@ -394,6 +394,9 @@ export interface RemoteEndpoint {
     url: string
     kind: 'lan' | 'tailscale'
     label: string
+    /** Approval key of the network this listener serves (settings groups
+     *  each URL under its network row). */
+    networkKey?: string
     /** Tailnet (Let's Encrypt) certificate rather than the local CA. */
     publicCert: boolean
 }
@@ -413,12 +416,12 @@ export function endpointsFor (listeners: ListenerInfo[], tailnetTls: TlsMaterial
         const label = l.label ?? l.iface ?? ''
         if (l.kind === 'tailscale' && tailnetTls) {
             for (const n of tailnetTls.names.filter(x => !x.startsWith('*'))) {
-                out.push({ url: `https://${n}:${l.port}/`, kind: l.kind, label, publicCert: true })
+                out.push({ url: `https://${n}:${l.port}/`, kind: l.kind, label, networkKey: l.networkKey, publicCert: true })
             }
             continue
         }
         const host = l.address.includes(':') ? `[${l.address}]` : l.address
-        out.push({ url: `${l.secure ? 'https' : 'http'}://${host}:${l.port}/`, kind: l.kind, label, publicCert: false })
+        out.push({ url: `${l.secure ? 'https' : 'http'}://${host}:${l.port}/`, kind: l.kind, label, networkKey: l.networkKey, publicCert: false })
     }
     return out
 }

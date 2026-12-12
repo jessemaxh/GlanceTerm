@@ -27,7 +27,7 @@ export interface RemoteStatus {
     message: string
     port: number
     setupPort: number | null
-    endpoints: { url: string, kind: 'lan' | 'tailscale', label: string, publicCert: boolean }[]
+    endpoints: { url: string, kind: 'lan' | 'tailscale', label: string, networkKey?: string, publicCert: boolean }[]
     networks: RemoteNetwork[]
     account: { username: string | null, set: boolean, changedAt: number | null }
     loginLockedUntil: number | null

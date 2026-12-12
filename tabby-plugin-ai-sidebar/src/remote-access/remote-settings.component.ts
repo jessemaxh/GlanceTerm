@@ -50,7 +50,8 @@ import { RemoteAccessConfig, RemoteBridgeService, RemoteNetwork, RemoteStatus } 
                 </div>
             </div>
 
-            <!-- Enable + status -->
+            <!-- Enable + status + networks: one block. Each network row carries
+                 its approval checkbox and, when served, its URL(s). -->
             <div class="border rounded p-3 mb-3">
                 <div class="d-flex align-items-center flex-wrap gap-3">
                     <label class="form-check-label" [class.text-muted]="!status?.account?.set">
@@ -65,57 +66,66 @@ import { RemoteAccessConfig, RemoteBridgeService, RemoteNetwork, RemoteStatus } 
                                [value]="cfg.port" (change)="setPort($event)"/>
                     </label>
                 </div>
-                <div class="small mt-2" *ngIf="status as s">
-                    <span class="gt-dot" [attr.data-state]="s.state"></span>
-                    <ng-container [ngSwitch]="s.state">
-                        <span *ngSwitchCase="'off'" class="text-muted">Off</span>
-                        <span *ngSwitchCase="'starting'">Starting…</span>
-                        <span *ngSwitchCase="'listening'">Listening — open one of these on the other device:</span>
-                        <span *ngSwitchDefault class="text-warning">{{ s.message }}</span>
-                    </ng-container>
-                    <div *ngIf="s.state === 'listening' && s.message" class="text-warning">{{ s.message }}</div>
-                    <table *ngIf="s.state === 'listening'" class="mt-1 gt-endpoints">
-                        <tr *ngFor="let e of s.endpoints">
-                            <td class="text-muted pe-2">{{ e.label }}</td>
-                            <td><code class="user-select-all">{{ e.url }}</code></td>
-                            <td><button class="btn btn-link btn-sm p-0 ms-2 align-baseline" (click)="copy(e.url)">copy</button></td>
-                        </tr>
-                    </table>
-                    <div *ngIf="s.state === 'listening' && s.setupPort" class="text-muted mt-1">
+                <ng-container *ngIf="status as s">
+                    <div class="small mt-2 d-flex align-items-center">
+                        <span class="gt-dot" [attr.data-state]="s.state"></span>
+                        <ng-container [ngSwitch]="s.state">
+                            <span *ngSwitchCase="'off'" class="text-muted">Off</span>
+                            <span *ngSwitchCase="'starting'">Starting…</span>
+                            <span *ngSwitchCase="'listening'">Listening — open an address below on the other device</span>
+                            <span *ngSwitchDefault class="text-warning">{{ s.message }}</span>
+                        </ng-container>
+                        <button class="btn btn-sm btn-outline-secondary ms-auto" [disabled]="refreshing" (click)="refreshNetworks()"
+                                title="Networks are rechecked every 30 s; click to check now (e.g. right after Tailscale connects)">
+                            {{ refreshing ? 'Checking…' : 'Refresh' }}
+                        </button>
+                    </div>
+                    <div *ngIf="s.state === 'listening' && s.message" class="small text-warning">{{ s.message }}</div>
+
+                    <div class="mt-2">
+                        <div *ngIf="!s.networks.length && !missingApproved(s).length" class="small text-muted">No private network on this Mac right now.</div>
+                        <div *ngFor="let n of s.networks" class="gt-net small">
+                            <div class="form-check mb-0">
+                                <input class="form-check-input" type="checkbox" [id]="'gt-net-' + n.key" [checked]="n.approved"
+                                       (change)="approve(n, $event, s)"/>
+                                <label class="form-check-label" [for]="'gt-net-' + n.key">
+                                    {{ n.label }}
+                                    <span class="badge bg-success ms-1" *ngIf="n.kind === 'tailscale'">WireGuard</span>
+                                    <span class="badge bg-warning text-dark ms-1" *ngIf="isNew(n)">new, not approved</span>
+                                    <span class="text-muted ms-1" *ngIf="!n.recommended && !n.approved">(not recommended)</span>
+                                </label>
+                            </div>
+                            <div *ngFor="let e of endpointsOf(s, n.key)" class="gt-url">
+                                <code class="user-select-all">{{ e.url }}</code>
+                                <button class="btn btn-link btn-sm p-0 ms-2 align-baseline" (click)="copy(e.url)">copy</button>
+                            </div>
+                        </div>
+                        <!-- Approved but absent right now (e.g. Tailscale disconnected):
+                             the approval is kept and serving resumes when it is back. -->
+                        <div *ngFor="let key of missingApproved(s)" class="gt-net small text-muted">
+                            <div class="form-check mb-0">
+                                <input class="form-check-input" type="checkbox" [id]="'gt-net-' + key" checked
+                                       title="Untick to forget this network" (change)="forget(key, s)"/>
+                                <label class="form-check-label" [for]="'gt-net-' + key">
+                                    {{ missingLabel(key) }} — not connected
+                                </label>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="small text-muted mt-2">
+                        Only ticked networks are served. Anyone on a served network can reach the login page, so tick only
+                        networks you trust (your home Wi-Fi, Tailscale). A network that appears later is not served until you tick it.
+                    </div>
+                    <div *ngIf="s.state === 'listening' && s.setupPort" class="small text-muted mt-1">
                         First time on a device? <code>http://&lt;address&gt;:{{ s.setupPort }}/</code> only explains how to
                         install the certificate (no login there).
                     </div>
-                    <div *ngIf="s.connected.length" class="text-muted mt-1">
+                    <div *ngIf="s.connected.length" class="small text-muted mt-1">
                         {{ s.connected.length }} browser{{ s.connected.length === 1 ? '' : 's' }} connected
                         ({{ visibleCount(s) }} visible)
                     </div>
-                </div>
-            </div>
-
-            <!-- Networks -->
-            <div class="border rounded p-3 mb-3" *ngIf="status as s">
-                <div class="d-flex align-items-center">
-                    <strong>Networks</strong>
-                    <button class="btn btn-sm btn-outline-secondary ms-auto" [disabled]="refreshing" (click)="refreshNetworks()"
-                            title="Networks are rechecked every 30 s; click to check now (e.g. right after Tailscale connects)">
-                        {{ refreshing ? 'Checking…' : 'Refresh' }}
-                    </button>
-                </div>
-                <div class="small text-muted mb-1">
-                    Only ticked networks are served. Anyone on a served network can reach the login page, so tick only
-                    networks you trust (your home Wi-Fi, Tailscale). A network that appears later is not served until you tick it.
-                </div>
-                <div *ngIf="!s.networks.length" class="small text-muted">No private network on this Mac right now.</div>
-                <div *ngFor="let n of s.networks" class="form-check small">
-                    <input class="form-check-input" type="checkbox" [id]="'gt-net-' + n.key" [checked]="n.approved"
-                           (change)="approve(n, $event, s)"/>
-                    <label class="form-check-label" [for]="'gt-net-' + n.key">
-                        {{ n.label }}
-                        <span class="badge bg-success ms-1" *ngIf="n.kind === 'tailscale'">WireGuard</span>
-                        <span class="badge bg-warning text-dark ms-1" *ngIf="isNew(n)">new, not approved</span>
-                        <span class="text-muted ms-1" *ngIf="!n.recommended && !n.approved">(not recommended)</span>
-                    </label>
-                </div>
+                </ng-container>
             </div>
 
             <!-- Certificates -->
@@ -189,7 +199,8 @@ import { RemoteAccessConfig, RemoteBridgeService, RemoteNetwork, RemoteStatus } 
     styles: [`
         .gt-remote code { font-size: 0.9em; }
         .gt-fp { word-break: break-all; }
-        .gt-endpoints td { padding: 1px 0; vertical-align: baseline; }
+        .gt-net { padding: 3px 0; }
+        .gt-url { padding-left: 1.5em; }
         .gt-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; background: #6B7178; }
         .gt-dot[data-state="listening"] { background: #54D183; }
         .gt-dot[data-state="starting"] { background: #5B9EF5; }
@@ -291,6 +302,25 @@ export class RemoteSettingsComponent implements OnInit, OnDestroy {
             return
         }
         await this.bridge.setNetworkApproved(n.key, on, s.networks.map(x => x.key))
+        setTimeout(() => void this.bridge.refreshStatus(), 300)
+    }
+
+    /** URLs served for one network (several when the tailnet cert has names). */
+    endpointsOf (s: RemoteStatus, key: string): RemoteStatus['endpoints'] {
+        return s.state === 'listening' ? s.endpoints.filter(e => e.networkKey === key) : []
+    }
+
+    /** Approved networks that are not on this Mac right now. */
+    missingApproved (s: RemoteStatus): string[] {
+        return this.cfg.approvedNetworks.filter(k => !s.networks.some(n => n.key === k))
+    }
+
+    missingLabel (key: string): string {
+        return key === 'tailscale' ? 'Tailscale' : key.replace('|', ' ')
+    }
+
+    async forget (key: string, s: RemoteStatus): Promise<void> {
+        await this.bridge.setNetworkApproved(key, false, s.networks.map(x => x.key))
         setTimeout(() => void this.bridge.refreshStatus(), 300)
     }
 
