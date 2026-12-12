@@ -360,18 +360,30 @@ describe('AutoResumeService — fresh-shell gates', () => {
             expect(r.reason).toContain('sleep')
         })
 
-        it('analyzeForeground: wrapper whose foreground shell has a child is rejected', () => {
+        it('analyzeForeground: login wrapper whose shell has a background helper is accepted', () => {
+            // p10k's gitstatusd: a child of the shell in its own process group.
             const t = parsePsTable(ps([
-                [100, 1, 100, 200, '/usr/bin/script'], [200, 100, 200, 200, 'zsh'], [300, 200, 300, 0, 'claude'],
+                [100, 1, 100, 200, '/usr/bin/login'], [200, 100, 200, 200, '-zsh'], [300, 200, 300, 200, 'gitstatusd'],
             ]))
-            const r = analyzeForeground(t, 100)
-            expect(r.ok).toBe(false)
-            expect(r.reason).toContain('child')
+            expect(analyzeForeground(t, 100).ok).toBe(true)
         })
 
-        it('analyzeForeground: `script` wrapper with zsh at its prompt is accepted', () => {
-            const t = parsePsTable(ps([[100, 1, 100, 200, '/usr/bin/script'], [200, 100, 200, 200, '-zsh']]))
-            expect(analyzeForeground(t, 100).ok).toBe(true)
+        // `script` / `tmux` / `screen` run the real shell on a pty of their own
+        // and stay in our pty's foreground no matter what runs inside, so the
+        // outer pty can't tell an idle shell from a running agent: fail closed.
+        it('analyzeForeground: script / tmux / screen tabs never pass, idle or busy', () => {
+            for (const wrapper of ['/usr/bin/script', 'tmux', 'screen']) {
+                // Outer pty: the multiplexer owns the foreground (pgid === tpgid)
+                // even while the inner shell runs claude on its own pty.
+                const busy = parsePsTable(ps([
+                    [100, 1, 100, 100, wrapper], [200, 100, 200, 0, '-zsh'], [300, 200, 300, 0, 'claude'],
+                ]))
+                const r = analyzeForeground(busy, 100)
+                expect(r.ok).toBe(false)
+                expect(r.reason).toContain('can\'t be read')
+                const idle = parsePsTable(ps([[100, 1, 100, 100, wrapper], [200, 100, 200, 0, '-zsh']]))
+                expect(analyzeForeground(idle, 100).ok).toBe(false)
+            }
         })
 
         it('analyzeForeground: shell missing or without a tty fails closed', () => {

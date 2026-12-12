@@ -619,7 +619,10 @@ export interface ForegroundCheck { ok: boolean, reason: string, fatal?: boolean 
  *  that may sit between the PTY's own process and that shell
  *  (`/usr/bin/login -fp user zsh`, `script`). */
 const SHELL_NAMES = new Set(['zsh', 'bash', 'fish', 'sh', 'dash', 'ksh', 'tcsh', 'csh'])
-const WRAPPER_NAMES = new Set(['login', 'script'])
+const WRAPPER_NAMES = new Set(['login'])
+/** Commands that run the real shell on a pty of their OWN: they stay in the
+ *  foreground of ours no matter what runs inside, so our pty tells us nothing. */
+const MULTIPLEXER_NAMES = new Set(['script', 'tmux', 'screen'])
 
 export interface PsRow { pid: number, ppid: number, pgid: number, tpgid: number, comm: string }
 
@@ -646,11 +649,12 @@ function procName (comm: string): string {
  * the controlling terminal's foreground group. Accepted:
  *   - `tpgid` is the PTY process's own group: it sits at its prompt. Background
  *     helpers (gitstatusd) don't take the foreground, so they don't block.
- *   - ONLY when the PTY process itself is a known wrapper (`login`, `script`)
- *     that forked rather than exec'd the shell: the foreground group's leader
- *     is a known shell binary descending from the wrapper through only shells
- *     / wrappers, the group holds no other process, and the leader has no
- *     children. A plain shell whose foreground is ANOTHER shell (`bash -c …`,
+ *   - ONLY when the PTY process itself is `login` that forked rather than
+ *     exec'd the shell: the foreground group's leader is a known shell binary
+ *     descending from the wrapper through only shells / wrappers, and the
+ *     group holds no other process.
+ *   - Never when the PTY process is `script` / `tmux` / `screen`: those keep
+ *     the foreground of our pty while the real shell runs on their own pty. A plain shell whose foreground is ANOTHER shell (`bash -c …`,
  *     a non-exec `cc` script running claude, a shell job) is rejected — that
  *     shell is running something, not sitting at a prompt.
  * Anything else (an agent, an editor, a prompt hook, an unreadable table) is a
@@ -664,10 +668,13 @@ export function analyzeForeground (table: Map<number, PsRow>, shellPid: number):
     if (!(shell.pgid > 0) || !(shell.tpgid > 0)) {
         return { ok: false, reason: `shell ${shellPid} has no terminal foreground group (pgid=${shell.pgid} tpgid=${shell.tpgid})` }
     }
+    const tabProc = procName(shell.comm)
+    if (MULTIPLEXER_NAMES.has(tabProc)) {
+        return { ok: false, reason: `the tab runs ${tabProc}, whose inner shell's state can't be read from this pty` }
+    }
     if (shell.tpgid === shell.pgid) {
         return { ok: true, reason: `shell ${shellPid} is in the foreground` }
     }
-    const tabProc = procName(shell.comm)
     if (!WRAPPER_NAMES.has(tabProc)) {
         const fg = table.get(shell.tpgid)
         const what = fg ? `${procName(fg.comm) || '?'} (pid ${fg.pid})` : `group ${shell.tpgid}`
@@ -682,11 +689,10 @@ export function analyzeForeground (table: Map<number, PsRow>, shellPid: number):
         return { ok: false, reason: `foreground is ${leaderName || '?'} (pid ${leader.pid}), not the shell` }
     }
     for (const row of table.values()) {
+        // Anything the shell runs in the foreground joins this group; background
+        // helpers (gitstatusd) live in their own group and don't count.
         if (row.pid !== leader.pid && row.pgid === shell.tpgid) {
             return { ok: false, reason: `foreground group ${shell.tpgid} also runs ${procName(row.comm) || '?'} (pid ${row.pid})` }
-        }
-        if (row.ppid === leader.pid) {
-            return { ok: false, reason: `foreground shell ${leader.pid} has a child ${procName(row.comm) || '?'} (pid ${row.pid}) running` }
         }
     }
     let cur = leader.ppid
