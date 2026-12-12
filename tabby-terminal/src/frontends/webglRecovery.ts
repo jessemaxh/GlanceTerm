@@ -37,7 +37,8 @@ export interface Timers {
 export const defaultTimers: Timers = {
     setTimeout: (fn, ms) => setTimeout(fn, ms),
     clearTimeout: h => clearTimeout(h),
-    now: () => Date.now(),
+    // Monotonic: wall-clock jumps (NTP, sleep) must not reorder the queue.
+    now: () => performance.now(),
 }
 
 /** Minimal EventTarget surface (the terminal host element). */
@@ -47,6 +48,12 @@ export interface EventTargetLike {
 }
 
 export interface RendererHost {
+    /**
+     * Cheap check that a WebGL2 context can be created right now. Called
+     * before every WebglAddon construction: a WebglAddon whose constructor
+     * throws leaves listeners and a canvas behind that dispose() can't free.
+     */
+    canCreateWebgl: () => boolean
     createWebgl: () => WebglRendererAddon
     createFallback: () => RendererAddon
     /** Loads the addon into the terminal (xterm.loadAddon). May throw. */
@@ -62,16 +69,30 @@ export interface RecoveryOptions {
     initialDelayMs: number
     /** Delays before each retry after a failed re-creation. Then fall back. */
     retryDelaysMs: number[]
-    /** This many losses within lossWindowMs means WebGL is not usable: fall back. */
+    /**
+     * Only a loss of an addon younger than this counts toward maxLosses.
+     * A one-off loss (GPU switch, docking, GPU process crash) hits addons that
+     * have been fine for a long time; churn (Chromium's active-context cap
+     * evicting the oldest context, a flapping driver) hits fresh ones.
+     */
+    stableMs: number
+    /** This many counted losses within lossWindowMs: fall back. */
     maxLosses: number
     lossWindowMs: number
+    /** In fallback mode, try WebGL again after this long. */
+    upgradeCooldownMs: number
+    /** Delay of the upgrade attempt queued by a display change. */
+    displayChangeUpgradeDelayMs: number
 }
 
 export const defaultRecoveryOptions: RecoveryOptions = {
     initialDelayMs: 1000,
     retryDelaysMs: [2000, 5000],
+    stableMs: 5 * 60_000,
     maxLosses: 3,
-    lossWindowMs: 120_000,
+    lossWindowMs: 10 * 60_000,
+    upgradeCooldownMs: 10 * 60_000,
+    displayChangeUpgradeDelayMs: 2000,
 }
 
 interface QueueEntry {
@@ -156,18 +177,32 @@ export class RecreateQueue {
 /** One queue for the whole window: all terminals share one GPU process. */
 export const sharedRecreateQueue = new RecreateQueue()
 
+
+/**
+ * Creates a throwaway WebGL2 context and releases it at once. Lets us skip
+ * constructing a WebglAddon that would fail half-way.
+ */
+export function probeWebgl2 (): boolean {
+    const gl = document.createElement('canvas').getContext('webgl2')
+    gl?.getExtension('WEBGL_lose_context')?.loseContext()
+    return !!gl
+}
+
 export type RendererMode = 'webgl' | 'fallback' | 'dom'
 
 /**
  * Owns a terminal's renderer addon: loads WebGL, recovers it after a context
- * loss, and falls back to the canvas renderer (then xterm's DOM renderer)
- * when WebGL keeps failing.
+ * loss, falls back to the canvas renderer (then xterm's DOM renderer) when
+ * WebGL keeps failing, and periodically tries to get back to WebGL.
  */
 export class WebglRendererController {
     private current?: RendererAddon
+    private currentCreatedAt = 0
     private lossSubscription?: Disposable
+    /** The queued recreate/upgrade job, if any. At most one at a time. */
     private cancelPending?: () => void
     private deferredLoss: any = undefined
+    private upgradeTimer: any = undefined
     private failedAttempts = 0
     private lossTimes: number[] = []
     private disposed = false
@@ -216,22 +251,37 @@ export class WebglRendererController {
         this.current?.clearTextureAtlas()
     }
 
+    /**
+     * Display metrics changed (monitor plugged/unplugged, scale change):
+     * clear the atlas, and if we are on a fallback renderer, the GPU setup
+     * may have changed, so try WebGL again soon.
+     */
+    displayMetricsChanged (): void {
+        this.clearTextureAtlas()
+        if (!this.disposed && this._mode !== 'webgl') {
+            this.queueUpgrade(this.options.displayChangeUpgradeDelayMs)
+        }
+    }
+
     /** Safe to call more than once per loss. */
     handleContextLoss (): void {
         if (this.disposed || this._mode !== 'webgl' || !this.current) {
             return
         }
+        const now = this.timers.now()
+        const lived = now - this.currentCreatedAt
         this.host.log('warn', 'WebGL context lost; recreating the renderer')
         this.disposeCurrent()
         // xterm is now on its DOM renderer; repaint so content shows at once.
         this.safeRedraw()
 
-        const now = this.timers.now()
         this.lossTimes = this.lossTimes.filter(t => now - t < this.options.lossWindowMs)
-        this.lossTimes.push(now)
-        if (this.lossTimes.length >= this.options.maxLosses) {
-            this.fallBack(`WebGL context lost ${this.lossTimes.length} times`)
-            return
+        if (lived < this.options.stableMs) {
+            this.lossTimes.push(now)
+            if (this.lossTimes.length >= this.options.maxLosses) {
+                this.fallBack(`WebGL context lost ${this.lossTimes.length} times shortly after creation`)
+                return
+            }
         }
         this.failedAttempts = 0
         this.scheduleRecreate(this.options.initialDelayMs)
@@ -247,13 +297,13 @@ export class WebglRendererController {
             this.timers.clearTimeout(this.deferredLoss)
             this.deferredLoss = undefined
         }
-        this.cancelPending?.()
-        this.cancelPending = undefined
+        this.clearUpgradeTimer()
+        this.cancelQueued()
         this.disposeCurrent()
     }
 
     private scheduleRecreate (delayMs: number): void {
-        this.cancelPending?.()
+        this.cancelQueued()
         this.cancelPending = this.queue.enqueue(delayMs, () => this.host.isVisible(), () => {
             this.cancelPending = undefined
             this.recreate()
@@ -279,7 +329,54 @@ export class WebglRendererController {
         this.scheduleRecreate(this.options.retryDelaysMs[this.failedAttempts - 1])
     }
 
+    private queueUpgrade (delayMs: number): void {
+        if (this.cancelPending) {
+            return
+        }
+        this.cancelPending = this.queue.enqueue(delayMs, () => this.host.isVisible(), () => {
+            this.cancelPending = undefined
+            this.upgrade()
+        })
+    }
+
+    /** From the fallback renderer back to WebGL. */
+    private upgrade (): void {
+        if (this.disposed || this._mode === 'webgl') {
+            return
+        }
+        this.clearUpgradeTimer()
+        if (!this.canCreateWebgl()) {
+            this.armUpgradeTimer()
+            return
+        }
+        // The fallback addon must go first: disposing it later would reset
+        // xterm to the DOM renderer on top of the new WebGL one.
+        this.disposeCurrent()
+        this._mode = 'webgl'
+        const addon = this.tryLoadWebgl()
+        if (!addon) {
+            this.fallBack('WebGL renderer could not be restored')
+            return
+        }
+        this.failedAttempts = 0
+        this.host.log('info', 'Switched back to the WebGL renderer')
+        addon.clearTextureAtlas()
+        this.safeRedraw()
+    }
+
+    private canCreateWebgl (): boolean {
+        try {
+            return this.host.canCreateWebgl()
+        } catch {
+            return false
+        }
+    }
+
     private tryLoadWebgl (): WebglRendererAddon | undefined {
+        if (!this.canCreateWebgl()) {
+            this.host.log('warn', 'WebGL2 is not available right now')
+            return undefined
+        }
         let addon: WebglRendererAddon | undefined = undefined
         try {
             addon = this.host.createWebgl()
@@ -290,13 +387,13 @@ export class WebglRendererController {
             return undefined
         }
         this.current = addon
+        this.currentCreatedAt = this.timers.now()
         this.lossSubscription = addon.onContextLoss(() => this.handleContextLoss())
         return addon
     }
 
     private fallBack (reason: string): void {
-        this.cancelPending?.()
-        this.cancelPending = undefined
+        this.cancelQueued()
         this.disposeCurrent()
         let addon: RendererAddon | undefined = undefined
         try {
@@ -313,6 +410,27 @@ export class WebglRendererController {
             this.host.log('error', `${reason}; canvas renderer also failed, using the DOM renderer`, error)
         }
         this.safeRedraw()
+        this.armUpgradeTimer()
+    }
+
+    private armUpgradeTimer (): void {
+        this.clearUpgradeTimer()
+        this.upgradeTimer = this.timers.setTimeout(() => {
+            this.upgradeTimer = undefined
+            this.queueUpgrade(0)
+        }, this.options.upgradeCooldownMs)
+    }
+
+    private clearUpgradeTimer (): void {
+        if (this.upgradeTimer !== undefined) {
+            this.timers.clearTimeout(this.upgradeTimer)
+            this.upgradeTimer = undefined
+        }
+    }
+
+    private cancelQueued (): void {
+        this.cancelPending?.()
+        this.cancelPending = undefined
     }
 
     private disposeCurrent (): void {

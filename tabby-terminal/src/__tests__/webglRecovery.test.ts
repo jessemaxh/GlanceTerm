@@ -113,13 +113,18 @@ class FakeEventTarget {
     }
 }
 
-function makeHost (opts: { failWebgl?: () => boolean, failCanvas?: boolean, visible?: () => boolean } = {}) {
+function makeHost (opts: { failWebgl?: () => boolean, failCanvas?: boolean, visible?: () => boolean, probe?: () => boolean } = {}) {
     const webgls: FakeWebgl[] = []
     const canvases: FakeCanvas[] = []
     const loaded: RendererAddon[] = []
     const logs: string[] = []
     let redraws = 0
+    let probes = 0
     const host: RendererHost = {
+        canCreateWebgl: () => {
+            probes++
+            return opts.probe?.() ?? true
+        },
         createWebgl: () => {
             const a = new FakeWebgl()
             webgls.push(a)
@@ -143,14 +148,17 @@ function makeHost (opts: { failWebgl?: () => boolean, failCanvas?: boolean, visi
         isVisible: () => opts.visible?.() ?? true,
         log: (level, message) => { logs.push(`${level}: ${message}`) },
     }
-    return { host, webgls, canvases, loaded, logs, get redraws () { return redraws } }
+    return { host, webgls, canvases, loaded, logs, get redraws () { return redraws }, get probes () { return probes } }
 }
 
 const options: RecoveryOptions = {
     initialDelayMs: 1000,
     retryDelaysMs: [2000, 5000],
+    stableMs: 30_000,
     maxLosses: 3,
     lossWindowMs: 120_000,
+    upgradeCooldownMs: 600_000,
+    displayChangeUpgradeDelayMs: 2000,
 }
 
 function setup (hostOpts: Parameters<typeof makeHost>[0] = {}) {
@@ -309,6 +317,121 @@ describe('WebglRendererController', () => {
         target.fire('webglcontextlost')
         ctl.dispose()
         expect(h.webgls[0].disposed).toBe(true)
+    })
+
+    it('dispose cancels a deferred DOM-event loss', () => {
+        const { h, ctl, timers, target } = setup()
+        ctl.start()
+        target.fire('webglcontextlost')
+        expect(timers.pendingCount).toBe(1)
+        ctl.dispose()
+        expect(timers.pendingCount).toBe(0)
+        timers.advance(10_000)
+        expect(h.webgls).toHaveLength(1)
+    })
+
+    it('does not construct a WebglAddon when the probe fails at start', () => {
+        const { h, ctl } = setup({ probe: () => false })
+        ctl.start()
+        expect(h.webgls).toHaveLength(0)
+        expect(ctl.mode).toBe('fallback')
+        expect(ctl.addon).toBe(h.canvases[0])
+    })
+
+    it('a failing probe during recovery counts as a failed attempt without building an addon', () => {
+        let probeOk = true
+        const { h, ctl, timers } = setup({ probe: () => probeOk })
+        ctl.start()
+        probeOk = false
+        h.webgls[0].loseContext()
+        timers.advance(1000 + 2000 + 5000)
+        expect(h.webgls).toHaveLength(1)
+        expect(h.probes).toBe(4)
+        expect(ctl.mode).toBe('fallback')
+    })
+
+    it('one-off losses of long-lived addons (GPU switch, docking) never force the fallback', () => {
+        const { h, ctl, timers } = setup()
+        ctl.start()
+        for (let i = 0; i < 4; i++) {
+            timers.advance(31_000)
+            h.webgls[i].loseContext()
+            timers.advance(1000)
+        }
+        expect(ctl.mode).toBe('webgl')
+        expect(h.webgls).toHaveLength(5)
+        expect(h.canvases).toHaveLength(0)
+    })
+
+    it('upgrades from the fallback back to WebGL after the cooldown', () => {
+        let probeOk = false
+        const { h, ctl, timers } = setup({ probe: () => probeOk })
+        ctl.start()
+        expect(ctl.mode).toBe('fallback')
+        probeOk = true
+        timers.advance(599_999)
+        expect(ctl.mode).toBe('fallback')
+        timers.advance(1)
+        expect(ctl.mode).toBe('webgl')
+        expect(h.canvases[0].disposed).toBe(true)
+        expect(ctl.addon).toBe(h.webgls[0])
+        expect(h.webgls[0].clears).toBe(1)
+    })
+
+    it('a failed upgrade keeps the fallback addon and tries again later', () => {
+        let probeOk = false
+        const { h, ctl, timers } = setup({ probe: () => probeOk })
+        ctl.start()
+        timers.advance(600_000)
+        expect(ctl.mode).toBe('fallback')
+        expect(h.canvases).toHaveLength(1)
+        expect(h.canvases[0].disposed).toBe(false)
+        expect(h.webgls).toHaveLength(0)
+        probeOk = true
+        timers.advance(600_000)
+        expect(ctl.mode).toBe('webgl')
+    })
+
+    it('a WebGL load failure during upgrade returns to a fresh fallback', () => {
+        let fail = true
+        const { h, ctl, timers } = setup({ failWebgl: () => fail })
+        ctl.start()
+        expect(ctl.mode).toBe('fallback')
+        timers.advance(600_000)
+        expect(ctl.mode).toBe('fallback')
+        expect(h.canvases).toHaveLength(2)
+        expect(ctl.addon).toBe(h.canvases[1])
+        fail = false
+        timers.advance(600_000)
+        expect(ctl.mode).toBe('webgl')
+    })
+
+    it('a display change triggers an early upgrade attempt', () => {
+        let probeOk = false
+        const { h, ctl, timers } = setup({ probe: () => probeOk })
+        ctl.start()
+        probeOk = true
+        ctl.displayMetricsChanged()
+        ctl.displayMetricsChanged()
+        timers.advance(2000)
+        expect(ctl.mode).toBe('webgl')
+        expect(h.webgls).toHaveLength(1)
+    })
+
+    it('a display change in WebGL mode only clears the atlas', () => {
+        const { h, ctl, queue } = setup()
+        ctl.start()
+        ctl.displayMetricsChanged()
+        expect(h.webgls[0].clears).toBe(1)
+        expect(queue.size).toBe(0)
+    })
+
+    it('dispose in fallback mode clears the upgrade timer', () => {
+        const { h, ctl, timers } = setup({ probe: () => false })
+        ctl.start()
+        ctl.dispose()
+        expect(timers.pendingCount).toBe(0)
+        expect(h.canvases[0].disposed).toBe(true)
     })
 })
 
