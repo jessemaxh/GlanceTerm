@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.3.20](https://github.com/jessemaxh/GlanceTerm/compare/v0.3.19...v0.3.20) (2026-12-13)
+
+
+### Features
+
+* **remote:** a new device must be allowed on the Mac before it can connect ([#154](https://github.com/jessemaxh/GlanceTerm/issues/154)) ([2dcdb37](https://github.com/jessemaxh/GlanceTerm/commit/2dcdb3706c76a20704573760ef34aa713c756c1b))
+
+
+### Bug Fixes
+
+* **sidebar:** tab no longer stays working after Esc interrupts the agent ([#153](https://github.com/jessemaxh/GlanceTerm/issues/153)) ([1a44955](https://github.com/jessemaxh/GlanceTerm/commit/1a449558cc0ca629958836cc3bc411909ae4d7ec))
+* **updater:** menu update check shows when the update is ready and offers a restart ([#151](https://github.com/jessemaxh/GlanceTerm/issues/151)) ([b86b2da](https://github.com/jessemaxh/GlanceTerm/commit/b86b2da45eb0f2537d5552cbac890fa746a117f5))
+* **updater:** update dialogs no longer freeze every terminal while open ([#155](https://github.com/jessemaxh/GlanceTerm/issues/155)) ([5d04751](https://github.com/jessemaxh/GlanceTerm/commit/5d047516b9c5ab9b8f8b253f3dafa97bbbd84a1f))
+
 ## [0.3.19](https://github.com/jessemaxh/GlanceTerm/compare/v0.3.18...v0.3.19) (2026-12-12)
 
 
