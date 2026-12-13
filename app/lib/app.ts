@@ -1,4 +1,4 @@
-import { app, ipcMain, Menu, Tray, shell, screen, globalShortcut, dialog, MenuItemConstructorOptions, WebContents, BrowserWindow } from 'electron'
+import { app, ipcMain, Menu, Tray, shell, screen, globalShortcut, dialog, MenuItemConstructorOptions, MessageBoxOptions, MessageBoxReturnValue, WebContents, BrowserWindow } from 'electron'
 import { autoUpdater } from 'electron-updater'
 import promiseIpc from 'electron-promise-ipc'
 import * as remote from '@electron/remote/main'
@@ -354,7 +354,7 @@ export class Application {
             const result = await autoUpdater.checkForUpdates()
             const version = result?.updateInfo.version
             if (!result?.downloadPromise || !version) {
-                await dialog.showMessageBox({
+                await this.showUpdateDialog({
                     type: 'info',
                     message: 'GlanceTerm is up to date',
                     detail: `You're on the latest version (${app.getVersion()}).`,
@@ -368,20 +368,24 @@ export class Application {
             result.downloadPromise.catch(() => null)
             if (updaterState.stagedVersion !== version) {
                 updaterState.menuWaiting = true
+                const notice = new AbortController()
                 try {
-                    void dialog.showMessageBox({
+                    this.showUpdateDialog({
                         type: 'info',
                         message: `Downloading GlanceTerm ${version}…`,
                         detail: 'You can keep working. GlanceTerm will ask you to restart once the update is ready.',
                         buttons: ['OK'],
                         defaultId: 0,
-                    })
+                        signal: notice.signal,
+                    }).catch(() => null)
                     await waitUntilStaged(version, 15 * 60_000)
                 } finally {
+                    // Make room for the next dialog on the same window.
+                    notice.abort()
                     updaterState.menuWaiting = false
                 }
             }
-            const r = await dialog.showMessageBox({
+            const r = await this.showUpdateDialog({
                 type: 'info',
                 message: `GlanceTerm ${version} is ready to install`,
                 detail: 'Restart now to update. If you choose Later, it installs automatically the next time you quit GlanceTerm.',
@@ -394,7 +398,7 @@ export class Application {
                 autoUpdater.quitAndInstall()
             }
         } catch (err) {
-            await dialog.showMessageBox({
+            await this.showUpdateDialog({
                 type: 'error',
                 message: 'Could not update GlanceTerm',
                 detail: err instanceof Error ? err.message : String(err),
@@ -404,6 +408,18 @@ export class Application {
         } finally {
             this.updateMenuCheckRunning = false
         }
+    }
+
+    /**
+     * Attached to a window, never free-standing: without a parent, macOS runs
+     * a message box synchronously, which stops the main process and with it
+     * every terminal until it is answered.
+     */
+    private showUpdateDialog (options: MessageBoxOptions): Promise<MessageBoxReturnValue> {
+        // Not resizable = the remote-access approval window; it goes away.
+        const usable = BrowserWindow.getAllWindows().filter(w => w.isVisible() && !w.isMinimized() && w.isResizable())
+        const parent = usable.find(w => w.isFocused()) ?? usable[0] as BrowserWindow | undefined
+        return parent ? dialog.showMessageBox(parent, options) : dialog.showMessageBox(options)
     }
 
     private setupMenu () {
