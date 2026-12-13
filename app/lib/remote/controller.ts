@@ -3,6 +3,7 @@ import * as path from 'path'
 import { app, ipcMain, Notification, shell, webContents, WebContents } from 'electron'
 
 import { PTYManager } from '../pty'
+import { promptInWindow } from './approvalWindow'
 import { DeviceStore } from './devices'
 import { CredentialStore } from './credentials'
 import { fetchTailscaleCert } from './network'
@@ -53,6 +54,7 @@ export class RemoteController {
                     new Notification({ title, body }).show()
                 }
             },
+            approveDevice: promptInWindow,
             assets: webAssets,
         })
         const svc = this.service

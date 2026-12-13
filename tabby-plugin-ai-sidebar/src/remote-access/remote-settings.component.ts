@@ -43,7 +43,7 @@ import { RemoteAccessConfig, RemoteBridgeService, RemoteNetwork, RemoteStatus } 
                     </button>
                 </div>
                 <div class="small mt-1" [class.text-danger]="!passwordResult.ok" [class.text-success]="passwordResult.ok" *ngIf="passwordResult">{{ passwordResult.message }}</div>
-                <div class="small text-muted mt-1" *ngIf="s.account.set">Changing the password signs out every device.</div>
+                <div class="small text-muted mt-1" *ngIf="s.account.set">Changing the password signs out every device; each must then be allowed here again.</div>
                 <div class="small text-warning mt-1" *ngIf="s.loginLockedUntil">
                     Logins are paused after repeated wrong passwords (until {{ s.loginLockedUntil | date:'shortTime' }}).
                     <button class="btn btn-link btn-sm p-0 align-baseline" (click)="unlock()">Allow logins again</button>
@@ -377,7 +377,7 @@ export class RemoteSettingsComponent implements OnInit, OnDestroy {
     }
 
     revoke (id: string, name: string): void {
-        if (confirm(`Revoke "${name}"? It is disconnected now and has to log in again.`)) {
+        if (confirm(`Revoke "${name}"? It is disconnected now. To come back it has to log in and be allowed here again.`)) {
             void this.bridge.revoke(id)
         }
     }

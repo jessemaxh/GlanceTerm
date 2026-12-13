@@ -5,6 +5,7 @@ import type { Duplex } from 'stream'
 import { WebSocketServer, WebSocket } from 'ws'
 
 import { CloseCode, ClientMessage, HostMessage, RemoteTab, RemoteTabWithWindow } from './protocol'
+import { ApprovalPrompt, LoginApprovals } from './approvals'
 import { DeviceStore, FailureLimiter, PublicDevice } from './devices'
 import { peerAllowed } from './network'
 import { normalizeIp, resolvePeerName } from './peerName'
@@ -31,6 +32,8 @@ export interface RemoteHostOptions {
     devices: DeviceStore
     /** Username + password check with brute-force protection (LoginGate). */
     login: { attempt: (ip: string, username: unknown, password: unknown) => Promise<'ok' | 'fail'> }
+    /** Ask the owner on the Mac about a device that isn't on file yet. */
+    approve: ApprovalPrompt
     limiter?: FailureLimiter
     assets: Record<string, WebAsset>
     /** Addresses to listen on — one listener each, never a wildcard.
@@ -171,6 +174,8 @@ export const MAX_CONNECTIONS = 128
 /** Per source address, across all listeners. */
 export const MAX_PER_IP = 16
 export const LOGIN_FAILED = 'Login failed. Check the username and password set in GlanceTerm → Remote Access on the Mac. After repeated failures logins pause for a while.'
+/** Right password, but the Mac won't ask again right now. */
+const NOT_ASKED = 'This Mac is not accepting new devices from this address right now (a request was just refused, or there were too many). Try again in a few minutes.'
 
 function bearerToken (req: http.IncomingMessage): string | null {
     const m = /^Bearer\s+(\S+)$/i.exec(String(req.headers.authorization ?? ''))
@@ -191,6 +196,7 @@ export class RemoteHost {
     private running = false
     private perIpSockets = new Map<string, number>()
     private tabGuard: TabCreationGuard
+    private approvals: LoginApprovals
     /** Actual size of every known PTY (mirrors are created from it). */
     private ptySizes = new Map<string, { cols: number, rows: number }>()
     /** True while mirrors run (a client is connected, or within the grace). */
@@ -203,6 +209,7 @@ export class RemoteHost {
     constructor (private opts: RemoteHostOptions) {
         this.limiter = opts.limiter ?? new FailureLimiter()
         this.tabGuard = opts.tabGuard ?? new TabCreationGuard(20, 1000, opts.now)
+        this.approvals = new LoginApprovals(opts.approve, opts.peerName ?? resolvePeerName, opts.now)
         this.arbiter = new SizeArbiter((id, size) => this.applySize(id, size.cols, size.rows), {
             now: opts.now,
             onCap: (id, cap) => {
@@ -506,6 +513,7 @@ export class RemoteHost {
     }
 
     async stop (): Promise<void> {
+        this.approvals.cancelAll()
         if (this.pingTimer) {
             clearInterval(this.pingTimer)
             this.pingTimer = null
@@ -790,6 +798,7 @@ export class RemoteHost {
 
     /** Revoke every device (password change) and drop all sockets. */
     revokeAll (): void {
+        this.approvals.cancelAll()
         this.opts.devices.revokeAll()
         for (const c of [...this.clients.values()]) {
             try {
@@ -1007,25 +1016,7 @@ export class RemoteHost {
             return
         }
 
-        if (pathname === '/api/login' && req.method === 'POST') {
-            const body: any = await this.readBody(req).catch(() => null)
-            if (body === null) {
-                this.json(res, 413, { error: 'Request too large' }, req)
-                return
-            }
-            const result = await this.opts.login.attempt(ip, body?.username, body?.password)
-            if (result === 'ok') {
-                const name = typeof body?.name === 'string' && body.name.trim() ? body.name.trim() : 'Browser'
-                const { device, token } = this.opts.devices.create(name, String(req.headers['user-agent'] ?? ''), normalizeIp(ip))
-                this.lookUpPeerName(device.id, normalizeIp(ip))
-                this.opts.onChange?.()
-                this.json(res, 200, { token, device, host: this.opts.hostName ?? '' }, req)
-                return
-            }
-            this.opts.onChange?.()
-            // One uniform answer for wrong user / wrong password / backoff /
-            // lockout, so a guesser learns nothing.
-            this.json(res, 401, { error: LOGIN_FAILED }, req)
+        if (pathname.startsWith('/api/login') && req.method === 'POST' && await this.handleLogin(l, req, res, pathname, ip)) {
             return
         }
 
@@ -1064,6 +1055,77 @@ export class RemoteHost {
             return
         }
         this.json(res, 404, { error: 'Not found' }, req)
+    }
+
+    /** Password login, then — for a device not on file — the wait for the
+     *  owner's "Allow" on the Mac. False if `pathname` is neither. */
+    private async handleLogin (l: Listener, req: http.IncomingMessage, res: http.ServerResponse, pathname: string, ip: string): Promise<boolean> {
+        if (pathname === '/api/login') {
+            const body: any = await this.readBody(req).catch(() => null)
+            if (body === null) {
+                this.json(res, 413, { error: 'Request too large' }, req)
+                return true
+            }
+            const result = await this.opts.login.attempt(ip, body?.username, body?.password)
+            if (result === 'ok') {
+                const name = typeof body?.name === 'string' && body.name.trim() ? body.name.trim() : 'Browser'
+                const userAgent = String(req.headers['user-agent'] ?? '')
+                // Allowed on the Mac before (its login merely expired): the
+                // password is enough.
+                const known = this.opts.devices.renew(body?.known, name, userAgent, normalizeIp(ip))
+                if (known) {
+                    this.loggedIn(res, req, known)
+                    return true
+                }
+                const pending = this.approvals.request({ name, userAgent, ip: normalizeIp(ip), tailscale: l.kind === 'tailscale' })
+                if (!pending) {
+                    this.json(res, 403, { error: NOT_ASKED }, req)
+                    return true
+                }
+                this.json(res, 202, {
+                    request: pending.secret,
+                    code: pending.code,
+                    expiresInMs: pending.expiresAt - (this.opts.now ?? Date.now)(),
+                    host: this.opts.hostName ?? '',
+                }, req)
+                return true
+            }
+            this.opts.onChange?.()
+            // One uniform answer for wrong user / wrong password / backoff /
+            // lockout, so a guesser learns nothing.
+            this.json(res, 401, { error: LOGIN_FAILED }, req)
+            return true
+        }
+
+        // A new device waiting for "Allow" on the Mac. The request secret is
+        // 32 random bytes, so guessing is hopeless and needs no accounting.
+        if (pathname === '/api/login/wait' || pathname === '/api/login/cancel') {
+            const body: any = await this.readBody(req).catch(() => null)
+            if (pathname === '/api/login/cancel') {
+                this.approvals.cancel(body?.request)
+                this.json(res, 200, { ok: true }, req)
+                return true
+            }
+            const r = this.approvals.poll(body?.request)
+            if (r.state === 'approved') {
+                this.loggedIn(res, req, this.opts.devices.create(r.candidate.name, r.candidate.userAgent, normalizeIp(ip)))
+                return true
+            }
+            if (r.state === 'waiting') {
+                this.json(res, 202, { waiting: true }, req)
+                return true
+            }
+            this.json(res, 403, { error: r.state === 'denied' ? 'This device was not allowed on the Mac.' : 'Nobody allowed this login on the Mac in time. Log in again to ask once more.' }, req)
+            return true
+        }
+        return false
+    }
+
+    private loggedIn (res: http.ServerResponse, req: http.IncomingMessage, login: { device: PublicDevice, token: string }): void {
+        const { device, token } = login
+        this.lookUpPeerName(device.id, normalizeIp(this.ipOf(req)))
+        this.opts.onChange?.()
+        this.json(res, 200, { token, device, host: this.opts.hostName ?? '' }, req)
     }
 
     // ─── WebSocket ────────────────────────────────────────────────────────
