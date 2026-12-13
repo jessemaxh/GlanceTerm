@@ -175,6 +175,10 @@ const TAB_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
  *  not to spin disk. */
 const RESCAN_MS = 30_000
 
+/** How often live tabs' logs are checked for new bytes. macOS fs.watch can lag
+ *  by up to 30 s when fseventsd is busy; one stat per open tab is cheap. */
+const LIVE_POLL_MS = 1_000
+
 /** How long a drift notice stays in the sidebar footer if nobody dismisses it. */
 const DRIFT_NOTICE_TTL_MS = 24 * 60 * 60_000
 
@@ -806,6 +810,10 @@ export class HookWatcherService implements OnDestroy {
      *  double-process the same lines. */
     private readonly ingestInFlight = new Map<string, boolean>()
 
+    /** Per-tab time (ms) of the last bare ESC the user pressed. Events from
+     *  before it that arrive after it must not set the row back to working. */
+    private readonly lastEscAt = new Map<string, number>()
+
     /**
      * Stamp of when this HookWatcher instance was constructed. Used to
      * distinguish "fresh" events written during this run from "stale" events
@@ -828,6 +836,9 @@ export class HookWatcherService implements OnDestroy {
 
     private watcher: fsSync.FSWatcher | null = null
     private rescanTimer: NodeJS.Timeout | null = null
+    private pollTimer: NodeJS.Timeout | null = null
+    private pollRunning = false
+    private destroyed = false
     /** Debounce: a Claude turn fires several events in quick succession;
      *  coalesce into one observable emission so the sidebar repaints once. */
     private flushScheduled = false
@@ -840,11 +851,16 @@ export class HookWatcherService implements OnDestroy {
     }
 
     ngOnDestroy (): void {
+        this.destroyed = true
         this.watcher?.close()
         this.watcher = null
         if (this.rescanTimer) {
             clearInterval(this.rescanTimer)
             this.rescanTimer = null
+        }
+        if (this.pollTimer) {
+            clearInterval(this.pollTimer)
+            this.pollTimer = null
         }
     }
 
@@ -874,16 +890,43 @@ export class HookWatcherService implements OnDestroy {
      * (PreToolUse / Stop / a fresh PermissionRequest) re-establishes the true
      * status, so a wrong Idle self-corrects.
      *
-     * `reason` is a label for future telemetry; not currently logged.
+     * `reason` goes to the debug log.
      */
     forceIdle (tabId: string, reason: string): boolean {
-        void reason
         const current = this.map.get(tabId)
         if (!current) return false
         if (current.status === TabStatus.Idle) return false
         this.map.set(tabId, { ...current, status: TabStatus.Idle, eventAt: Date.now() })
+        debugLog.log('info', 'watcher', `${tabId.slice(0, 8)} forced ${current.status} → idle (${reason})`)
         this.emit()
         return true
+    }
+
+    /**
+     * The user pressed a bare ESC in this tab. Besides forcing the row idle,
+     * remember when: the event that started the interrupted turn may still be
+     * undelivered, and would otherwise set the row to working for good.
+     */
+    noteEsc (tabId: string, reason: string, at = Date.now()): void {
+        this.lastEscAt.set(tabId, at)
+        this.forceIdle(tabId, reason)
+    }
+
+    /**
+     * Was this status already cancelled by an ESC the user pressed after it?
+     * Hook timestamps are whole seconds. For `working`, the ESC's own second
+     * counts as before it: wrongly idle is corrected by the next event, wrongly
+     * working never is. For `needs_permission` it counts as after it, so a real
+     * prompt is never hidden.
+     */
+    private cancelledByEsc (tabId: string, status: TabStatusType, eventAt: number): boolean {
+        const escAt = this.lastEscAt.get(tabId)
+        if (escAt === undefined) {
+            return false
+        }
+        const escSecond = Math.floor(escAt / 1000) * 1000
+        return status === TabStatus.Working && eventAt <= escSecond
+            || status === TabStatus.NeedsPermission && eventAt < escSecond
     }
 
     /** Sync lookup — how many subagents the main agent has spawned without a
@@ -1301,6 +1344,9 @@ export class HookWatcherService implements OnDestroy {
         try {
             this.watcher = fsSync.watch(this.runtime.stateDir, { persistent: false }, (_event, filename) => {
                 if (!filename || !filename.endsWith('.log')) return
+                if (this.isKnownNotLive(filename.replace(/\.log$/, ''))) {
+                    return
+                }
                 this.scheduleFlush(path.join(this.runtime.stateDir, filename))
             })
         } catch (e: any) {
@@ -1312,7 +1358,44 @@ export class HookWatcherService implements OnDestroy {
 
         // Periodic safety rescan — fs.watch silently drops events on NFS
         // and some FUSE mounts. Re-enumerate the dir every 30s as a backstop.
+        if (this.destroyed) {
+            return
+        }
         this.rescanTimer = setInterval(() => { void this.coldLoad() }, RESCAN_MS)
+        this.pollTimer = setInterval(() => { void this.pollLiveLogs() }, LIVE_POLL_MS)
+    }
+
+    /**
+     * True once TabMonitor has reported the open tabs and this id isn't one of
+     * them. Such a log must not be read: retainOnly drops its offset every tick,
+     * so each append would replay the whole file (observed: 52 MB, 15 times in
+     * ten minutes). Nothing is lost for a tab that is just opening, or an id
+     * that comes back: it has no offset, so once it is live pollLiveLogs reads
+     * its log from the start.
+     */
+    private isKnownNotLive (tabId: string): boolean {
+        return !!this.lastKnownLiveTabIds && !this.lastKnownLiveTabIds.has(tabId)
+    }
+
+    /** Ingest the log of every live tab whose size moved past what we've read. */
+    private async pollLiveLogs (): Promise<void> {
+        if (this.pollRunning || !this.lastKnownLiveTabIds) {
+            return
+        }
+        this.pollRunning = true
+        try {
+            for (const tabId of this.lastKnownLiveTabIds) {
+                const filePath = path.join(this.runtime.stateDir, `${tabId}.log`)
+                try {
+                    const { size } = await fs.stat(filePath)
+                    if (size !== (this.tailOffset.get(tabId) ?? 0)) {
+                        await this.ingest(filePath)
+                    }
+                } catch { /* no log yet (plain shell) or a racy read — next poll retries */ }
+            }
+        } finally {
+            this.pollRunning = false
+        }
     }
 
     /**
@@ -1366,10 +1449,10 @@ export class HookWatcherService implements OnDestroy {
             // retainOnly drops its map/offset every tick, so re-reading it from
             // offset 0 here just to have it re-dropped is pure 30 s thrash that
             // scales with on-disk log volume. The initial cold load (live set
-            // still unknown) reads everything to discover state. fs.watch still
-            // delivers a closed tab's appends in real time if it somehow writes.
-            const tabId = e.replace(/\.log$/, '')
-            if (this.lastKnownLiveTabIds && !this.lastKnownLiveTabIds.has(tabId)) continue
+            // still unknown) reads everything to discover state.
+            if (this.isKnownNotLive(e.replace(/\.log$/, ''))) {
+                continue
+            }
             const before = this.map.size + (this.lastTsOf(e) ?? 0)
             try {
                 await this.ingest(path.join(this.runtime.stateDir, e), { skipEmit: true })
@@ -1556,6 +1639,7 @@ export class HookWatcherService implements OnDestroy {
         this.workflowLastAgentAt.delete(tabId)
         const wokenDropped = this.wokenAgents.delete(tabId)
         this.stoppedAgents.delete(tabId)
+        this.lastEscAt.delete(tabId)
         return snapshotDropped || liveDropped || offsetDropped || bgDropped || monDropped || tombDropped
             || wfDropped || wfStartDropped || wokenDropped
     }
@@ -1585,7 +1669,12 @@ export class HookWatcherService implements OnDestroy {
         // Remember the live set so coldLoad's periodic rescan can skip closed
         // tabs (see lastKnownLiveTabIds). The caller skips zero-tab scans, so
         // this is never an empty set.
+        const prevLive = this.lastKnownLiveTabIds
         this.lastKnownLiveTabIds = liveTabIds
+        // A tab that just became live may already have written events we skipped.
+        if (this.pollTimer && [...liveTabIds].some(id => !prevLive?.has(id))) {
+            void this.pollLiveLogs()
+        }
         // Prune stale bg-arrival queue heads every tick — not only when
         // claim/peek happens. An arrival whose child process never appeared
         // would otherwise linger past its window and be mis-credited to a later
@@ -1603,6 +1692,7 @@ export class HookWatcherService implements OnDestroy {
         for (const k of this.liveMonitorTaskIds.keys()) keys.add(k)
         for (const k of this.pendingBgArrivals.keys()) keys.add(k)
         for (const k of this.subagentTombstones.keys()) keys.add(k)
+        for (const k of this.lastEscAt.keys()) keys.add(k)
         for (const k of keys) {
             if (!liveTabIds.has(k)) this.dropTabState(k)
         }
@@ -2082,6 +2172,12 @@ export class HookWatcherService implements OnDestroy {
         if (parsed.event === 'SessionStart' && parsed.source === 'compact') {
             status = prev?.status ?? status
         }
+        // Late delivery: this event is from before the user's ESC. Take its
+        // session fields, not its status.
+        const cancelled = this.cancelledByEsc(parsed.tab_id, status, eventAt)
+        if (cancelled) {
+            status = TabStatus.Idle
+        }
         // Model input gate: the tab's model reflects the MAIN agent only. Claude
         // stamps `model` ONLY on its SessionStart; a `model` on any OTHER Claude
         // event is a SUBAGENT's — the Agent/Task tool's Pre/PostToolUse carries
@@ -2100,7 +2196,7 @@ export class HookWatcherService implements OnDestroy {
             tabId: parsed.tab_id,
             tool: adapter.id,
             status,
-            eventAt,
+            eventAt: cancelled ? Math.max(eventAt, this.lastEscAt.get(parsed.tab_id)!) : eventAt,
             // Sticky like `model` below: keep the last non-empty session id so a
             // model-less / id-less mid-session event (e.g. some codex hooks) does
             // not blank it and overwrite a stashed `--resume <id>` — EXCEPT on a
@@ -2127,7 +2223,7 @@ export class HookWatcherService implements OnDestroy {
         // renderer-side mirror of auto-approve grants (the handler also writes
         // the security audit trail to ~/.glanceterm/auto-approve.log). Best-
         // effort — debugLog never throws.
-        debugLog.log('debug', 'watcher', `${parsed.tab_id.slice(0, 8)} ${parsed.agent} ${parsed.event}${parsed.tool_name ? `(${parsed.tool_name})` : ''} → ${status}`)
+        debugLog.log('debug', 'watcher', `${parsed.tab_id.slice(0, 8)} ${parsed.agent} ${parsed.event}${parsed.tool_name ? `(${parsed.tool_name})` : ''} → ${status}${cancelled ? ' (delivered after ESC)' : ''}`)
         if (parsed.auto_approved === 1) {
             debugLog.log('info', 'auto-approve', `${parsed.tab_id.slice(0, 8)} granted ${parsed.tool_name || '?'} in ${parsed.cwd || '?'}`)
         }

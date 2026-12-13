@@ -3,8 +3,9 @@ import { Subscription } from 'rxjs'
 
 import { AppService, BaseTabComponent } from 'tabby-core'
 
-import { TabMonitor, TabStatus } from './tab-monitor'
+import { TabMonitor } from './tab-monitor'
 import { HookWatcherService } from './hook-watcher.service'
+import { findTabByPty } from './remote-access/remote-tabs'
 
 /**
  * Fast path for the "ESC while LLM is thinking leaves the row stuck on
@@ -74,14 +75,17 @@ export function feedEscSniffer (
     }
 }
 
+interface InputStream { subscribe: (fn: (v: unknown) => void) => Subscription }
+
 interface TabBinding {
+    input$: InputStream
     sub: Subscription
     state: EscSnifferState
 }
 
 @Injectable({ providedIn: 'root' })
 export class EscInterruptService implements OnDestroy {
-    private bindings = new WeakMap<BaseTabComponent, TabBinding>()
+    private bindings = new Map<BaseTabComponent, TabBinding>()
     private rootSubs: Subscription[] = []
 
     constructor (
@@ -89,61 +93,64 @@ export class EscInterruptService implements OnDestroy {
         private monitor: TabMonitor,
         private hooks: HookWatcherService,
     ) {
-        for (const tab of this.app.tabs) this.attachAll(tab)
-        // Tab open / split add / split remove / tab close all funnel through
-        // tabsChanged$ — the same hook TabMonitor uses for refresh. We
-        // re-walk the whole tab list each tick because attachOne is
-        // idempotent (the WeakMap guard short-circuits already-bound tabs),
-        // and detach happens lazily via tabRemoved$.
-        this.rootSubs.push(this.app.tabsChanged$.subscribe(() => {
-            for (const tab of this.app.tabs) this.attachAll(tab)
-        }))
-        this.rootSubs.push(this.app.tabRemoved$.subscribe(tab => this.detachAll(tab)))
+        this.rootSubs.push(this.app.tabsChanged$.subscribe(() => this.rebind()))
+        // tabsChanged$ alone is not enough: a restored tab gets its pane and
+        // frontend after the last tabsChanged$ of the restore, so it would
+        // never be bound. The monitor emits on every poll.
+        this.rootSubs.push(this.monitor.states$.subscribe(() => this.rebind()))
     }
 
     ngOnDestroy (): void {
-        for (const s of this.rootSubs) s.unsubscribe()
+        for (const s of this.rootSubs) { s.unsubscribe() }
+        for (const tab of [...this.bindings.keys()]) { this.detachOne(tab) }
     }
 
-    private attachAll (tab: BaseTabComponent): void {
+    /** ESC sent from a remote browser, which writes to the PTY directly and
+     *  never passes the tab's frontend. */
+    onRemoteEsc (ptyId: string): void {
+        const tab = findTabByPty(this.leafTabs(), ptyId) as BaseTabComponent | null
+        if (tab) { this.onConfirmedEsc(tab, 'remote-esc') }
+    }
+
+    private leafTabs (): BaseTabComponent[] {
         // SplitTabComponent wraps multiple leaves — each has its own
         // frontend.input$. Duck-type via getAllTabs() to dodge the cross-
         // realm instanceof trap that bites tab-monitor for the same reason.
-        const anyTab = tab as any
-        if (typeof anyTab.getAllTabs === 'function') {
-            for (const leaf of anyTab.getAllTabs()) this.attachOne(leaf)
-        } else {
-            this.attachOne(tab)
+        return this.app.tabs.flatMap(tab => {
+            const split = tab as unknown as { getAllTabs?: () => BaseTabComponent[] }
+            return typeof split.getAllTabs === 'function' ? split.getAllTabs() : [tab]
+        })
+    }
+
+    /** Bind every open tab's current input stream, drop the closed ones.
+     *  Idempotent and cheap: already-bound tabs are skipped. */
+    private rebind (): void {
+        const leaves = new Set(this.leafTabs())
+        for (const tab of [...this.bindings.keys()]) {
+            if (!leaves.has(tab)) { this.detachOne(tab) }
         }
+        for (const tab of leaves) { this.attachOne(tab) }
     }
 
     private attachOne (innerTab: BaseTabComponent): void {
-        if (this.bindings.has(innerTab)) return
-        const tabAny = innerTab as unknown as {
-            frontend?: { input$?: { subscribe: (fn: (v: unknown) => void) => Subscription } }
-        }
-        const input$ = tabAny.frontend?.input$
-        if (!input$) return
+        const input$ = (innerTab as unknown as { frontend?: { input$?: InputStream } }).frontend?.input$
+        if (this.bindings.get(innerTab)?.input$ === input$) { return }
+        // First sighting, or the frontend was replaced.
+        this.detachOne(innerTab)
+        if (!input$) { return }
         const state: EscSnifferState = { timer: null }
         const sub = input$.subscribe(raw => {
             const chunk = toBytes(raw)
-            if (!chunk) return
-            feedEscSniffer(state, chunk, () => this.onConfirmedEsc(innerTab))
+            if (!chunk) { return }
+            const at = Date.now()
+            feedEscSniffer(state, chunk, () => this.onConfirmedEsc(innerTab, 'user-esc', at))
         })
-        this.bindings.set(innerTab, { sub, state })
-    }
-
-    private detachAll (tab: BaseTabComponent): void {
-        const anyTab = tab as any
-        if (typeof anyTab.getAllTabs === 'function') {
-            for (const leaf of anyTab.getAllTabs()) this.detachOne(leaf)
-        }
-        this.detachOne(tab)
+        this.bindings.set(innerTab, { input$, sub, state })
     }
 
     private detachOne (innerTab: BaseTabComponent): void {
         const binding = this.bindings.get(innerTab)
-        if (!binding) return
+        if (!binding) { return }
         if (binding.state.timer !== null) {
             clearTimeout(binding.state.timer)
             binding.state.timer = null
@@ -152,16 +159,17 @@ export class EscInterruptService implements OnDestroy {
         this.bindings.delete(innerTab)
     }
 
-    private onConfirmedEsc (innerTab: BaseTabComponent): void {
-        const tabState = this.monitor.current.find(s => s.innerTab === innerTab)
-        if (!tabState) return
+    private onConfirmedEsc (innerTab: BaseTabComponent, reason: string, at = Date.now()): void {
+        // Not conditional on the row's current status: the event that set it
+        // working may not have been delivered yet (see HookWatcher.noteEsc).
+        //
         // Working: ESC interrupts in-flight LLM/tool work (no hook fires).
         // NeedsPermission: ESC cancels the permission prompt → agent returns to
         // idle (also no clearing hook) — without this the row stuck on
-        // `needs_permission`. forceIdle self-corrects if the agent continues.
-        if (tabState.status !== TabStatus.Working && tabState.status !== TabStatus.NeedsPermission) return
-        if (!tabState.tabId) return
-        this.hooks.forceIdle(tabState.tabId, 'user-esc')
+        // `needs_permission`. Self-corrects if the agent continues.
+        const tabId = this.monitor.current.find(s => s.innerTab === innerTab)?.tabId
+            ?? (innerTab as unknown as { session?: { glancetermTabId?: string } }).session?.glancetermTabId
+        if (tabId) { this.hooks.noteEsc(tabId, reason, at) }
     }
 }
 
@@ -171,7 +179,7 @@ export class EscInterruptService implements OnDestroy {
  * else (null, object) is ignored.
  */
 function toBytes (raw: unknown): Uint8Array | null {
-    if (raw instanceof Uint8Array) return raw
-    if (typeof raw === 'string') return Buffer.from(raw, 'utf8')
+    if (raw instanceof Uint8Array) { return raw }
+    if (typeof raw === 'string') { return Buffer.from(raw, 'utf8') }
     return null
 }

@@ -8,6 +8,7 @@ import { TabMonitor } from '../tab-monitor'
 import { UnreadService } from '../unread.service'
 import { applyGridCap, collectSeeds, findTabByPty, LocalInputWatcher, runningProcesses, toRemoteTabs, waitForPty } from './remote-tabs'
 import { DebugLogService } from '../debug-log.service'
+import { EscInterruptService } from '../esc-interrupt.service'
 
 export interface RemoteNetwork {
     key: string
@@ -82,6 +83,7 @@ export class RemoteBridgeService implements OnDestroy {
         private zone: NgZone,
         private terminal: TerminalService,
         private debugLog: DebugLogService,
+        private escInterrupt: EscInterruptService,
     ) {
         try {
             this.ipc = require('electron').ipcRenderer
@@ -93,6 +95,11 @@ export class RemoteBridgeService implements OnDestroy {
         // paired; with the feature off nothing here ever runs.
         this.ipc.on('remote:grid-cap', (_e: unknown, ptyId: string, cap: { cols: number, rows: number } | null) => {
             applyGridCap(this.innerTabs(), ptyId, cap)
+        })
+        // A browser sent a bare ESC to this PTY (its other input is never
+        // forwarded). Every window gets it; only the owner has the tab.
+        this.ipc.on('remote:esc', (_e: unknown, ptyId: string) => {
+            this.zone.run(() => this.escInterrupt.onRemoteEsc(ptyId))
         })
         // New / close tab from a browser. Main sends these only while remote
         // access runs and a logged-in device asked (validated + rate limited

@@ -63,6 +63,9 @@ export interface RemoteHostOptions {
     /** The grid the Mac's renderer must draw for a PTY (its actual size
      *  whenever that differs from the Mac's own size), or null. */
     onEffectiveSize?: (id: string, size: { cols: number, rows: number } | null) => void
+    /** A browser sent a bare ESC to this PTY — the sidebar can't see remote
+     *  input otherwise. Only the PTY id, never what was typed. */
+    onEscInput?: (id: string) => void
     /** Clock (tests). */
     now?: () => number
     /** New / close tab from the browser (renderer round-trip). Absent →
@@ -1246,6 +1249,9 @@ export class RemoteHost {
             case 'input':
                 if (c.pty && msg.pty === c.pty && typeof msg.data === 'string' && msg.data.length <= MAX_INPUT && this.opts.backend.exists(c.pty)) {
                     this.opts.backend.write(c.pty, Buffer.from(msg.data, 'utf8'))
+                    if (msg.data === '\x1b') {
+                        this.opts.onEscInput?.(c.pty)
+                    }
                 }
                 return
             default:
