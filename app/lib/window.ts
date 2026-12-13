@@ -12,6 +12,7 @@ import { compare as compareVersions } from 'compare-versions'
 import type { Application } from './app'
 import { parseArgs } from './cli'
 import { parseTabbyURL, isTabbyURL } from './urlHandler'
+import { updaterState } from './updaterState'
 
 let DwmEnableBlurBehindWindow: any = null
 if (process.platform === 'win32') {
@@ -548,10 +549,15 @@ export class Window {
         // Track whether an update is actually staged, so a stray
         // `updater:quit-and-install` (any window can send it) is a no-op rather
         // than registering a dangling native listener on each call.
-        let updateStaged = false
-        autoUpdater.on('update-downloaded', () => {
-            updateStaged = true
-            application.sendToActiveWindow('updater:update-downloaded')
+        // The staged version lives in updaterState so the app-menu "Check for
+        // Updates…" can tell "ready to install" apart from "still downloading".
+        autoUpdater.on('update-downloaded', info => {
+            updaterState.stagedVersion = info.version || 'unknown'
+            // A menu check that is waiting on this download shows its own
+            // "Restart now / Later" dialog; don't stack the renderer's on top.
+            if (!updaterState.menuWaiting) {
+                application.sendToActiveWindow('updater:update-downloaded')
+            }
         })
 
         // App-global actions — register on ipcMain once so ANY window can drive
@@ -562,7 +568,7 @@ export class Window {
         // renderer for logging (fail-open).
         ipcMain.on('updater:check-for-updates', () => void autoUpdater.checkForUpdates().catch(() => { /* surfaced via the 'error' event */ }))
         ipcMain.on('updater:quit-and-install', () => {
-            if (updateStaged) {
+            if (updaterState.stagedVersion !== null) {
                 autoUpdater.quitAndInstall()
             }
         })
