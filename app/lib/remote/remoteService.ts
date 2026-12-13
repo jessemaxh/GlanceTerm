@@ -521,6 +521,7 @@ export class RemoteService {
                 this.changed()
             },
             onEffectiveSize: (id, size) => this.deps.broadcast('remote:grid-cap', id, size),
+            onEscInput: id => this.deps.broadcast('remote:esc', id),
             // Renderers answer with `remote:seed` (their serialized screens).
             requestSeed: seedId => this.deps.broadcast('remote:request-seed', seedId),
             tabActions: this.tabActions(),

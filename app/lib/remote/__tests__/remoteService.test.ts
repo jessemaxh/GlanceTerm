@@ -409,6 +409,14 @@ describe('busy chain recovers from failures (review r2)', () => {
     })
 })
 
+describe('ESC from a browser', () => {
+    it('is broadcast to the windows as a PTY id', async () => {
+        const s = await start([LAN.key])
+        ;(s.hostForTests as any).opts.onEscInput('p1')
+        expect(events.filter(e => e[0] === 'remote:esc')).toEqual([['remote:esc', 'p1']])
+    })
+})
+
 describe('login lockout notifies the owner once (review r2)', () => {
     it('posts one Mac notification per lockout', async () => {
         svc = makeService()

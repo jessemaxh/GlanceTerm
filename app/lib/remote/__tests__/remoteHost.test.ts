@@ -320,6 +320,28 @@ describe('streaming', () => {
         c.ws.close()
     })
 
+    it('reports a lone ESC by PTY id, and no other input', async () => {
+        ctx.backend.live.add('p1')
+        ctx.host.trackPty('p1', 80, 24)
+        const escs: unknown[][] = []
+        ;(ctx.host as any).opts.onEscInput = (...args: unknown[]) => escs.push(args)
+        const token = await pair(ctx)
+        const c = await viewer(token)
+        c.send({ t: 'open', pty: 'p1', cols: 80, rows: 24 })
+        await c.nextOf('snapshot')
+        for (const data of ['\x1b[A', '\x1b\x1b', 'a\x1b', 'secret']) {
+            c.send({ t: 'input', pty: 'p1', data })
+        }
+        c.send({ t: 'input', pty: 'other', data: '\x1b' })
+        await tick()
+        expect(escs).toEqual([])
+        c.send({ t: 'input', pty: 'p1', data: '\x1b' })
+        await tick()
+        expect(escs).toEqual([['p1']])
+        expect(ctx.backend.writes[ctx.backend.writes.length - 1]).toEqual(['p1', '\x1b'])
+        c.ws.close()
+    })
+
     it('opening an unknown PTY answers exit', async () => {
         const token = await pair(ctx)
         const c = await viewer(token)
