@@ -1185,7 +1185,7 @@ describe('a new device must be allowed on the Mac', () => {
         return { asked }
     }
 
-    it('nothing is handed out until the owner clicks Allow; then the token is delivered once', async () => {
+    it('nothing is handed out until the owner clicks Allow; then one device is signed in', async () => {
         const { asked } = await asking()
         const r = await login(ctx)
         expect(r.status).toBe(202)
@@ -1203,7 +1203,7 @@ describe('a new device must be allowed on the Mac', () => {
         const ok = await wait()
         expect(ok.status).toBe(200)
         expect((await session(ctx, ok.body.token)).status).toBe(200)
-        expect((await wait()).status).toBe(403)
+        expect((await wait()).body.token).toBe(ok.body.token)
         expect(ctx.devices.list()).toHaveLength(1)
     })
 
@@ -1275,6 +1275,24 @@ describe('a new device must be allowed on the Mac', () => {
         // The old token is replaced, and worthless without the password.
         expect((await session(ctx, old)).status).toBe(401)
         expect((await login(ctx, { known: again.body.token, password: 'wrong wrong' })).status).toBe(401)
+    })
+
+    it('a password check overtaken by a password change or a stop leads nowhere', async () => {
+        for (const overtake of [() => ctx.host.revokeAll(), () => (ctx.host as any).approvals.cancelAll()]) {
+            const { asked } = await asking()
+            const { gate } = ctx
+            const original = gate.attempt.bind(gate)
+            gate.attempt = async (...args) => {
+                const r = await original(...args)
+                overtake()
+                return r
+            }
+            const r = await login(ctx)
+            expect(r.status).toBe(401)
+            expect(r.body).toEqual({ error: LOGIN_FAILED })
+            await tick()
+            expect(asked).toEqual([])
+        }
     })
 
     it('a revoked device has to be allowed again', async () => {

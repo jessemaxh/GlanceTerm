@@ -182,6 +182,8 @@ function bearerToken (req: http.IncomingMessage): string | null {
     return m ? m[1] : null
 }
 
+interface DeviceLogin { device: PublicDevice, token: string }
+
 export class RemoteHost {
     private listeners = new Map<string, Listener>()
     private wss: WebSocketServer | null = null
@@ -196,7 +198,7 @@ export class RemoteHost {
     private running = false
     private perIpSockets = new Map<string, number>()
     private tabGuard: TabCreationGuard
-    private approvals: LoginApprovals
+    private approvals: LoginApprovals<DeviceLogin>
     /** Actual size of every known PTY (mirrors are created from it). */
     private ptySizes = new Map<string, { cols: number, rows: number }>()
     /** True while mirrors run (a client is connected, or within the grace). */
@@ -1066,8 +1068,11 @@ export class RemoteHost {
                 this.json(res, 413, { error: 'Request too large' }, req)
                 return true
             }
+            const epoch = this.approvals.epoch
             const result = await this.opts.login.attempt(ip, body?.username, body?.password)
-            if (result === 'ok') {
+            // The password changed, or the host stopped, while this one was
+            // being checked: it no longer counts.
+            if (result === 'ok' && epoch === this.approvals.epoch) {
                 const name = typeof body?.name === 'string' && body.name.trim() ? body.name.trim() : 'Browser'
                 const userAgent = String(req.headers['user-agent'] ?? '')
                 // Allowed on the Mac before (its login merely expired): the
@@ -1106,9 +1111,9 @@ export class RemoteHost {
                 this.json(res, 200, { ok: true }, req)
                 return true
             }
-            const r = this.approvals.poll(body?.request)
+            const r = this.approvals.poll(body?.request, c => this.opts.devices.create(c.name, c.userAgent, normalizeIp(ip)))
             if (r.state === 'approved') {
-                this.loggedIn(res, req, this.opts.devices.create(r.candidate.name, r.candidate.userAgent, normalizeIp(ip)))
+                this.loggedIn(res, req, r.login)
                 return true
             }
             if (r.state === 'waiting') {
@@ -1121,7 +1126,7 @@ export class RemoteHost {
         return false
     }
 
-    private loggedIn (res: http.ServerResponse, req: http.IncomingMessage, login: { device: PublicDevice, token: string }): void {
+    private loggedIn (res: http.ServerResponse, req: http.IncomingMessage, login: DeviceLogin): void {
         const { device, token } = login
         this.lookUpPeerName(device.id, normalizeIp(this.ipOf(req)))
         this.opts.onChange?.()

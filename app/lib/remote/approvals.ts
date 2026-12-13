@@ -16,7 +16,8 @@ export const MAX_PER_IP = 5
 const PER_IP_WINDOW_MS = 10 * 60_000
 
 /** What the owner sees when a new device wants in. `name` and `userAgent`
- *  are claimed by the device; `ip` and `peerName` are observed by the Mac. */
+ *  are claimed by the device, and on a LAN so is `peerName` (mDNS: the host
+ *  answers for itself). Only `ip` and Tailscale names are established. */
 export interface ApprovalRequest {
     name: string
     userAgent: string
@@ -41,14 +42,16 @@ export interface LoginCandidate {
     tailscale: boolean
 }
 
-export type PollResult =
+export type PollResult<T> =
     | { state: 'waiting' | 'denied' | 'gone' }
-    | { state: 'approved', candidate: LoginCandidate }
+    | { state: 'approved', login: T }
 
-interface Entry {
+interface Entry<T> {
     secretHash: string
     candidate: LoginCandidate
     state: 'waiting' | 'approved' | 'denied'
+    /** What the browser got; kept in case that response was lost. */
+    login?: T
     expiresAt: number
     abort: AbortController
     timer: ReturnType<typeof setTimeout>
@@ -60,11 +63,14 @@ interface Entry {
  *
  * Fails closed: no prompt, a prompt that throws, a timeout, a closed window
  * or a stopped host all mean "not allowed". The browser polls with a random
- * secret; a device token is only created when an allowed request is collected
- * by the holder of that secret, once.
+ * secret; a device login (`T`) is only created when the holder of that secret
+ * collects an allowed request. Questions are asked one at a time, so a second
+ * window can't appear under the owner's pointer.
  */
-export class LoginApprovals {
-    private entries = new Set<Entry>()
+export class LoginApprovals<T> {
+    private entries = new Set<Entry<T>>()
+    private queue: Promise<void> = Promise.resolve()
+    private currentEpoch = 0
     private denied = new Map<string, number>()
     private asked = new Map<string, number[]>()
     private readonly now: Clock
@@ -76,6 +82,12 @@ export class LoginApprovals {
         private timeoutMs = APPROVAL_TIMEOUT_MS,
     ) {
         this.now = now ?? Date.now
+    }
+
+    /** Changes whenever everything pending was voided. A password check that
+     *  started in an older epoch must not lead to a login. */
+    get epoch (): number {
+        return this.currentEpoch
     }
 
     /** Null = refused without asking (recently denied, or too many). */
@@ -104,7 +116,7 @@ export class LoginApprovals {
         const secret = crypto.randomBytes(32).toString('base64url')
         const code = String(crypto.randomInt(0, 10_000)).padStart(4, '0')
         const expiresAt = now + this.timeoutMs
-        const entry: Entry = {
+        const entry: Entry<T> = {
             secretHash: hashToken(secret),
             candidate,
             state: 'waiting',
@@ -113,19 +125,20 @@ export class LoginApprovals {
             timer: setTimeout(() => this.remove(entry), this.timeoutMs),
         }
         this.entries.add(entry)
-        void this.ask(entry, code)
+        this.queue = this.queue.then(() => this.ask(entry, code))
         return { secret, code, expiresAt }
     }
 
-    /** `approved` is returned once: the entry is consumed. */
-    poll (secret: unknown): PollResult {
+    /** `issue` creates the login on the first collection; a repeat (the
+     *  response got lost, a duplicated tab) returns the same one. */
+    poll (secret: unknown, issue: (candidate: LoginCandidate) => T): PollResult<T> {
         const entry = this.find(secret)
         if (!entry) {
             return { state: 'gone' }
         }
         if (entry.state === 'approved') {
-            this.remove(entry)
-            return { state: 'approved', candidate: entry.candidate }
+            entry.login ??= issue(entry.candidate)
+            return { state: 'approved', login: entry.login }
         }
         if (entry.state === 'denied') {
             this.remove(entry)
@@ -145,12 +158,16 @@ export class LoginApprovals {
     /** Password changed / host stopped: nothing pending survives, not even a
      *  request that was already allowed but not collected. */
     cancelAll (): void {
+        this.currentEpoch++
         for (const e of [...this.entries]) {
             this.remove(e)
         }
     }
 
-    private async ask (entry: Entry, code: string): Promise<void> {
+    private async ask (entry: Entry<T>, code: string): Promise<void> {
+        if (entry.abort.signal.aborted) {
+            return
+        }
         let allowed = false
         try {
             const { candidate, abort } = entry
@@ -158,7 +175,15 @@ export class LoginApprovals {
             if (abort.signal.aborted) {
                 return
             }
-            allowed = await this.prompt({ ...candidate, peerName, code, expiresAt: entry.expiresAt }, abort.signal)
+            // Don't rely on the prompt to settle when aborted: the next
+            // question is waiting for this one.
+            const aborted = new Promise<boolean>(resolve => {
+                abort.signal.addEventListener('abort', () => resolve(false), { once: true })
+            })
+            allowed = await Promise.race([
+                this.prompt({ ...candidate, peerName, code, expiresAt: entry.expiresAt }, abort.signal),
+                aborted,
+            ])
         } catch {
             allowed = false
         }
@@ -176,12 +201,12 @@ export class LoginApprovals {
         entry.timer = setTimeout(() => this.remove(entry), COLLECT_TIMEOUT_MS)
     }
 
-    private find (secret: unknown): Entry | null {
+    private find (secret: unknown): Entry<T> | null {
         if (typeof secret !== 'string' || secret.length < 20 || secret.length > 200) {
             return null
         }
         const h = hashToken(secret)
-        let found: Entry | null = null
+        let found: Entry<T> | null = null
         for (const e of this.entries) {
             if (safeEqual(h, e.secretHash)) {
                 found = e
@@ -190,7 +215,7 @@ export class LoginApprovals {
         return found && found.expiresAt > this.now() ? found : null
     }
 
-    private remove (entry: Entry): void {
+    private remove (entry: Entry<T>): void {
         clearTimeout(entry.timer)
         this.entries.delete(entry)
         entry.abort.abort()

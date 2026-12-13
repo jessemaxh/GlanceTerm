@@ -1,6 +1,6 @@
 import { app, BrowserWindow } from 'electron'
 
-import { ALLOW_URL, approvalPage } from './approvalPage'
+import { ALLOW_DELAY_MS, ALLOW_URL, approvalPage } from './approvalPage'
 import { ApprovalPrompt } from './approvals'
 
 /**
@@ -10,8 +10,8 @@ import { ApprovalPrompt } from './approvals'
  * be taken down when the request expires.
  *
  * It floats above other apps but does not take the focus, so whatever is
- * being typed can't answer it. Only a click on Allow allows; closing the
- * window, or any other navigation, refuses.
+ * being typed can't answer it. Only a click on Allow allows, and only once
+ * the window has been up for a moment; closing it refuses.
  */
 export const promptInWindow: ApprovalPrompt = (request, signal) => new Promise<boolean>(resolve => {
     if (signal.aborted) {
@@ -29,6 +29,8 @@ export const promptInWindow: ApprovalPrompt = (request, signal) => new Promise<b
         maximizable: false,
         fullscreenable: false,
         alwaysOnTop: true,
+        // One click answers, though the window never took the focus.
+        acceptFirstMouse: true,
         skipTaskbar: false,
         autoHideMenuBar: true,
         backgroundColor: '#1C1F23',
@@ -42,6 +44,7 @@ export const promptInWindow: ApprovalPrompt = (request, signal) => new Promise<b
         },
     })
     let done = false
+    let shownAt = Infinity
     const finish = (allowed: boolean) => {
         if (done) {
             return
@@ -56,7 +59,16 @@ export const promptInWindow: ApprovalPrompt = (request, signal) => new Promise<b
     win.on('closed', () => finish(false))
     win.webContents.on('will-navigate', (event, url) => {
         event.preventDefault()
-        finish(url === ALLOW_URL)
+        if (url !== ALLOW_URL) {
+            finish(false)
+        } else if (performance.now() - shownAt >= ALLOW_DELAY_MS) {
+            finish(true)
+        }
+    })
+    win.webContents.on('before-input-event', (event, input) => {
+        if (['Tab', 'Enter', ' '].includes(input.key)) {
+            event.preventDefault()
+        }
     })
     win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
     win.webContents.on('render-process-gone', () => finish(false))
@@ -66,6 +78,7 @@ export const promptInWindow: ApprovalPrompt = (request, signal) => new Promise<b
             app.dock?.bounce('informational')
         }
         win.showInactive()
+        shownAt = performance.now()
     })
     win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(approvalPage(request))}`).catch(() => finish(false))
 })

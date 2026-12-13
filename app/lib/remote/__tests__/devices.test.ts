@@ -146,8 +146,23 @@ describe('DeviceStore expiry (30 days, absolute)', () => {
         expect(r.device).toMatchObject({ id: device.id, name: 'Air 2', lastIp: '10.0.0.2', expiresAt: c.now() + TOKEN_LIFETIME_MS })
         expect(s.verify(r.token)?.id).toBe(device.id)
         expect(s.verify(token)).toBeNull()
+        // The new token is in use: the old one is worthless now.
         expect(s.renew(token, 'Air', '', '10.0.0.1')).toBeNull()
         expect(s.renew(undefined, 'Air', '', '10.0.0.1')).toBeNull()
+    })
+
+    it('a renewal whose response was lost can be repeated with the same old token', () => {
+        const c = clock()
+        const s = new DeviceStore(path.join(dir, 'd.json'), c.now)
+        const { device, token } = s.create('Air', '', '10.0.0.1')
+        c.advance(TOKEN_LIFETIME_MS + 1000)
+        const lost = s.renew(token, 'Air', '', '10.0.0.1')!
+        expect(s.verify(token)).toBeNull()
+        const again = new DeviceStore(path.join(dir, 'd.json'), c.now).renew(token, 'Air', '', '10.0.0.1')!
+        expect(again.device.id).toBe(device.id)
+        expect(again.token).not.toBe(lost.token)
+        s.revoke(device.id)
+        expect(s.renew(token, 'Air', '', '10.0.0.1')).toBeNull()
     })
 
     it('records from before expiry existed get createdAt + 30 days', () => {

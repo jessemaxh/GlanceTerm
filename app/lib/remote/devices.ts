@@ -28,6 +28,10 @@ export interface DeviceRecord {
     userAgent: string
     /** sha256(token) hex. The token itself is never stored on the host. */
     tokenHash: string
+    /** The token `renew` replaced, until the new one is first used: if that
+     *  response got lost the browser still holds only this one. Good for
+     *  another renewal, never for access. */
+    previousTokenHash?: string
     createdAt: number
     lastSeenAt: number
     /** Absolute expiry: login + 30 days. Re-login required after. */
@@ -127,12 +131,13 @@ export class DeviceStore {
      * owner's approval. The caller has already checked the password.
      */
     renew (previousToken: unknown, name: string, userAgent: string, ip: string): { device: PublicDevice, token: string } | null {
-        const d = this.byToken(previousToken)
+        const d = this.byToken(previousToken, true)
         const now = this.now()
         if (!d || d.expiresAt + KNOWN_AFTER_EXPIRY_MS <= now) {
             return null
         }
         const token = crypto.randomBytes(32).toString('base64url')
+        d.previousTokenHash = hashToken(String(previousToken))
         d.tokenHash = hashToken(token)
         d.name = (name || 'Browser').slice(0, 80)
         d.userAgent = (userAgent || '').slice(0, 300)
@@ -170,14 +175,14 @@ export class DeviceStore {
 
     /** Constant-time per record; scans every record (no early exit on a hit
      *  position) so timing doesn't reveal which slot matched. */
-    private byToken (token: unknown): DeviceRecord | null {
+    private byToken (token: unknown, orPrevious = false): DeviceRecord | null {
         if (typeof token !== 'string' || token.length < 20 || token.length > 200) {
             return null
         }
         const h = hashToken(token)
         let found: DeviceRecord | null = null
         for (const d of this.devices) {
-            if (safeEqual(h, d.tokenHash)) {
+            if (safeEqual(h, d.tokenHash) || orPrevious && safeEqual(h, d.previousTokenHash ?? '')) {
                 found = d
             }
         }
@@ -187,7 +192,14 @@ export class DeviceStore {
     /** Expired tokens never verify. */
     verify (token: unknown): PublicDevice | null {
         const found = this.byToken(token)
-        return found && found.expiresAt > this.now() ? toPublic(found) : null
+        if (!found || found.expiresAt <= this.now()) {
+            return null
+        }
+        if (found.previousTokenHash) {
+            delete found.previousTokenHash
+            this.save()
+        }
+        return toPublic(found)
     }
 
     /**

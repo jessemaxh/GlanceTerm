@@ -141,6 +141,8 @@ function describeBindError (address: string, port: number, e: any): string {
 export class RemoteService {
     private config: RemoteConfig = sanitizeConfig({})
     private host: RemoteHost | null = null
+    /** Already listening, not yet `host` (see start). */
+    private startingHost: RemoteHost | null = null
     private state: RemoteState = 'off'
     private message = ''
     private candidates: NetworkCandidate[] = []
@@ -248,8 +250,9 @@ export class RemoteService {
         let warning: string | null = null
         // A new password signs out every device and lifts any lockout.
         try {
-            if (this.host) {
-                this.host.revokeAll()
+            const host = this.host ?? this.startingHost
+            if (host) {
+                host.revokeAll()
             } else {
                 this.deps.devices().revokeAll()
             }
@@ -544,7 +547,10 @@ export class RemoteService {
             tabActions: this.tabActions(),
         })
         this.setState('starting', '')
-        const failed = await host.start()
+        this.startingHost = host
+        const failed = await host.start().finally(() => {
+            this.startingHost = null
+        })
         if (gen !== this.generation) {
             await host.stop()
             return

@@ -80,8 +80,18 @@
         return String(n)
     }
 
-    function forgetToken (message) {
-        if (token) {
+    /** `signedOut`: on purpose, so leave nothing behind on this computer. */
+    function forgetToken (message, signedOut) {
+        const stored = localStorage.getItem(TOKEN_KEY)
+        if (!signedOut && stored && stored !== token) {
+            // Another tab logged in meanwhile; only this tab's copy is old.
+            token = stored
+            startMain()
+            return
+        }
+        if (signedOut) {
+            localStorage.removeItem(KNOWN_KEY)
+        } else if (token) {
             localStorage.setItem(KNOWN_KEY, token)
         }
         token = null
@@ -103,7 +113,7 @@
         $('login-submit').disabled = true
         try {
             token = null
-            const { status, data } = await api('POST', '/api/login', { username, password, name, known: localStorage.getItem(KNOWN_KEY) || undefined })
+            const { status, data } = await api('POST', '/api/login', { username, password, name, known: localStorage.getItem(KNOWN_KEY) || localStorage.getItem(TOKEN_KEY) || undefined })
             if (status === 200 && data.token) {
                 localStorage.setItem(NAME_KEY, name)
                 loggedIn(data.token)
@@ -1163,6 +1173,19 @@
     })
 
     // ─── devices modal ──────────────────────────────────────────────────
+    async function removeDevice (id) {
+        let status = 0
+        try {
+            status = (await api('DELETE', `/api/devices/${id}`)).status
+        } catch (_) { /* unreachable */ }
+        // 401 / 404: already gone.
+        const ok = status === 200 || status === 401 || status === 404
+        if (!ok) {
+            alert('That did not work: the device is still signed in. Try again, or revoke it on the Mac.')
+        }
+        return ok
+    }
+
     async function showDevices () {
         const { status, data } = await api('GET', '/api/devices')
         if (status === 401) {
@@ -1189,10 +1212,12 @@
                 if (!confirm(`Revoke "${d.name}"? To come back it has to log in and be allowed on the Mac again.`)) {
                     return
                 }
-                await api('DELETE', `/api/devices/${d.id}`)
+                if (!await removeDevice(d.id)) {
+                    return
+                }
                 if (d.id === data.self) {
                     $('devices').classList.add('hidden')
-                    forgetToken('This device was revoked.')
+                    forgetToken('This device was revoked.', true)
                 } else {
                     showDevices()
                 }
@@ -1204,9 +1229,11 @@
             if (!confirm('Sign out and forget this device? To come back it has to be allowed on the Mac again.')) {
                 return
             }
-            await api('DELETE', `/api/devices/${data.self}`)
+            if (!await removeDevice(data.self)) {
+                return
+            }
             $('devices').classList.add('hidden')
-            forgetToken('')
+            forgetToken('', true)
         }
         $('devices').classList.remove('hidden')
     }
