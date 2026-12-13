@@ -14,6 +14,7 @@ import { pluginManager } from './pluginManager'
 import { PTYManager } from './pty'
 import { RemoteController } from './remote/controller'
 import { SpinWatchdog } from './spinWatchdog'
+import { updaterState, waitUntilStaged } from './updaterState'
 
 /* eslint-disable block-scoped-var */
 
@@ -31,6 +32,7 @@ export class Application {
     private cachedPlasmaVersion?: [number, number] | null
     private globalHotkey$ = new Subject<void>()
     private quitRequested = false
+    private updateMenuCheckRunning = false
     userPluginsPath: string
 
     // eslint-disable-next-line @typescript-eslint/explicit-module-boundary-types
@@ -330,36 +332,77 @@ export class Application {
     /**
      * Manual "Check for Updates…" from the macOS app menu. `autoUpdater` is the
      * process-global electron-updater singleton wired in window.ts (autoDownload
-     * + autoInstallOnAppQuit). checkForUpdates() resolves after the version check
-     * — BEFORE the download finishes — and, when a newer version is available,
-     * hands back a `downloadPromise`; that's our "available" signal. The download
-     * then proceeds in the background and installs on the next quit, so we just
-     * tell the user the outcome (a manual check must give feedback, unlike the
-     * silent launch-time auto-check). Wrapped in try/catch: a dev/unpackaged
-     * build or an unreachable feed surfaces as a plain error dialog, never an
-     * unhandled rejection.
+     * + autoInstallOnAppQuit). checkForUpdates() resolves after the version
+     * check, BEFORE the download is staged, so the dialog must not stop there:
+     *
+     *   - already staged (updaterState.stagedVersion) → "ready" dialog with
+     *     Restart now / Later, right away;
+     *   - still downloading → say so (non-blocking), wait for Squirrel to stage
+     *     it, then show the same "ready" dialog;
+     *   - no newer version → "up to date".
+     *
+     * A manual check always gets an answer (unlike the silent background
+     * check). Errors, including a dev/unpackaged build or an unreachable feed,
+     * surface as a plain error dialog, never an unhandled rejection.
      */
     private async checkForUpdatesFromMenu (): Promise<void> {
+        if (this.updateMenuCheckRunning) {
+            return
+        }
+        this.updateMenuCheckRunning = true
         try {
             const result = await autoUpdater.checkForUpdates()
-            const available = !!result?.downloadPromise
-            await dialog.showMessageBox({
+            const version = result?.updateInfo.version
+            if (!result?.downloadPromise || !version) {
+                await dialog.showMessageBox({
+                    type: 'info',
+                    message: 'GlanceTerm is up to date',
+                    detail: `You're on the latest version (${app.getVersion()}).`,
+                    buttons: ['OK'],
+                    defaultId: 0,
+                })
+                return
+            }
+            // The download promise rejects through the 'error' path too;
+            // swallow it here so it can't become an unhandled rejection.
+            result.downloadPromise.catch(() => null)
+            if (updaterState.stagedVersion !== version) {
+                updaterState.menuWaiting = true
+                try {
+                    void dialog.showMessageBox({
+                        type: 'info',
+                        message: `Downloading GlanceTerm ${version}…`,
+                        detail: 'You can keep working. GlanceTerm will ask you to restart once the update is ready.',
+                        buttons: ['OK'],
+                        defaultId: 0,
+                    })
+                    await waitUntilStaged(version, 15 * 60_000)
+                } finally {
+                    updaterState.menuWaiting = false
+                }
+            }
+            const r = await dialog.showMessageBox({
                 type: 'info',
-                message: available ? 'A new version is available' : 'GlanceTerm is up to date',
-                detail: available
-                    ? `Version ${result?.updateInfo.version} is downloading in the background and will install the next time you quit and reopen GlanceTerm.`
-                    : `You're on the latest version (${app.getVersion()}).`,
-                buttons: ['OK'],
+                message: `GlanceTerm ${version} is ready to install`,
+                detail: 'Restart now to update. If you choose Later, it installs automatically the next time you quit GlanceTerm.',
+                buttons: ['Restart now', 'Later'],
                 defaultId: 0,
+                cancelId: 1,
             })
+            if (r.response === 0) {
+                this.quitRequested = true
+                autoUpdater.quitAndInstall()
+            }
         } catch (err) {
             await dialog.showMessageBox({
                 type: 'error',
-                message: 'Could not check for updates',
+                message: 'Could not update GlanceTerm',
                 detail: err instanceof Error ? err.message : String(err),
                 buttons: ['OK'],
                 defaultId: 0,
             })
+        } finally {
+            this.updateMenuCheckRunning = false
         }
     }
 
