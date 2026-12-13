@@ -9,6 +9,7 @@ import { WebSocket } from 'ws'
 
 import { RemoteHost, RemoteHostOptions, PtyBackend, LOGIN_FAILED, MAX_PER_IP, requestPath } from '../remoteHost'
 import * as net from 'net'
+import { ApprovalRequest } from '../approvals'
 import { DeviceStore, FailureLimiter } from '../devices'
 import { CredentialStore, LoginGate, LoginGateOptions } from '../credentials'
 import { RemoteTab } from '../protocol'
@@ -64,6 +65,8 @@ async function makeHost (limiter?: FailureLimiter, gateOpts?: LoginGateOptions, 
         backend,
         devices,
         login: gate,
+        approve: () => Promise.resolve(true),
+        peerName: () => Promise.resolve(null),
         limiter,
         assets: { '/index.html': { type: 'text/html', body: '<h1>hi</h1>' } },
         addresses: [{ address: '127.0.0.1', kind: 'loopback' }],
@@ -104,8 +107,22 @@ function request (method: string, url: string, opts: { headers?: Record<string, 
 
 async function pair (c: Ctx, name = 'Air'): Promise<string> {
     const res = await request('POST', `${c.base}/api/login`, { body: { username: USER, password: PASSWORD, name }, headers: { Origin: c.origin } })
-    expect(res.status).toBe(200)
-    return res.body.token
+    expect(res.status).toBe(202)
+    const done = await collect(c, res.body.request)
+    expect(done.status).toBe(200)
+    return done.body.token
+}
+
+/** Poll like the browser until the request is decided. */
+async function collect (c: Ctx, secret: string): Promise<{ status: number, body: any }> {
+    for (let i = 0; i < 100; i++) {
+        const r = await request('POST', `${c.base}/api/login/wait`, { body: { request: secret } })
+        if (r.status !== 202) {
+            return r
+        }
+        await new Promise(x => setTimeout(x, 5))
+    }
+    throw new Error('still waiting')
 }
 
 /** Connect a WS client that queues every message for `next()`. */
@@ -205,7 +222,10 @@ describe('HTTP auth', () => {
             expect(r.status).toBe(401)
             expect(r.body).toEqual({ error: LOGIN_FAILED })
         }
-        const ok = await login(USER, PASSWORD)
+        const asked = await login(USER, PASSWORD)
+        expect(asked.status).toBe(202)
+        expect(asked.body.token).toBeUndefined()
+        const ok = await collect(ctx, asked.body.request)
         expect(ok.status).toBe(200)
         expect(ok.body.token).toMatch(/^[A-Za-z0-9_-]{40,}$/)
         expect(ok.body.device.expiresAt - ok.body.device.createdAt).toBe(30 * 24 * 3600_000)
@@ -675,6 +695,8 @@ describe('tailnet certificate', () => {
         await ctx.host.stop()
         const devices = new DeviceStore(path.join(tlsDir, 'devices.json'))
         const host = new RemoteHost({
+            approve: () => Promise.resolve(true),
+            peerName: () => Promise.resolve(null),
             backend: new FakeBackend(), devices, login: await makeGate(tlsDir), assets: { '/index.html': { type: 'text/html', body: 'ok' } },
             // 127.0.0.1 plays the Tailscale address, ::1 a LAN address.
             addresses: [{ address: '127.0.0.1', kind: 'tailscale' }, { address: '::1', kind: 'lan' }],
@@ -845,7 +867,7 @@ describe('login brute force: uniform answers, backoff, lockout', () => {
         c.ws.close()
         // The owner lifts it on the Mac.
         ctx.gate.unlock()
-        expect((await login(PASSWORD)).status).toBe(200)
+        expect((await login(PASSWORD)).status).toBe(202)
     })
 
     it('a hostile page (cross-site) cannot add login failures', async () => {
@@ -858,7 +880,7 @@ describe('login brute force: uniform answers, backoff, lockout', () => {
             expect(r2.status).toBe(403)
         }
         expect(ctx.gate.globalLockedUntil()).toBeNull()
-        expect((await request('POST', `${ctx.base}/api/login`, { body: { username: USER, password: PASSWORD } })).status).toBe(200)
+        expect((await request('POST', `${ctx.base}/api/login`, { body: { username: USER, password: PASSWORD } })).status).toBe(202)
     })
 })
 
@@ -872,6 +894,8 @@ describe('M3: effective size is reported for the Mac renderer', () => {
         const devices = new DeviceStore(path.join(dir, 'd.json'))
         const gate = await makeGate(dir)
         const host = new RemoteHost({
+            approve: () => Promise.resolve(true),
+            peerName: () => Promise.resolve(null),
             backend, devices, login: gate, assets: {}, addresses: [{ address: '127.0.0.1', kind: 'loopback' }], port: 0,
             onEffectiveSize: (id, size) => caps.push([id, size]),
             seedTimeoutMs: 20,
@@ -921,6 +945,8 @@ describe('plain-HTTP setup listener', () => {
             setupPort = await freePort()
         }
         const host = new RemoteHost({
+            approve: () => Promise.resolve(true),
+            peerName: () => Promise.resolve(null),
             backend: new FakeBackend(),
             devices: new DeviceStore(path.join(dir, 'd.json')),
             login: await makeGate(dir),
@@ -964,6 +990,8 @@ describe('peer filter and connection caps (review r2)', () => {
     async function hostWith (peers: string[] | undefined, setupPort?: number): Promise<{ host: RemoteHost, dir: string }> {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gt-remote-peer-'))
         const host = new RemoteHost({
+            approve: () => Promise.resolve(true),
+            peerName: () => Promise.resolve(null),
             backend: new FakeBackend(),
             devices: new DeviceStore(path.join(dir, 'd.json')),
             login: await makeGate(dir),
@@ -1044,6 +1072,8 @@ describe('setup listener obeys the peer filter too', () => {
         const setupPort = (srv.address() as net.AddressInfo).port
         await new Promise(r => srv.close(r))
         const host = new RemoteHost({
+            approve: () => Promise.resolve(true),
+            peerName: () => Promise.resolve(null),
             backend: new FakeBackend(), devices: new DeviceStore(path.join(dir, 'd.json')), login: await makeGate(dir),
             assets: { '/setup.html': { type: 'text/html', body: 'SETUP' } },
             addresses: [{ address: '127.0.0.1', kind: 'lan', peers: ['10.0.0.0/8'] }],
@@ -1081,6 +1111,8 @@ describe('new / close tab over the WebSocket', () => {
         const devices = new DeviceStore(path.join(dir, 'd.json'))
         const gate = await makeGate(dir)
         const host = new RemoteHost({
+            approve: () => Promise.resolve(true),
+            peerName: () => Promise.resolve(null),
             backend, devices, login: gate, assets: {}, addresses: [{ address: '127.0.0.1', kind: 'loopback' }], port: 0,
             tabActions, tabGuard: guard,
         })
@@ -1156,5 +1188,145 @@ describe('new / close tab over the WebSocket', () => {
         c.send({ t: 'new-tab', reqId: 1 })
         expect((await c.nextOf('new-tab-result')).ok).toBe(false)
         c.ws.close()
+    })
+})
+
+describe('a new device must be allowed on the Mac', () => {
+    const login = (c: Ctx, extra: Record<string, unknown> = {}) => request('POST', `${c.base}/api/login`, { body: { username: USER, password: PASSWORD, name: 'Air', ...extra } })
+    const session = (c: Ctx, token: string) => request('GET', `${c.base}/api/session`, { headers: { Authorization: `Bearer ${token}` } })
+    const tick = () => new Promise(r => setTimeout(r, 10))
+
+    /** A host whose owner answers through `answer`. */
+    async function asking (): Promise<{ asked: { req: ApprovalRequest, signal: AbortSignal, answer: (ok: boolean) => void }[] }> {
+        await ctx.host.stop()
+        const asked: { req: ApprovalRequest, signal: AbortSignal, answer: (ok: boolean) => void }[] = []
+        ctx = await makeHost(undefined, undefined, {
+            approve: (req, signal) => new Promise(answer => asked.push({ req, signal, answer })),
+            peerName: () => Promise.resolve('someones-laptop'),
+        })
+        return { asked }
+    }
+
+    it('nothing is handed out until the owner clicks Allow; then one device is signed in', async () => {
+        const { asked } = await asking()
+        const r = await login(ctx)
+        expect(r.status).toBe(202)
+        expect(r.body.token).toBeUndefined()
+        await tick()
+        expect(asked).toHaveLength(1)
+        expect(asked[0].req).toMatchObject({ name: 'Air', ip: '127.0.0.1', peerName: 'someones-laptop', code: r.body.code })
+        const wait = () => request('POST', `${ctx.base}/api/login/wait`, { body: { request: r.body.request } })
+        expect((await wait()).status).toBe(202)
+        expect(ctx.devices.list()).toEqual([])
+        // The waiting secret is not a login.
+        expect((await session(ctx, r.body.request)).status).toBe(401)
+        asked[0].answer(true)
+        await tick()
+        const ok = await wait()
+        expect(ok.status).toBe(200)
+        expect((await session(ctx, ok.body.token)).status).toBe(200)
+        expect((await wait()).body.token).toBe(ok.body.token)
+        expect(ctx.devices.list()).toHaveLength(1)
+    })
+
+    it('a wrong password never reaches the owner', async () => {
+        const { asked } = await asking()
+        expect((await login(ctx, { password: 'wrong wrong' })).status).toBe(401)
+        await tick()
+        expect(asked).toEqual([])
+    })
+
+    it('"Don\'t allow" refuses, and that address cannot ask again right away', async () => {
+        const { asked } = await asking()
+        const r = await login(ctx)
+        await tick()
+        asked[0].answer(false)
+        await tick()
+        expect((await collect(ctx, r.body.request)).status).toBe(403)
+        expect((await login(ctx)).status).toBe(403)
+        await tick()
+        expect(asked).toHaveLength(1)
+        expect(ctx.devices.list()).toEqual([])
+    })
+
+    it('a guessed or missing request secret gets nothing', async () => {
+        const { asked } = await asking()
+        await login(ctx)
+        await tick()
+        asked[0].answer(true)
+        await tick()
+        for (const secret of [undefined, '', 'x'.repeat(43), 5, null]) {
+            expect((await request('POST', `${ctx.base}/api/login/wait`, { body: { request: secret } })).status).toBe(403)
+        }
+        expect(ctx.devices.list()).toEqual([])
+    })
+
+    it('cancelling in the browser takes the question off the screen, and a late Allow is void', async () => {
+        const { asked } = await asking()
+        const r = await login(ctx)
+        await tick()
+        await request('POST', `${ctx.base}/api/login/cancel`, { body: { request: r.body.request } })
+        expect(asked[0].signal.aborted).toBe(true)
+        asked[0].answer(true)
+        await tick()
+        expect((await collect(ctx, r.body.request)).status).toBe(403)
+    })
+
+    it('a password change voids waiting requests, even allowed ones not picked up yet', async () => {
+        const { asked } = await asking()
+        const r = await login(ctx)
+        await tick()
+        asked[0].answer(true)
+        await tick()
+        ctx.host.revokeAll()
+        expect((await collect(ctx, r.body.request)).status).toBe(403)
+        expect(ctx.devices.list()).toEqual([])
+    })
+
+    it('a device allowed before logs in with its old token and the password, without a new question', async () => {
+        const { asked } = await asking()
+        const r = await login(ctx)
+        await tick()
+        asked[0].answer(true)
+        await tick()
+        const old = (await collect(ctx, r.body.request)).body.token
+        const again = await login(ctx, { known: old })
+        expect(again.status).toBe(200)
+        expect(asked).toHaveLength(1)
+        expect(ctx.devices.list()).toHaveLength(1)
+        // The old token is replaced, and worthless without the password.
+        expect((await session(ctx, old)).status).toBe(401)
+        expect((await login(ctx, { known: again.body.token, password: 'wrong wrong' })).status).toBe(401)
+    })
+
+    it('a password check overtaken by a password change or a stop leads nowhere', async () => {
+        for (const overtake of [() => ctx.host.revokeAll(), () => (ctx.host as any).approvals.cancelAll()]) {
+            const { asked } = await asking()
+            const { gate } = ctx
+            const original = gate.attempt.bind(gate)
+            gate.attempt = async (...args) => {
+                const r = await original(...args)
+                overtake()
+                return r
+            }
+            const r = await login(ctx)
+            expect(r.status).toBe(401)
+            expect(r.body).toEqual({ error: LOGIN_FAILED })
+            await tick()
+            expect(asked).toEqual([])
+        }
+    })
+
+    it('a revoked device has to be allowed again', async () => {
+        const { asked } = await asking()
+        const r = await login(ctx)
+        await tick()
+        asked[0].answer(true)
+        await tick()
+        const ok = await collect(ctx, r.body.request)
+        ctx.host.revokeDevice(ok.body.device.id)
+        expect((await login(ctx, { known: ok.body.token })).status).toBe(202)
+        await tick()
+        expect(asked).toHaveLength(2)
     })
 })

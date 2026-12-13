@@ -18,7 +18,7 @@
   <form id="login-form" class="card" autocomplete="on">
     <h1>GlanceTerm</h1>
     <p class="muted">Log in with the username and password set on the Mac in the AI sidebar's gear menu →
-      <b>Remote Access</b>. This device then stays signed in for 30 days.</p>
+      <b>Remote Access</b>. A new device must also be allowed on the Mac itself. It then stays signed in for 30 days.</p>
     <div id="transport-note" class="note hidden"></div>
     <label>Username
       <input id="login-user" autocomplete="username" maxlength="64" required autofocus>
@@ -32,6 +32,15 @@
     <button type="submit" id="login-submit">Log in</button>
     <p id="login-error" class="error"></p>
   </form>
+  <div id="approval" class="card hidden" aria-live="polite">
+    <h1>Allow this device on the Mac</h1>
+    <p class="muted">This is a new device. A window just opened on the Mac: check that it shows this code, then
+      click <b>Allow</b>.</p>
+    <div id="approval-code" class="approval-code"></div>
+    <p class="muted">Waiting… The request ends after 5 minutes.</p>
+    <p id="approval-note" class="error"></p>
+    <button type="button" id="approval-cancel">Cancel</button>
+  </div>
   <div class="card ca-help">
     <h2>Seeing a certificate warning?</h2>
     <p class="muted">This Mac secures the connection with its own certificate authority. Install it once on

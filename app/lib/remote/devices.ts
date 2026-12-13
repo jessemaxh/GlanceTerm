@@ -28,6 +28,10 @@ export interface DeviceRecord {
     userAgent: string
     /** sha256(token) hex. The token itself is never stored on the host. */
     tokenHash: string
+    /** The token `renew` replaced, until the new one is first used: if that
+     *  response got lost the browser still holds only this one. Good for
+     *  another renewal, never for access. */
+    previousTokenHash?: string
     createdAt: number
     lastSeenAt: number
     /** Absolute expiry: login + 30 days. Re-login required after. */
@@ -51,6 +55,11 @@ export interface PublicDevice {
 
 /** Device tokens expire this long after login (absolute, not sliding). */
 export const TOKEN_LIFETIME_MS = 30 * 24 * 3600_000
+
+/** An expired device stays on file this much longer. It can't connect, but
+ *  it was allowed on the Mac once: logging in again takes the password, not
+ *  another approval (the owner may be away from the Mac by then). */
+export const KNOWN_AFTER_EXPIRY_MS = 90 * 24 * 3600_000
 
 function toPublic (d: DeviceRecord): PublicDevice {
     return {
@@ -115,12 +124,42 @@ export class DeviceStore {
         return { device: toPublic(record), token }
     }
 
-    /** Drop expired devices (persisted). Returns the ids removed. */
+    /**
+     * New token and 30 more days for a device that still holds its previous
+     * token (valid or expired). Null for anything not on file — never seen,
+     * revoked, signed out, or wiped by a password change: those need the
+     * owner's approval. The caller has already checked the password.
+     */
+    renew (previousToken: unknown, name: string, userAgent: string, ip: string): { device: PublicDevice, token: string } | null {
+        const d = this.byToken(previousToken, true)
+        const now = this.now()
+        if (!d || d.expiresAt + KNOWN_AFTER_EXPIRY_MS <= now) {
+            return null
+        }
+        const token = crypto.randomBytes(32).toString('base64url')
+        d.previousTokenHash = hashToken(String(previousToken))
+        d.tokenHash = hashToken(token)
+        d.name = (name || 'Browser').slice(0, 80)
+        d.userAgent = (userAgent || '').slice(0, 300)
+        d.createdAt = now
+        d.lastSeenAt = now
+        d.expiresAt = now + TOKEN_LIFETIME_MS
+        if (d.lastIp !== ip) {
+            d.lastIp = ip.slice(0, 64)
+            d.peerName = null
+        }
+        this.save()
+        return { device: toPublic(d), token }
+    }
+
+    /** Drop devices that expired too long ago to be renewed (persisted).
+     *  Returns the ids removed. */
     pruneExpired (): string[] {
         const now = this.now()
-        const gone = this.devices.filter(d => d.expiresAt <= now).map(d => d.id)
+        const stale = (d: DeviceRecord) => d.expiresAt + KNOWN_AFTER_EXPIRY_MS <= now
+        const gone = this.devices.filter(stale).map(d => d.id)
         if (gone.length) {
-            this.devices = this.devices.filter(d => d.expiresAt > now)
+            this.devices = this.devices.filter(d => !stale(d))
             this.save()
         }
         return gone
@@ -135,20 +174,32 @@ export class DeviceStore {
     }
 
     /** Constant-time per record; scans every record (no early exit on a hit
-     *  position) so timing doesn't reveal which slot matched. Expired tokens
-     *  never verify. */
-    verify (token: unknown): PublicDevice | null {
+     *  position) so timing doesn't reveal which slot matched. */
+    private byToken (token: unknown, orPrevious = false): DeviceRecord | null {
         if (typeof token !== 'string' || token.length < 20 || token.length > 200) {
             return null
         }
         const h = hashToken(token)
         let found: DeviceRecord | null = null
         for (const d of this.devices) {
-            if (safeEqual(h, d.tokenHash)) {
+            if (safeEqual(h, d.tokenHash) || orPrevious && safeEqual(h, d.previousTokenHash ?? '')) {
                 found = d
             }
         }
-        return found && found.expiresAt > this.now() ? toPublic(found) : null
+        return found
+    }
+
+    /** Expired tokens never verify. */
+    verify (token: unknown): PublicDevice | null {
+        const found = this.byToken(token)
+        if (!found || found.expiresAt <= this.now()) {
+            return null
+        }
+        if (found.previousTokenHash) {
+            delete found.previousTokenHash
+            this.save()
+        }
+        return toPublic(found)
     }
 
     /**

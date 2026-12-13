@@ -2,6 +2,7 @@ import * as os from 'os'
 import * as path from 'path'
 
 import { ConnectedClient, ListenAddress, ListenerTls, RemoteHost, WebAsset } from './remoteHost'
+import { ApprovalPrompt, ApprovalRequest } from './approvals'
 import { DeviceStore, FailureLimiter, PublicDevice } from './devices'
 import { CredentialStore, LoginGate, LoginGateOptions } from './credentials'
 import {
@@ -86,6 +87,9 @@ export interface RemoteServiceDeps {
     peersFor?: (a: ServableAddress) => string[] | undefined
     /** Show a system notification on the Mac (login lockout). */
     notify?: (title: string, body: string) => void
+    /** Ask the owner, on this Mac's screen, to allow a new device. Absent →
+     *  new devices are refused. */
+    approveDevice?: ApprovalPrompt
     /** Send to one renderer window: a specific one (webContents id), or
      *  null = the most recently focused (else the first). False if none. */
     sendToWindow?: (windowId: number | null, event: string, ...args: any[]) => boolean
@@ -119,6 +123,9 @@ function describeBindError (address: string, port: number, e: any): string {
  *
  *   - Account: one username + scrypt-hashed password. The feature does not
  *     start until it is set; changing it revokes every device.
+ *   - New devices: the password alone is not enough, the owner must also
+ *     allow the device on this Mac (approvals.ts). Once allowed it stays
+ *     known until revoked, signed out, or the password changes.
  *   - Networks: only owner-approved networks get a listener; new networks
  *     are listed but not served until approved. Re-checked every 30 s.
  *   - TLS: every listener is HTTPS. A name-constrained local CA (created on
@@ -134,6 +141,8 @@ function describeBindError (address: string, port: number, e: any): string {
 export class RemoteService {
     private config: RemoteConfig = sanitizeConfig({})
     private host: RemoteHost | null = null
+    /** Already listening, not yet `host` (see start). */
+    private startingHost: RemoteHost | null = null
     private state: RemoteState = 'off'
     private message = ''
     private candidates: NetworkCandidate[] = []
@@ -180,6 +189,16 @@ export class RemoteService {
                 `Too many wrong passwords. Remote logins are paused until ${time}. Signed-in devices keep working; you can allow logins again in Remote Access settings.`)
         } catch { /* notification only */ }
         this.changed()
+    }
+
+    private approveDevice (request: ApprovalRequest, signal: AbortSignal): Promise<boolean> {
+        if (!this.deps.approveDevice) {
+            return Promise.resolve(false)
+        }
+        try {
+            this.deps.notify?.('GlanceTerm: a new device wants to connect', 'Allow or refuse it in the window that just opened on this Mac.')
+        } catch { /* notification only */ }
+        return this.deps.approveDevice(request, signal)
     }
 
     private loadCa (regenerate: boolean): LocalCaFiles {
@@ -231,8 +250,9 @@ export class RemoteService {
         let warning: string | null = null
         // A new password signs out every device and lifts any lockout.
         try {
-            if (this.host) {
-                this.host.revokeAll()
+            const host = this.host ?? this.startingHost
+            if (host) {
+                host.revokeAll()
             } else {
                 this.deps.devices().revokeAll()
             }
@@ -507,6 +527,7 @@ export class RemoteService {
             },
             devices: this.deps.devices(),
             login: this.loginGate(),
+            approve: (request, signal) => this.approveDevice(request, signal),
             limiter: this.limiter,
             assets: this.deps.assets(),
             addresses: this.toListen(this.served),
@@ -527,7 +548,10 @@ export class RemoteService {
             tabActions: this.tabActions(),
         })
         this.setState('starting', '')
-        const failed = await host.start()
+        this.startingHost = host
+        const failed = await host.start().finally(() => {
+            this.startingHost = null
+        })
         if (gen !== this.generation) {
             await host.stop()
             return

@@ -3,7 +3,7 @@ import * as os from 'os'
 import * as path from 'path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
-import { DeviceStore, FailureLimiter, TOKEN_LIFETIME_MS, hashToken, safeEqual } from '../devices'
+import { KNOWN_AFTER_EXPIRY_MS, DeviceStore, FailureLimiter, TOKEN_LIFETIME_MS, hashToken, safeEqual } from '../devices'
 
 function clock (start = 1_000_000) {
     let t = start
@@ -127,10 +127,42 @@ describe('DeviceStore expiry (30 days, absolute)', () => {
         expect(s.verify(token)).toBeNull()
         expect(s.get(device.id)).toBeNull()
         expect(s.active()).toEqual([])
-        // Still listed (as expired) until pruned.
+        // Still listed (as expired): it may renew with its password…
+        expect(s.pruneExpired()).toEqual([])
         expect(s.list().map(d => d.id)).toEqual([device.id])
+        // …until it has been expired for too long.
+        c.advance(KNOWN_AFTER_EXPIRY_MS)
+        expect(s.renew(token, 'Air', '', '10.0.0.1')).toBeNull()
         expect(s.pruneExpired()).toEqual([device.id])
         expect(new DeviceStore(path.join(dir, 'd.json'), c.now).list()).toEqual([])
+    })
+
+    it('an expired device renews with its old token: same device, new token, 30 more days', () => {
+        const c = clock()
+        const s = new DeviceStore(path.join(dir, 'd.json'), c.now)
+        const { device, token } = s.create('Air', '', '10.0.0.1')
+        c.advance(TOKEN_LIFETIME_MS + 1000)
+        const r = s.renew(token, 'Air 2', 'UA', '10.0.0.2')!
+        expect(r.device).toMatchObject({ id: device.id, name: 'Air 2', lastIp: '10.0.0.2', expiresAt: c.now() + TOKEN_LIFETIME_MS })
+        expect(s.verify(r.token)?.id).toBe(device.id)
+        expect(s.verify(token)).toBeNull()
+        // The new token is in use: the old one is worthless now.
+        expect(s.renew(token, 'Air', '', '10.0.0.1')).toBeNull()
+        expect(s.renew(undefined, 'Air', '', '10.0.0.1')).toBeNull()
+    })
+
+    it('a renewal whose response was lost can be repeated with the same old token', () => {
+        const c = clock()
+        const s = new DeviceStore(path.join(dir, 'd.json'), c.now)
+        const { device, token } = s.create('Air', '', '10.0.0.1')
+        c.advance(TOKEN_LIFETIME_MS + 1000)
+        const lost = s.renew(token, 'Air', '', '10.0.0.1')!
+        expect(s.verify(token)).toBeNull()
+        const again = new DeviceStore(path.join(dir, 'd.json'), c.now).renew(token, 'Air', '', '10.0.0.1')!
+        expect(again.device.id).toBe(device.id)
+        expect(again.token).not.toBe(lost.token)
+        s.revoke(device.id)
+        expect(s.renew(token, 'Air', '', '10.0.0.1')).toBeNull()
     })
 
     it('records from before expiry existed get createdAt + 30 days', () => {

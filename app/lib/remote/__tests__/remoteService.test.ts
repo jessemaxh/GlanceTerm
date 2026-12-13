@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { WebSocket } from 'ws'
 
 import { RemoteService, PtyLayer } from '../remoteService'
+import { ApprovalPrompt } from '../approvals'
 import { DeviceStore } from '../devices'
 import { CredentialStore } from '../credentials'
 import { PtyObserver } from '../resizeRouting'
@@ -45,6 +46,7 @@ let svc: RemoteService | null = null
 let devices: DeviceStore | null = null
 let creds: CredentialStore | null = null
 let notes: [string, string][] = []
+let approve: ApprovalPrompt = () => Promise.resolve(true)
 
 function makeService (): RemoteService {
     devices = new DeviceStore(path.join(dir, 'devices.json'))
@@ -66,6 +68,7 @@ function makeService (): RemoteService {
         // remoteHost.test.ts) is off here.
         peersFor: () => undefined,
         notify: (title, body) => notes.push([title, body]),
+        approveDevice: (request, signal) => approve(request, signal),
     })
 }
 
@@ -107,8 +110,16 @@ function req (s: RemoteService, method: string, bindHost: string, ip: string, p:
 
 async function login (s: RemoteService, bindHost = '127.0.0.1', ip = LAN.address): Promise<string> {
     const r = await req(s, 'POST', bindHost, ip, '/api/login', { username: USER, password: PASSWORD, name: 'Air' })
-    expect(r.status).toBe(200)
-    return r.body.token
+    expect(r.status).toBe(202)
+    for (let i = 0; i < 100; i++) {
+        const w = await req(s, 'POST', bindHost, ip, '/api/login/wait', { request: r.body.request })
+        if (w.status !== 202) {
+            expect(w.status).toBe(200)
+            return w.body.token
+        }
+        await new Promise(x => setTimeout(x, 5))
+    }
+    throw new Error('login was not approved')
 }
 
 async function openWs (s: RemoteService, token: string): Promise<WebSocket> {
@@ -158,7 +169,7 @@ describe('account', () => {
         expect(devices!.list()).toEqual([])
         expect((await req(s, 'GET', '127.0.0.1', LAN.address, '/api/session', undefined, { Authorization: `Bearer ${token}` })).status).toBe(401)
         expect((await req(s, 'POST', '127.0.0.1', LAN.address, '/api/login', { username: USER, password: PASSWORD })).status).toBe(401)
-        expect((await req(s, 'POST', '127.0.0.1', LAN.address, '/api/login', { username: USER, password: 'a brand new password' })).status).toBe(200)
+        expect((await req(s, 'POST', '127.0.0.1', LAN.address, '/api/login', { username: USER, password: 'a brand new password' })).status).toBe(202)
     })
 })
 

@@ -73,6 +73,7 @@ other device.
 - **Only on networks you tick** — your home Wi-Fi / Ethernet and **Tailscale**; never the public internet. To use it away from home, put both devices on Tailscale.
 - **HTTPS everywhere**, with a certificate authority created on your Mac and limited to private addresses (install it once per device — the login page walks you through it), or your tailnet's certificate.
 - **Phone-friendly** — a key bar adds Esc, Tab, Ctrl, arrows, Enter and Ctrl+C for agent menus and prompts.
+- **New devices need your OK** — the password alone isn't enough: a window on your Mac asks you to allow each new device, with a code to compare on both screens.
 - **You stay in control** — settings show each signed-in device with its IP and computer name, and Revoke signs it out instantly. Logins are rate-limited.
 - **No cost when unused** — terminal output is mirrored only while a browser is connected.
 

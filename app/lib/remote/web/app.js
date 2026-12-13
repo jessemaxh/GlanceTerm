@@ -5,6 +5,11 @@
     'use strict'
 
     const TOKEN_KEY = 'glanceterm.remote.token'
+    // The last token this device held. After it expires, it proves to the Mac
+    // that this device was allowed before, so logging in needs no new approval.
+    const KNOWN_KEY = 'glanceterm.remote.known'
+    // A login waiting for "Allow" on the Mac (survives a page reload).
+    const PENDING_KEY = 'glanceterm.remote.pending'
     const NAME_KEY = 'glanceterm.remote.name'
     // The user's chosen size (A−/A+, Cmd ±), persisted per device. It is the
     // base for this browser's size vote and for font scaling.
@@ -75,7 +80,20 @@
         return String(n)
     }
 
-    function forgetToken (message) {
+    /** `signedOut`: on purpose, so leave nothing behind on this computer. */
+    function forgetToken (message, signedOut) {
+        const stored = localStorage.getItem(TOKEN_KEY)
+        if (!signedOut && stored && stored !== token) {
+            // Another tab logged in meanwhile; only this tab's copy is old.
+            token = stored
+            startMain()
+            return
+        }
+        if (signedOut) {
+            localStorage.removeItem(KNOWN_KEY)
+        } else if (token) {
+            localStorage.setItem(KNOWN_KEY, token)
+        }
         token = null
         localStorage.removeItem(TOKEN_KEY)
         disconnect()
@@ -95,13 +113,14 @@
         $('login-submit').disabled = true
         try {
             token = null
-            const { status, data } = await api('POST', '/api/login', { username, password, name })
+            const { status, data } = await api('POST', '/api/login', { username, password, name, known: localStorage.getItem(KNOWN_KEY) || localStorage.getItem(TOKEN_KEY) || undefined })
             if (status === 200 && data.token) {
-                token = data.token
-                localStorage.setItem(TOKEN_KEY, token)
+                localStorage.setItem(NAME_KEY, name)
+                loggedIn(data.token)
+            } else if (status === 202 && data.request) {
                 localStorage.setItem(NAME_KEY, name)
                 $('login-pass').value = ''
-                startMain()
+                waitForApproval({ request: data.request, code: data.code, until: Date.now() + data.expiresInMs })
             } else {
                 $('login-error').textContent = data.error || `Login failed (${status})`
             }
@@ -109,6 +128,82 @@
             $('login-error').textContent = 'Could not reach GlanceTerm'
         } finally {
             $('login-submit').disabled = false
+        }
+    })
+
+    function loggedIn (newToken) {
+        token = newToken
+        localStorage.setItem(TOKEN_KEY, token)
+        localStorage.removeItem(KNOWN_KEY)
+        $('login-pass').value = ''
+        startMain()
+    }
+
+    // ─── waiting for "Allow" on the Mac ─────────────────────────────────
+    let pending = null // { request, code, until }
+    let pendingTimer = null
+
+    function showPending (on) {
+        $('login-form').classList.toggle('hidden', on)
+        $('approval').classList.toggle('hidden', !on)
+    }
+
+    function endPending (message) {
+        pending = null
+        clearTimeout(pendingTimer)
+        sessionStorage.removeItem(PENDING_KEY)
+        showPending(false)
+        $('login-error').textContent = message || ''
+    }
+
+    function waitForApproval (p) {
+        pending = p
+        sessionStorage.setItem(PENDING_KEY, JSON.stringify(p))
+        $('approval-code').textContent = p.code
+        $('approval-note').textContent = ''
+        showPending(true)
+        clearTimeout(pendingTimer)
+        pendingTimer = setTimeout(pollApproval, 1000)
+    }
+
+    async function pollApproval () {
+        const p = pending
+        if (!p) {
+            return
+        }
+        try {
+            const { status, data } = await api('POST', '/api/login/wait', { request: p.request })
+            if (pending !== p) {
+                return
+            }
+            if (status === 200 && data.token) {
+                endPending('')
+                loggedIn(data.token)
+                return
+            }
+            if (status !== 202) {
+                endPending(data.error || 'This login was not allowed.')
+                return
+            }
+            $('approval-note').textContent = ''
+        } catch (_) {
+            if (pending !== p) {
+                return
+            }
+            $('approval-note').textContent = 'Can\'t reach the Mac — still trying…'
+            if (Date.now() > p.until + 5 * 60000) {
+                endPending('Could not reach GlanceTerm')
+                return
+            }
+        }
+        pendingTimer = setTimeout(pollApproval, 1500)
+    }
+
+    $('approval-cancel').addEventListener('click', () => {
+        const p = pending
+        endPending('')
+        if (p) {
+            api('POST', '/api/login/cancel', { request: p.request }).catch(() => { /* it expires by itself */ })
         }
     })
 
@@ -1078,6 +1173,19 @@
     })
 
     // ─── devices modal ──────────────────────────────────────────────────
+    async function removeDevice (id) {
+        let status = 0
+        try {
+            status = (await api('DELETE', `/api/devices/${id}`)).status
+        } catch (_) { /* unreachable */ }
+        // 401 / 404: already gone.
+        const ok = status === 200 || status === 401 || status === 404
+        if (!ok) {
+            alert('That did not work: the device is still signed in. Try again, or revoke it on the Mac.')
+        }
+        return ok
+    }
+
     async function showDevices () {
         const { status, data } = await api('GET', '/api/devices')
         if (status === 401) {
@@ -1101,13 +1209,15 @@
             btn.className = 'danger'
             btn.textContent = 'Revoke'
             btn.addEventListener('click', async () => {
-                if (!confirm(`Revoke "${d.name}"? It will have to log in again.`)) {
+                if (!confirm(`Revoke "${d.name}"? To come back it has to log in and be allowed on the Mac again.`)) {
                     return
                 }
-                await api('DELETE', `/api/devices/${d.id}`)
+                if (!await removeDevice(d.id)) {
+                    return
+                }
                 if (d.id === data.self) {
                     $('devices').classList.add('hidden')
-                    forgetToken('This device was revoked.')
+                    forgetToken('This device was revoked.', true)
                 } else {
                     showDevices()
                 }
@@ -1116,12 +1226,14 @@
             ul.appendChild(li)
         }
         $('btn-forget').onclick = async () => {
-            if (!confirm('Sign out and forget this device?')) {
+            if (!confirm('Sign out and forget this device? To come back it has to be allowed on the Mac again.')) {
                 return
             }
-            await api('DELETE', `/api/devices/${data.self}`)
+            if (!await removeDevice(data.self)) {
+                return
+            }
             $('devices').classList.add('hidden')
-            forgetToken('')
+            forgetToken('', true)
         }
         $('devices').classList.remove('hidden')
     }
@@ -1154,5 +1266,11 @@
         startMain()
     } else {
         show('login')
+        try {
+            const saved = JSON.parse(sessionStorage.getItem(PENDING_KEY) || 'null')
+            if (saved && saved.request) {
+                waitForApproval(saved)
+            }
+        } catch (_) { /* nothing to resume */ }
     }
 })()
