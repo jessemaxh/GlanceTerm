@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.21](https://github.com/jessemaxh/GlanceTerm/compare/v0.3.20...v0.3.21) (2026-12-14)
+
+
+### Bug Fixes
+
+* **sidebar:** tab no longer stays working after a foreground agent finishes ([#156](https://github.com/jessemaxh/GlanceTerm/issues/156)) ([0e938d5](https://github.com/jessemaxh/GlanceTerm/commit/0e938d54efda7edaed302d70cbea86c19294fdc3))
+
 ## [0.3.20](https://github.com/jessemaxh/GlanceTerm/compare/v0.3.19...v0.3.20) (2026-12-13)
 
 
