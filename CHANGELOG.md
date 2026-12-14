@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.22](https://github.com/jessemaxh/GlanceTerm/compare/v0.3.21...v0.3.22) (2026-12-14)
+
+
+### Bug Fixes
+
+* **sidebar:** running agents stay counted, and ended ones are cleared ([#158](https://github.com/jessemaxh/GlanceTerm/issues/158)) ([180d1e9](https://github.com/jessemaxh/GlanceTerm/commit/180d1e9e93b047791d562e241632a8d5b2549982))
+
 ## [0.3.21](https://github.com/jessemaxh/GlanceTerm/compare/v0.3.20...v0.3.21) (2026-12-14)
 
 
