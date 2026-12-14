@@ -71,8 +71,9 @@ interface HookStatusFile {
      *  passed in tool_input — the decrement signal for the live-monitor
      *  set. We process the stop BEFORE the monitor add in `processEvent`
      *  is irrelevant — same-second events arrive in file order and
-     *  TaskStop will only ever fire for an already-added id. Empty on
-     *  every other event. Older log lines (pre-feature) lack the field. */
+     *  TaskStop will only ever fire for an already-added id. Also set on
+     *  UserPromptSubmit when the prompt is Claude's notice that it killed
+     *  an agent. Empty on every other event. Older log lines (pre-feature) lack the field. */
     stop_task_id?: string
     /** Top-level `agent_id` from the raw Claude hook payload. Present on
      *  every hook event fired inside a subagent's own turn — the subagent's
@@ -476,13 +477,13 @@ export function reduceSubagentSet (
 }
 
 /**
- * The task a TaskStop call is about to stop, '' for any other event. It may be
- * an agent, a monitor or a shell. Claude fires no SubagentStop for an agent
- * stopped this way (9 of 10 in a real machine's hook logs), so this call is the
- * only sign that it ended.
+ * The task this event says was stopped from outside, '' for any other event: a
+ * TaskStop call, or Claude's notice that it killed an agent (which arrives as a
+ * prompt). It may be an agent, a monitor or a shell. Claude fires no
+ * SubagentStop for an agent that ends this way, so this is the only sign.
  */
 export function killedAgentId (ev: { event: string, tool_name?: string, stop_task_id?: string }): string {
-    return ev.event === 'PreToolUse' && ev.tool_name === 'TaskStop' ? ev.stop_task_id ?? '' : ''
+    return ev.event === 'UserPromptSubmit' || ev.event === 'PreToolUse' && ev.tool_name === 'TaskStop' ? ev.stop_task_id ?? '' : ''
 }
 
 /**
@@ -1016,7 +1017,7 @@ export class HookWatcherService implements OnDestroy {
                 }
             }
         }
-        // Killed by TaskStop: gone, see `killedAgentId`. Noted as stopped, so it
+        // Stopped from outside: gone, see `killedAgentId`. Noted as stopped, so it
         // is counted again should it turn out to be alive.
         const killed = killedAgentId(parsed)
         if (killed && woken?.delete(killed)) {

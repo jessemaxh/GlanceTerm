@@ -334,6 +334,25 @@ if [ "\$EVENT" = "PreToolUse" ] && [ "\$TOOL_NAME" = "TaskStop" ]; then
         STOP_TASK_ID=$(extract taskId)
     fi
 fi
+# Claude can also end an agent itself, e.g. when the auto mode check keeps
+# failing. No SubagentStop fires for that (0 of 6 killed agents, 2026-12-14); the
+# only sign is the notice it hands the main agent as a prompt:
+#   <task-notification>\\n<task-id>ID</task-id>...<status>killed</status>...
+# The prompt must START with the notice, and only the part before <summary> is
+# read, so quoting one in a message does nothing. "completed" is left alone: that
+# agent did fire its stop, and may be working again by now.
+if [ "\$EVENT" = "UserPromptSubmit" ]; then
+    NOTICE=$(printf '%s' "\$PAYLOAD" | tr '\\n' ' ' \\
+        | grep -o '"prompt"[[:space:]]*:[[:space:]]*"<task-notification>.*' \\
+        | sed 's/<summary>.*//')
+    case "\$NOTICE" in
+        *'<status>killed</status>'*|*'<status>failed</status>'*)
+            STOP_TASK_ID=$(printf '%s' "\$NOTICE" \\
+                | grep -oE '<task-id>[A-Za-z0-9_-]+</task-id>' | head -1 \\
+                | sed 's/<[^>]*>//g')
+            ;;
+    esac
+fi
 
 # Background-shell indicator: set BG=1 when this is a PreToolUse for the
 # Bash tool with tool_input.run_in_background == true. Used downstream by
@@ -669,6 +688,13 @@ if ([string]$json.hook_event_name -eq "PreToolUse" -and $toolName -eq "TaskStop"
         } elseif ($json.tool_input.taskId) {
             $stopTaskId = [string]$json.tool_input.taskId
         }
+    }
+}
+# An agent Claude ended itself — see HANDLER_SH.
+if ([string]$json.hook_event_name -eq "UserPromptSubmit" -and $json.prompt -and ([string]$json.prompt).StartsWith("<task-notification>")) {
+    $notice = ([string]$json.prompt -split "<summary>")[0]
+    if ($notice -match "<status>(killed|failed)</status>" -and $notice -match "<task-id>([A-Za-z0-9_-]+)</task-id>") {
+        $stopTaskId = $Matches[1]
     }
 }
 

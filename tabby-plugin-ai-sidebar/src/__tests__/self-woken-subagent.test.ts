@@ -149,6 +149,16 @@ describe('a subagent stopped with TaskStop', () => {
         expect(h.getSubagentInFlight(TAB)).toBe(0)
     })
 
+    it('is no longer counted after the notice that Claude killed it', () => {
+        const h = stoppedAfterMonitor()
+        h.process(tool(AGENT, T0 + 316))
+        h.process(ev({ tool_name: 'Agent', spawn_agent_id: OTHER, ts: T0 + 317 }))
+        h.process(ev({ event: 'UserPromptSubmit', stop_task_id: AGENT, ts: T0 + 330 }))
+        expect(h.getSubagentInFlight(TAB)).toBe(1)
+        h.process(ev({ event: 'UserPromptSubmit', stop_task_id: OTHER, ts: T0 + 331 }))
+        expect(h.getSubagentInFlight(TAB)).toBe(0)
+    })
+
     it('stopping a shell or monitor leaves agents alone', () => {
         const h = new ReplayHarness()
         h.process(ev({ tool_name: 'Agent', spawn_agent_id: AGENT, ts: T0 }))
