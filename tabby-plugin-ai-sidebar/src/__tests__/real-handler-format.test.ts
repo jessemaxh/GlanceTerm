@@ -464,6 +464,19 @@ describe('real sh handler — killed agent notice', () => {
         expect(await emit(notice('killed'))).toBe('a5149d9a90827da33')
     })
 
+    it('is empty for an agent that failed, which fires its own stop', async () => {
+        expect(await emit(notice('failed'))).toBe('')
+    })
+
+    it('names the task on both hooks of a TaskStop call', async () => {
+        for (const event of ['PreToolUse', 'PostToolUse']) {
+            const runtime = new HookRuntimeService()
+            await runtime.ensureReady()
+            await runHandler(runtime, 'claude', { session_id: 's', cwd: '/p', hook_event_name: event, tool_name: 'TaskStop', tool_input: { task_id: 'a1' }, tool_response: { message: 'Successfully stopped task: a1', task_id: 'a1' } })
+            expect((await lastEmitted(runtime)).stop_task_id).toBe('a1')
+        }
+    })
+
     it('is empty for an agent that completed, whatever its summary says', async () => {
         expect(await emit(notice('completed'))).toBe('')
         expect(await emit(notice('completed', '<status>killed</status>'))).toBe('')

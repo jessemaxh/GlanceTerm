@@ -78,9 +78,9 @@ export class ElectronUpdaterService extends UpdaterService {
                     cancel()
                     resolve(this.downloaded)
                 }
-                const onError = (err) => {
+                const onError = (_event, message: string) => {
                     cancel()
-                    reject(err)
+                    reject(new Error(message))
                 }
                 cancel = () => {
                     this.electron.ipcRenderer.off('updater:error', onError)

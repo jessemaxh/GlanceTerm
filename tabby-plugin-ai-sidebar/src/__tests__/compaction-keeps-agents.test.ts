@@ -55,6 +55,31 @@ describe('compaction keeps what is still running', () => {
         expect([...h.liveAgentIdsFor(TAB)]).toEqual([OTHER])
     })
 
+    it.each([[880, 1], [920, 0]])('an agent silent for %is at compaction is counted as %i', (silent, count) => {
+        const h = new ReplayHarness()
+        h.process(spawn(AGENT, T0))
+        h.process(compact(T0 + silent))
+        expect(h.getSubagentInFlight(TAB)).toBe(count)
+    })
+
+    it('a resume counts as activity', () => {
+        const h = new ReplayHarness()
+        h.process(spawn(AGENT, T0))
+        h.process(ev({ tool_name: 'SendMessage', resumed_agent_id: AGENT, ts: T0 + 1900 }))
+        h.process(compact(T0 + 1980))
+        expect(h.getSubagentInFlight(TAB)).toBe(1)
+    })
+
+    it('keeps a running workflow and a shell that is about to appear', () => {
+        const h = new ReplayHarness()
+        h.process(ev({ tool_name: 'Workflow', ts: T0 }))
+        h.setNow((T0 + 5) * 1000)
+        h.process(ev({ event: 'PreToolUse', tool_name: 'Bash', bg: 1, ts: T0 + 4 }))
+        h.process(compact(T0 + 5))
+        expect(h.getWorkflowStartedAt(TAB)).toBe(T0 * 1000)
+        expect((h.watcher as any).pendingBgArrivals.get(TAB)).toHaveLength(1)
+    })
+
     it('counts a dropped agent again if it turns out to be alive', () => {
         const h = new ReplayHarness()
         h.process(spawn(AGENT, T0))
@@ -109,6 +134,7 @@ describe('endsSession', () => {
         [{ event: 'SessionStart', source: 'startup' }, true],
         [{ event: 'SessionStart', source: 'compact' }, false],
         [{ event: 'SessionStart', source: 'compact', agent_id: AGENT }, false],
+        [{ event: 'SessionStart', source: 'startup', agent_id: AGENT }, false],
         [{ event: 'Stop' }, false],
     ])('%j → %s', (e, expected) => {
         expect(endsSession(e)).toBe(expected)

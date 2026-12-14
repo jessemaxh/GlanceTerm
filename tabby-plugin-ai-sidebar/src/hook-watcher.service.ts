@@ -67,7 +67,7 @@ interface HookStatusFile {
      *  Absent on older log lines / older Claude builds → falls back to
      *  {@link DEFAULT_MONITOR_TTL_MS}. */
     monitor_timeout_ms?: number
-    /** Set by the handler on PreToolUse(TaskStop) to the task id Claude
+    /** Set by the handler on Pre/PostToolUse(TaskStop) to the task id Claude
      *  passed in tool_input — the decrement signal for the live-monitor
      *  set. We process the stop BEFORE the monitor add in `processEvent`
      *  is irrelevant — same-second events arrive in file order and
@@ -483,7 +483,7 @@ export function reduceSubagentSet (
  * SubagentStop for an agent that ends this way, so this is the only sign.
  */
 export function killedAgentId (ev: { event: string, tool_name?: string, stop_task_id?: string }): string {
-    return ev.event === 'UserPromptSubmit' || ev.event === 'PreToolUse' && ev.tool_name === 'TaskStop' ? ev.stop_task_id ?? '' : ''
+    return ev.event === 'UserPromptSubmit' || ev.tool_name === 'TaskStop' ? ev.stop_task_id ?? '' : ''
 }
 
 /**
@@ -605,7 +605,8 @@ export class HookWatcherService implements OnDestroy {
      * The subagent's first tool call gives us its id; SubagentStop
      * pairs against the same id.
      *
-     * Reset on SessionStart/SessionEnd so stale ids from a prior
+     * Reset when the session ends (not on compaction, see
+     * {@link endsSession}) so stale ids from a prior
      * Claude session (crashed before Stop) don't pin the row to working
      * forever.
      */
@@ -630,7 +631,7 @@ export class HookWatcherService implements OnDestroy {
      *   - Consulted before applying `spawn`: if the id is tombstoned AND
      *     within TTL, the spawn is dropped on the floor, not passed to
      *     the reducer. This is the load-bearing guard.
-     *   - Cleared per-tab on SessionStart/SessionEnd, alongside
+     *   - Cleared per-tab when the session ends ({@link endsSession}), alongside
      *     `liveAgentIds` and the other session-scoped trackers.
      *   - Lazy GC of aged-out entries happens inside `processEvent` —
      *     keeps the map bounded across long sessions without a dedicated
@@ -2198,13 +2199,13 @@ export class HookWatcherService implements OnDestroy {
                     changed = true
                 }
             }
-            if (parsed.event === 'PreToolUse' && parsed.tool_name === 'TaskStop' && parsed.stop_task_id) {
+            if (killed) {
                 const live = this.liveMonitorTaskIds.get(parsed.tab_id)
                 // TaskStop also targets backgrounded Bash shells (same tool,
                 // different task-id domain). Stop ids for non-monitor tasks
                 // simply fall through with no map match — silently ignored
                 // exactly like phantom SubagentStops, no over-decrement risk.
-                if (live?.delete(parsed.stop_task_id)) {
+                if (live?.delete(killed)) {
                     if (live.size === 0) this.liveMonitorTaskIds.delete(parsed.tab_id)
                     changed = true
                 }
