@@ -133,7 +133,10 @@ background subagent woken by a message; the handler sets it from
 the main-agent-controlled `tool_input.message` — confirms "resumed from
 transcript in the background", never on "Message queued") — paired with
 `SubagentStop`/
-`StopFailure` (remove). The resume add is deliberately tombstone-exempt (a
+`StopFailure` (remove). A **foreground** agent (e.g. `web-fetch`) is not counted:
+its `PostToolUse(Agent)` arrives with status `completed`, after it has finished,
+and Claude fires no `SubagentStop` for it, so the handler leaves
+`spawn_agent_id` empty (2026-12-14). The resume add is deliberately tombstone-exempt (a
 resume is a distinct explicit signal, not the ~2 s-late `PostToolUse(Agent)`
 echo the tombstone guards). Without the resume signal a re-messaged background
 subagent ran invisibly: real traces showed one `spawn_agent_id` but 4–8

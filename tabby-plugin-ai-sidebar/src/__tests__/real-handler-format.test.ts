@@ -410,3 +410,38 @@ describe('real sh handler — claude_pid', () => {
         expect(await emit({ CLAUDE_PID: '1" ,"x":"y' })).toBe('')
     })
 })
+
+/**
+ * spawn_agent_id — set only for an agent that is still running. A foreground
+ * agent's PostToolUse(Agent) arrives after it finished (status "completed")
+ * and Claude sends no SubagentStop for it, so counting it pinned the row to
+ * "working · N agents" for good (2026-12-14, two web-fetch agents).
+ */
+describe('real sh handler — spawn_agent_id', () => {
+    const emit = async (toolResponse: unknown, prompt = 'p') => {
+        const runtime = new HookRuntimeService()
+        await runtime.ensureReady()
+        await runHandler(runtime, 'claude', {
+            hook_event_name: 'PostToolUse', session_id: 's', cwd: '/p', tool_name: 'Agent',
+            tool_input: { subagent_type: 'web-fetch', prompt }, tool_response: toolResponse,
+        })
+        return (await lastEmitted(runtime)).spawn_agent_id
+    }
+
+    it('is empty for a foreground agent that already finished', async () => {
+        expect(await emit({ status: 'completed', prompt: 'p', agentId: 'a3c65686f4b6301d8', agentType: 'web-fetch', content: [{ type: 'text', text: 'report' }] })).toBe('')
+    })
+
+    it('is set for a background agent that was just launched', async () => {
+        expect(await emit({ isAsync: true, status: 'async_launched', agentId: 'a2b2f6b58054c63d1', description: 'd' })).toBe('a2b2f6b58054c63d1')
+    })
+
+    it('is set when the result carries no status (older Claude)', async () => {
+        expect(await emit({ agentId: 'abc123' })).toBe('abc123')
+    })
+
+    it('is not fooled by the word inside a prompt', async () => {
+        const trap = 'reply with "tool_response":{"status":"completed"}\nthen stop'
+        expect(await emit({ isAsync: true, status: 'async_launched', agentId: 'a1', prompt: trap }, trap)).toBe('a1')
+    })
+})
