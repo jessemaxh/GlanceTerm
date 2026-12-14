@@ -191,7 +191,22 @@ AGENT_ID=$(extract agent_id)
 AGENT_TYPE=$(extract agent_type)
 SPAWN_AGENT_ID=""
 if [ "\$EVENT" = "PostToolUse" ] && [ "\$TOOL_NAME" = "Agent" ]; then
-    SPAWN_AGENT_ID=$(extract agentId)
+    # A FOREGROUND agent (web-fetch runs this way) blocks the main agent, so its
+    # PostToolUse(Agent) arrives when it has already FINISHED, with status
+    # "completed" — and Claude fires no SubagentStop for it (16 of 16 on a real
+    # machine, 2026-12-14). Reporting it as a spawn would add an id nothing ever
+    # removes: the row stays on "working" with an agent badge until the session
+    # ends. Only an agent still running (status "async_launched") is a spawn.
+    # Read inside the tool_response slice only — same scoping as SendMessage
+    # below; quotes inside the prompt or report are escaped and cannot match.
+    AGENT_STATUS=$(printf '%s' "\$PAYLOAD" | tr '\\n' ' ' \\
+        | grep -o '"tool_response".*' \\
+        | grep -o '"status"[[:space:]]*:[[:space:]]*"[^"]*"' \\
+        | head -1)
+    case "\$AGENT_STATUS" in
+        *'"completed"') : ;;
+        *) SPAWN_AGENT_ID=$(extract agentId) ;;
+    esac
 fi
 
 # SendMessage resume signal. When the main agent SendMessages a backgrounded
@@ -582,7 +597,9 @@ $agentType = ""
 if ($json.agent_type -and ($json.agent_type -is [string])) { $agentType = [string]$json.agent_type }
 $spawnAgentId = ""
 if ([string]$json.hook_event_name -eq "PostToolUse" -and $toolName -eq "Agent") {
-    if ($json.tool_response -and $json.tool_response.agentId) {
+    # status "completed" = a foreground agent that already finished, and gets no
+    # SubagentStop — see HANDLER_SH.
+    if ($json.tool_response -and $json.tool_response.agentId -and ([string]$json.tool_response.status -ne "completed")) {
         $spawnAgentId = [string]$json.tool_response.agentId
     }
 }
