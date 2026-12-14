@@ -43,8 +43,8 @@ export class ElectronUpdaterService extends UpdaterService {
             this.logger.info('No updates')
         })
 
-        this.electron.ipcRenderer.on('updater:error', err => {
-            this.logger.error(err)
+        this.electron.ipcRenderer.on('updater:error', (_event, message: string) => {
+            this.logger.error(`Update failed: ${message}`)
             this.electronUpdaterAvailable = false
         })
 
