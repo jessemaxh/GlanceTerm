@@ -67,12 +67,13 @@ interface HookStatusFile {
      *  Absent on older log lines / older Claude builds → falls back to
      *  {@link DEFAULT_MONITOR_TTL_MS}. */
     monitor_timeout_ms?: number
-    /** Set by the handler on PreToolUse(TaskStop) to the task id Claude
+    /** Set by the handler on Pre/PostToolUse(TaskStop) to the task id Claude
      *  passed in tool_input — the decrement signal for the live-monitor
      *  set. We process the stop BEFORE the monitor add in `processEvent`
      *  is irrelevant — same-second events arrive in file order and
-     *  TaskStop will only ever fire for an already-added id. Empty on
-     *  every other event. Older log lines (pre-feature) lack the field. */
+     *  TaskStop will only ever fire for an already-added id. Also set on
+     *  UserPromptSubmit when the prompt is Claude's notice that it killed
+     *  an agent. Empty on every other event. Older log lines (pre-feature) lack the field. */
     stop_task_id?: string
     /** Top-level `agent_id` from the raw Claude hook payload. Present on
      *  every hook event fired inside a subagent's own turn — the subagent's
@@ -236,6 +237,15 @@ const WOKEN_AGENT_STALE_MS = 900_000
 
 /** Cap on remembered stopped subagents per tab. */
 const MAX_STOPPED_AGENTS = 1_000
+
+/**
+ * When the main agent compacts, live agents silent for longer than this are
+ * dropped: their stop was lost. Compaction used to clear every agent, which hid
+ * running ones but also cleaned up these. On a real machine (2026-12-14) the 31
+ * agents still running had acted within 154 s of the compaction, and the 4 that
+ * never came back had been silent for at least 33 min.
+ */
+const COMPACT_SILENT_AGENT_MS = 900_000
 
 /**
  * How long a running workflow may see NO event from any of its agents before we
@@ -467,6 +477,30 @@ export function reduceSubagentSet (
 }
 
 /**
+ * The task this event says was stopped from outside, '' for any other event: a
+ * TaskStop call, or Claude's notice that it killed an agent (which arrives as a
+ * prompt). It may be an agent, a monitor or a shell. Claude fires no
+ * SubagentStop for an agent that ends this way, so this is the only sign.
+ */
+export function killedAgentId (ev: { event: string, tool_name?: string, stop_task_id?: string }): string {
+    return ev.event === 'UserPromptSubmit' || ev.tool_name === 'TaskStop' ? ev.stop_task_id ?? '' : ''
+}
+
+/**
+ * Did this event end the tab's session, taking its agents, monitors and
+ * shells with it? Compaction fires a SessionStart too, but the session — and
+ * everything it runs in the background — carries on. An `agent_id` means a
+ * subagent compacted its own context, which is no boundary for the tab either.
+ * Pure for unit testing.
+ */
+export function endsSession (ev: { event: string, source?: string, agent_id?: string }): boolean {
+    if (ev.agent_id) {
+        return false
+    }
+    return ev.event === 'SessionEnd' || ev.event === 'SessionStart' && ev.source !== 'compact'
+}
+
+/**
  * Resolve the per-tab "active model" slug for the snapshot, stickily.
  *
  * Claude emits `model` ONLY on its one-shot SessionStart, and a
@@ -571,11 +605,16 @@ export class HookWatcherService implements OnDestroy {
      * The subagent's first tool call gives us its id; SubagentStop
      * pairs against the same id.
      *
-     * Reset on SessionStart/SessionEnd so stale ids from a prior
+     * Reset when the session ends (not on compaction, see
+     * {@link endsSession}) so stale ids from a prior
      * Claude session (crashed before Stop) don't pin the row to working
      * forever.
      */
     private readonly liveAgentIds = new Map<string, Set<string>>()
+
+    /** tab -> live agent id -> time of its last event. Only read at compaction,
+     *  see COMPACT_SILENT_AGENT_MS. */
+    private readonly liveAgentSeen = new Map<string, Map<string, number>>()
 
     /**
      * Per-tab tombstone for recently-stopped subagent ids. Inner Map is
@@ -592,7 +631,7 @@ export class HookWatcherService implements OnDestroy {
      *   - Consulted before applying `spawn`: if the id is tombstoned AND
      *     within TTL, the spawn is dropped on the floor, not passed to
      *     the reducer. This is the load-bearing guard.
-     *   - Cleared per-tab on SessionStart/SessionEnd, alongside
+     *   - Cleared per-tab when the session ends ({@link endsSession}), alongside
      *     `liveAgentIds` and the other session-scoped trackers.
      *   - Lazy GC of aged-out entries happens inside `processEvent` —
      *     keeps the map bounded across long sessions without a dedicated
@@ -684,8 +723,8 @@ export class HookWatcherService implements OnDestroy {
      * and contained the same way as workflow agents:
      *   1. Only agents this tab spawned or resumed and then saw stop — an
      *      unknown agent_id is never counted (the orphan-id leak).
-     *   2. Only after the 60 s tombstone, so the trailing event many agents
-     *      emit right after their stop does not revive them.
+     *   2. Within 60 s of the stop only when it starts a real tool, so the
+     *      handback many agents log right after their stop does not revive them.
      *   3. Never on a tab with a workflow running; those agents are tracked
      *      separately.
      * Removed by the agent's next stop, a spawn or resume of the same id, a
@@ -963,7 +1002,7 @@ export class HookWatcherService implements OnDestroy {
     private trackWokenAgent (parsed: HookStatusFile, eventAt: number, wasLive: boolean): boolean {
         const tabId = parsed.tab_id
         const short = tabId.slice(0, 8)
-        if (parsed.event === 'SessionStart' || parsed.event === 'SessionEnd') {
+        if (endsSession(parsed)) {
             this.stoppedAgents.delete(tabId)
             return this.wokenAgents.delete(tabId)
         }
@@ -979,6 +1018,13 @@ export class HookWatcherService implements OnDestroy {
                 }
             }
         }
+        // Stopped from outside: gone, see `killedAgentId`. Noted as stopped, so it
+        // is counted again should it turn out to be alive.
+        const killed = killedAgentId(parsed)
+        if (killed && woken?.delete(killed)) {
+            this.noteStopped(tabId, killed, eventAt)
+            changed = true
+        }
         const agentId = parsed.agent_id
         if (!agentId) {
             return changed
@@ -990,16 +1036,7 @@ export class HookWatcherService implements OnDestroy {
                 changed = true
             }
             if (wasLive || wasWoken) {
-                let stopped = this.stoppedAgents.get(tabId)
-                if (!stopped) {
-                    stopped = new Map()
-                    this.stoppedAgents.set(tabId, stopped)
-                }
-                stopped.delete(agentId)
-                stopped.set(agentId, eventAt)
-                if (stopped.size > MAX_STOPPED_AGENTS) {
-                    stopped.delete(stopped.keys().next().value)
-                }
+                this.noteStopped(tabId, agentId, eventAt)
             }
             return changed
         }
@@ -1011,9 +1048,15 @@ export class HookWatcherService implements OnDestroy {
             return changed
         }
         const stopTs = this.stoppedAgents.get(tabId)?.get(agentId)
+        // Right after a stop, only the start of a real tool call is proof of a
+        // wake-up: the handback that ends an agent's turn is often logged just
+        // after its stop. In the hook logs of a real machine (2026-12-14) all
+        // ~1200 events trailing a final stop were SubagentHandback, and every
+        // agent that started another tool within 60 s went on to a later stop.
+        const startsWork = parsed.event === 'PreToolUse' && parsed.tool_name !== 'SubagentHandback'
         if (
             stopTs === undefined
-            || eventAt - stopTs <= SUBAGENT_TOMBSTONE_TTL_MS
+            || eventAt - stopTs <= SUBAGENT_TOMBSTONE_TTL_MS && !startsWork
             || !!this.liveAgentIds.get(tabId)?.has(agentId)
             || this.isWorkflowRunning(tabId)
             || parsed.agent_type === 'workflow-subagent'
@@ -1025,6 +1068,67 @@ export class HookWatcherService implements OnDestroy {
         this.wokenAgents.set(tabId, agents)
         debugLog.log('debug', 'subagent', `${short} +wake ${agentId.slice(0, 8)} (${Math.round((eventAt - stopTs) / 1000)}s after its stop)`)
         return true
+    }
+
+    private noteStopped (tabId: string, agentId: string, at: number): void {
+        let stopped = this.stoppedAgents.get(tabId)
+        if (!stopped) {
+            stopped = new Map()
+            this.stoppedAgents.set(tabId, stopped)
+        }
+        stopped.delete(agentId)
+        stopped.set(agentId, at)
+        if (stopped.size > MAX_STOPPED_AGENTS) {
+            stopped.delete(stopped.keys().next().value)
+        }
+    }
+
+    /**
+     * Remember when each live agent last did something, and at the main agent's
+     * compaction drop the ones that went silent long ago. A dropped agent is
+     * noted as stopped, so if it was alive after all its next tool call counts
+     * it again (`wokenAgents`). Call after the live set has absorbed the event.
+     * Returns true if the count changed.
+     */
+    private trackLiveAgentActivity (parsed: HookStatusFile, eventAt: number): boolean {
+        const tabId = parsed.tab_id
+        const live = this.liveAgentIds.get(tabId)
+        if (!live) {
+            this.liveAgentSeen.delete(tabId)
+            return false
+        }
+        const seen = this.liveAgentSeen.get(tabId) ?? new Map<string, number>()
+        this.liveAgentSeen.set(tabId, seen)
+        for (const id of [parsed.agent_id, parsed.spawn_agent_id, parsed.resumed_agent_id]) {
+            if (id && live.has(id)) {
+                seen.set(id, eventAt)
+            }
+        }
+        for (const id of seen.keys()) {
+            if (!live.has(id)) {
+                seen.delete(id)
+            }
+        }
+        if (parsed.event !== 'SessionStart' || parsed.source !== 'compact' || parsed.agent_id) {
+            return false
+        }
+        let changed = false
+        for (const id of [...live]) {
+            const at = seen.get(id) ?? 0
+            if (eventAt - at <= COMPACT_SILENT_AGENT_MS) {
+                continue
+            }
+            live.delete(id)
+            seen.delete(id)
+            this.noteStopped(tabId, id, at)
+            changed = true
+            debugLog.log('debug', 'subagent', `${tabId.slice(0, 8)} -silent ${id.slice(0, 8)} at compaction → ${live.size}`)
+        }
+        if (live.size === 0) {
+            this.liveAgentIds.delete(tabId)
+            this.liveAgentSeen.delete(tabId)
+        }
+        return changed
     }
 
     /**
@@ -1620,6 +1724,7 @@ export class HookWatcherService implements OnDestroy {
     private dropTabState (tabId: string): boolean {
         const snapshotDropped = this.map.delete(tabId)
         const liveDropped = this.liveAgentIds.delete(tabId)
+        this.liveAgentSeen.delete(tabId)
         const offsetDropped = this.tailOffset.delete(tabId)
         const bgDropped = this.pendingBgArrivals.delete(tabId)
         const monDropped = this.liveMonitorTaskIds.delete(tabId)
@@ -1730,6 +1835,7 @@ export class HookWatcherService implements OnDestroy {
             && !this.stoppedAgents.has(tabId)
         ) return false
         this.liveAgentIds.delete(tabId)
+        this.liveAgentSeen.delete(tabId)
         this.liveMonitorTaskIds.delete(tabId)
         this.pendingBgArrivals.delete(tabId)
         this.subagentTombstones.delete(tabId)
@@ -1798,7 +1904,8 @@ export class HookWatcherService implements OnDestroy {
             // all reduced through the pure `reduceSubagentSet`:
             //   PostToolUse(Agent/Task) w/ spawn_agent_id  → spawn (authoritative)
             //   SubagentStop / StopFailure w/ agent_id     → stop
-            //   SessionStart / SessionEnd                  → reset
+            //   SessionStart / SessionEnd                  → reset (not on
+            //                                                compaction, see endsSession)
             //
             // ADD is authoritative-only. The ONLY thing that puts an id in the
             // set is the subagent-spawn signal on PostToolUse(Agent/Task). Claude
@@ -1877,6 +1984,11 @@ export class HookWatcherService implements OnDestroy {
             ) {
                 events.push({ kind: 'stop', agentId: parsed.agent_id })
             }
+            const killed = killedAgentId(parsed)
+            if (killed && this.liveAgentIds.get(parsed.tab_id)?.has(killed)) {
+                events.push({ kind: 'stop', agentId: killed })
+                this.noteStopped(parsed.tab_id, killed, eventAt)
+            }
             // WORKFLOW agents — tracked in their own map, passively, because
             // they never emit a spawn signal. See `workflowAgents` for the
             // rationale and the three containments. Deliberately kept OUT of the
@@ -1885,7 +1997,7 @@ export class HookWatcherService implements OnDestroy {
             if (this.trackWorkflowAgent(parsed, eventAt)) {
                 changed = true
             }
-            if (parsed.event === 'SessionStart' || parsed.event === 'SessionEnd') {
+            if (endsSession(parsed)) {
                 events.push({ kind: 'reset' })
             }
             const wasLive = !!parsed.agent_id && !!this.liveAgentIds.get(parsed.tab_id)?.has(parsed.agent_id)
@@ -1985,6 +2097,9 @@ export class HookWatcherService implements OnDestroy {
             if (this.trackWokenAgent(parsed, eventAt, wasLive)) {
                 changed = true
             }
+            if (this.trackLiveAgentActivity(parsed, eventAt)) {
+                changed = true
+            }
             // Early warning for hook-format changes. Runs after the live set has
             // absorbed this event, so `tracked` reflects any spawn/resume on the
             // same line. Live events only — this whole branch is gated on
@@ -2012,7 +2127,10 @@ export class HookWatcherService implements OnDestroy {
                     changed = true
                 }
             }
-            if (parsed.event === 'SessionStart' || parsed.event === 'SessionEnd') {
+            // Not on compaction: the shells, monitors and workflow it launched
+            // keep running (see endsSession). A monitor still expires on its own
+            // deadline, and a pending shell after BG_ARRIVAL_TTL_MS.
+            if (endsSession(parsed)) {
                 // Same boundary reset for the bg-arrival queue — a stale
                 // arrival left over from a prior session would otherwise
                 // get falsely matched to the next new child of the freshly
@@ -2021,21 +2139,13 @@ export class HookWatcherService implements OnDestroy {
                 // Workflow tracking is session-scoped: a workflow cannot outlive
                 // the session that launched it, and its passively-added ids would
                 // otherwise carry into the next session as a phantom chip.
-                //
-                // EXCEPT `source: 'compact'`. Auto-compaction is a MID-TURN
-                // continuation of the SAME session (see the status-hold handling
-                // below) and fires exactly when context is long — i.e. during a
-                // half-hour workflow. Resetting there would disarm the tab
-                // mid-run and drop the row back to idle for the remainder.
-                if (parsed.source !== 'compact') {
-                    if (this.workflowAgents.delete(parsed.tab_id)) {
-                        changed = true
-                    }
-                    if (this.workflowStartedAt.delete(parsed.tab_id)) {
-                        changed = true
-                    }
-                    this.workflowLastAgentAt.delete(parsed.tab_id)
+                if (this.workflowAgents.delete(parsed.tab_id)) {
+                    changed = true
                 }
+                if (this.workflowStartedAt.delete(parsed.tab_id)) {
+                    changed = true
+                }
+                this.workflowLastAgentAt.delete(parsed.tab_id)
                 // And for the live-monitor set: a Claude crash that left
                 // monitors "live" with no matching TaskStop would otherwise
                 // carry the count into the next session as a phantom badge.
@@ -2089,13 +2199,13 @@ export class HookWatcherService implements OnDestroy {
                     changed = true
                 }
             }
-            if (parsed.event === 'PreToolUse' && parsed.tool_name === 'TaskStop' && parsed.stop_task_id) {
+            if (killed) {
                 const live = this.liveMonitorTaskIds.get(parsed.tab_id)
                 // TaskStop also targets backgrounded Bash shells (same tool,
                 // different task-id domain). Stop ids for non-monitor tasks
                 // simply fall through with no map match — silently ignored
                 // exactly like phantom SubagentStops, no over-decrement risk.
-                if (live?.delete(parsed.stop_task_id)) {
+                if (live?.delete(killed)) {
                     if (live.size === 0) this.liveMonitorTaskIds.delete(parsed.tab_id)
                     changed = true
                 }

@@ -52,7 +52,17 @@ describe('a subagent woken by its own background task', () => {
 
     it('ignores the trailing event right after a stop', () => {
         const h = stoppedAfterMonitor()
-        h.process(tool(AGENT, T0 + 159))
+        h.process(ev({ event: 'PreToolUse', tool_name: 'SubagentHandback', agent_id: AGENT, ts: T0 + 100 }))
+        h.process(ev({ event: 'PostToolUse', tool_name: 'SubagentHandback', agent_id: AGENT, ts: T0 + 101 }))
+        h.process(ev({ event: 'PostToolUse', tool_name: 'Bash', agent_id: AGENT, ts: T0 + 102 }))
+        expect(h.getSubagentInFlight(TAB)).toBe(0)
+    })
+
+    it('is counted at once when it starts another tool soon after its stop', () => {
+        const h = stoppedAfterMonitor()
+        h.process(tool(AGENT, T0 + 125))
+        expect(h.getSubagentInFlight(TAB)).toBe(1)
+        h.process(ev({ event: 'SubagentStop', agent_id: AGENT, ts: T0 + 160 }))
         expect(h.getSubagentInFlight(TAB)).toBe(0)
     })
 
@@ -107,5 +117,81 @@ describe('a subagent woken by its own background task', () => {
         h.process(tool(AGENT, T0 + 316))
         expect(h.liveAgentIdsFor(TAB).size).toBe(0)
         expect(h.getSubagentInFlight(TAB)).toBe(0)
+    })
+})
+
+/** Claude sends no SubagentStop for an agent the main agent stops with TaskStop. */
+describe('a subagent stopped with TaskStop', () => {
+    const kill = (id: string, ts: number) => ev({ event: 'PreToolUse', tool_name: 'TaskStop', stop_task_id: id, ts })
+
+    it('is no longer counted', () => {
+        const h = new ReplayHarness()
+        h.process(ev({ tool_name: 'Agent', spawn_agent_id: AGENT, ts: T0 }))
+        h.process(ev({ tool_name: 'Agent', spawn_agent_id: OTHER, ts: T0 + 1 }))
+        h.process(kill(AGENT, T0 + 30))
+        expect([...h.liveAgentIdsFor(TAB)]).toEqual([OTHER])
+    })
+
+    it('is no longer counted when it had woken itself', () => {
+        const h = stoppedAfterMonitor()
+        h.process(tool(AGENT, T0 + 316))
+        h.process(kill(AGENT, T0 + 330))
+        expect(h.getSubagentInFlight(TAB)).toBe(0)
+    })
+
+    it('is counted again if it keeps working', () => {
+        const h = new ReplayHarness()
+        h.process(ev({ tool_name: 'Agent', spawn_agent_id: AGENT, ts: T0 }))
+        h.process(kill(AGENT, T0 + 30))
+        h.process(tool(AGENT, T0 + 170))
+        expect(h.getSubagentInFlight(TAB)).toBe(1)
+        h.process(ev({ event: 'SubagentStop', agent_id: AGENT, ts: T0 + 200 }))
+        expect(h.getSubagentInFlight(TAB)).toBe(0)
+    })
+
+    it('is no longer counted after the notice that Claude killed it', () => {
+        const h = stoppedAfterMonitor()
+        h.process(tool(AGENT, T0 + 316))
+        h.process(ev({ tool_name: 'Agent', spawn_agent_id: OTHER, ts: T0 + 317 }))
+        h.process(ev({ event: 'UserPromptSubmit', stop_task_id: AGENT, ts: T0 + 330 }))
+        expect(h.getSubagentInFlight(TAB)).toBe(1)
+        h.process(ev({ event: 'UserPromptSubmit', stop_task_id: OTHER, ts: T0 + 331 }))
+        expect(h.getSubagentInFlight(TAB)).toBe(0)
+    })
+
+    it('a tool it started just before dying does not bring it back', () => {
+        const h = new ReplayHarness()
+        h.process(ev({ tool_name: 'Agent', spawn_agent_id: AGENT, ts: T0 }))
+        h.process(kill(AGENT, T0 + 30))
+        h.process(tool(AGENT, T0 + 30))
+        h.process(ev({ tool_name: 'TaskStop', stop_task_id: AGENT, ts: T0 + 31 }))
+        expect(h.getSubagentInFlight(TAB)).toBe(0)
+    })
+
+    it('can still wake and be counted after it was killed while awake', () => {
+        const h = stoppedAfterMonitor()
+        h.process(tool(AGENT, T0 + 316))
+        h.process(ev({ event: 'SubagentStop', agent_id: AGENT, ts: T0 + 317 }))
+        h.process(tool(AGENT, T0 + 400))
+        h.process(kill(AGENT, T0 + 410))
+        h.process(ev({ event: 'PostToolUse', tool_name: 'Bash', agent_id: AGENT, ts: T0 + 412 }))
+        expect(h.getSubagentInFlight(TAB)).toBe(0)
+        h.process(tool(AGENT, T0 + 600))
+        expect(h.getSubagentInFlight(TAB)).toBe(1)
+    })
+
+    it('a killed notice also removes a monitor', () => {
+        const h = new ReplayHarness()
+        h.process(ev({ tool_name: 'Monitor', monitor_task_id: 'm1', monitor_timeout_ms: 600_000, ts: T0 }))
+        expect(h.getMonitorInFlight(TAB)).toBe(1)
+        h.process(ev({ event: 'UserPromptSubmit', stop_task_id: 'm1', ts: T0 + 5 }))
+        expect(h.getMonitorInFlight(TAB)).toBe(0)
+    })
+
+    it('stopping a shell or monitor leaves agents alone', () => {
+        const h = new ReplayHarness()
+        h.process(ev({ tool_name: 'Agent', spawn_agent_id: AGENT, ts: T0 }))
+        h.process(kill('bcp3ep5hc', T0 + 30))
+        expect(h.getSubagentInFlight(TAB)).toBe(1)
     })
 })

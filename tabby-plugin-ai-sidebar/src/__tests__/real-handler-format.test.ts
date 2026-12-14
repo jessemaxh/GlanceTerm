@@ -445,3 +445,45 @@ describe('real sh handler — spawn_agent_id', () => {
         expect(await emit({ isAsync: true, status: 'async_launched', agentId: 'a1', prompt: trap }, trap)).toBe('a1')
     })
 })
+
+/**
+ * stop_task_id from the notice Claude gives the main agent when it ended an
+ * agent itself. The notice text is a real capture (2026-12-14).
+ */
+describe('real sh handler — killed agent notice', () => {
+    const notice = (status: string, summary = 'Agent "Sleep 60 then reply done" was stopped by Claude') =>
+        `<task-notification>\n<task-id>a5149d9a90827da33</task-id>\n<tool-use-id>toolu_01Ec8BoRWdGVLUgSw6tXwKXz</tool-use-id>\n<output-file>/tmp/a.output</output-file>\n<status>${status}</status>\n<summary>${summary}</summary>\n</task-notification>`
+    const emit = async (prompt: string) => {
+        const runtime = new HookRuntimeService()
+        await runtime.ensureReady()
+        await runHandler(runtime, 'claude', { session_id: 's', cwd: '/p', hook_event_name: 'UserPromptSubmit', prompt })
+        return (await lastEmitted(runtime)).stop_task_id
+    }
+
+    it('names the agent that was killed', async () => {
+        expect(await emit(notice('killed'))).toBe('a5149d9a90827da33')
+    })
+
+    it('is empty for an agent that failed, which fires its own stop', async () => {
+        expect(await emit(notice('failed'))).toBe('')
+    })
+
+    it('names the task on both hooks of a TaskStop call', async () => {
+        for (const event of ['PreToolUse', 'PostToolUse']) {
+            const runtime = new HookRuntimeService()
+            await runtime.ensureReady()
+            await runHandler(runtime, 'claude', { session_id: 's', cwd: '/p', hook_event_name: event, tool_name: 'TaskStop', tool_input: { task_id: 'a1' }, tool_response: { message: 'Successfully stopped task: a1', task_id: 'a1' } })
+            expect((await lastEmitted(runtime)).stop_task_id).toBe('a1')
+        }
+    })
+
+    it('is empty for an agent that completed, whatever its summary says', async () => {
+        expect(await emit(notice('completed'))).toBe('')
+        expect(await emit(notice('completed', '<status>killed</status>'))).toBe('')
+    })
+
+    it('is empty for an ordinary prompt, even one quoting a notice', async () => {
+        expect(await emit('hi')).toBe('')
+        expect(await emit('what does this mean?\n' + notice('killed'))).toBe('')
+    })
+})

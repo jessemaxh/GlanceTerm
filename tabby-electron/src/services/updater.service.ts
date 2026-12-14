@@ -43,8 +43,8 @@ export class ElectronUpdaterService extends UpdaterService {
             this.logger.info('No updates')
         })
 
-        this.electron.ipcRenderer.on('updater:error', err => {
-            this.logger.error(err)
+        this.electron.ipcRenderer.on('updater:error', (_event, message: string) => {
+            this.logger.error(`Update failed: ${message}`)
             this.electronUpdaterAvailable = false
         })
 
@@ -78,9 +78,9 @@ export class ElectronUpdaterService extends UpdaterService {
                     cancel()
                     resolve(this.downloaded)
                 }
-                const onError = (err) => {
+                const onError = (_event, message: string) => {
                     cancel()
-                    reject(err)
+                    reject(new Error(message))
                 }
                 cancel = () => {
                     this.electron.ipcRenderer.off('updater:error', onError)

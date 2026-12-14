@@ -328,11 +328,32 @@ if [ "\$EVENT" = "PostToolUse" ] && [ "\$TOOL_NAME" = "Monitor" ]; then
     [ -z "\$MONITOR_TIMEOUT_MS" ] && MONITOR_TIMEOUT_MS=0
 fi
 STOP_TASK_ID=""
-if [ "\$EVENT" = "PreToolUse" ] && [ "\$TOOL_NAME" = "TaskStop" ]; then
+# Both hooks of the call: an agent can start one more tool between the two, and
+# that line lands after the first.
+if [ "\$TOOL_NAME" = "TaskStop" ] && { [ "\$EVENT" = "PreToolUse" ] || [ "\$EVENT" = "PostToolUse" ]; }; then
     STOP_TASK_ID=$(extract task_id)
     if [ -z "\$STOP_TASK_ID" ]; then
         STOP_TASK_ID=$(extract taskId)
     fi
+fi
+# Claude can also end an agent itself, e.g. when the auto mode check keeps
+# failing. No SubagentStop fires for that (0 of 6 killed agents, 2026-12-14); the
+# only sign is the notice it hands the main agent as a prompt:
+#   <task-notification>\\n<task-id>ID</task-id>...<status>killed</status>...
+# The prompt must START with the notice, and only the part before <summary> is
+# read, so quoting one in a message does nothing. Other statuses are left alone:
+# those agents did fire their stop, and may be working again by now.
+if [ "\$EVENT" = "UserPromptSubmit" ]; then
+    NOTICE=$(printf '%s' "\$PAYLOAD" | tr '\\n' ' ' \\
+        | grep -o '"prompt"[[:space:]]*:[[:space:]]*"<task-notification>.*' \\
+        | sed 's/<summary>.*//')
+    case "\$NOTICE" in
+        *'<status>killed</status>'*)
+            STOP_TASK_ID=$(printf '%s' "\$NOTICE" \\
+                | grep -oE '<task-id>[A-Za-z0-9_-]+</task-id>' | head -1 \\
+                | sed 's/<[^>]*>//g')
+            ;;
+    esac
 fi
 
 # Background-shell indicator: set BG=1 when this is a PreToolUse for the
@@ -662,13 +683,20 @@ if ([string]$json.hook_event_name -eq "PostToolUse" -and $toolName -eq "Monitor"
     }
 }
 $stopTaskId = ""
-if ([string]$json.hook_event_name -eq "PreToolUse" -and $toolName -eq "TaskStop") {
+if ([string]$json.hook_event_name -in @("PreToolUse", "PostToolUse") -and $toolName -eq "TaskStop") {
     if ($json.tool_input) {
         if ($json.tool_input.task_id) {
             $stopTaskId = [string]$json.tool_input.task_id
         } elseif ($json.tool_input.taskId) {
             $stopTaskId = [string]$json.tool_input.taskId
         }
+    }
+}
+# An agent Claude ended itself — see HANDLER_SH.
+if ([string]$json.hook_event_name -eq "UserPromptSubmit" -and $json.prompt -and ([string]$json.prompt).StartsWith("<task-notification>")) {
+    $notice = ([string]$json.prompt -split "<summary>")[0]
+    if ($notice -match "<status>killed</status>" -and $notice -match "<task-id>([A-Za-z0-9_-]+)</task-id>") {
+        $stopTaskId = $Matches[1]
     }
 }
 
