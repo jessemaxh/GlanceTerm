@@ -476,6 +476,16 @@ export function reduceSubagentSet (
 }
 
 /**
+ * The task a TaskStop call is about to stop, '' for any other event. It may be
+ * an agent, a monitor or a shell. Claude fires no SubagentStop for an agent
+ * stopped this way (9 of 10 in a real machine's hook logs), so this call is the
+ * only sign that it ended.
+ */
+export function killedAgentId (ev: { event: string, tool_name?: string, stop_task_id?: string }): string {
+    return ev.event === 'PreToolUse' && ev.tool_name === 'TaskStop' ? ev.stop_task_id ?? '' : ''
+}
+
+/**
  * Did this event end the tab's session, taking its agents, monitors and
  * shells with it? Compaction fires a SessionStart too, but the session — and
  * everything it runs in the background — carries on. An `agent_id` means a
@@ -711,8 +721,8 @@ export class HookWatcherService implements OnDestroy {
      * and contained the same way as workflow agents:
      *   1. Only agents this tab spawned or resumed and then saw stop — an
      *      unknown agent_id is never counted (the orphan-id leak).
-     *   2. Only after the 60 s tombstone, so the trailing event many agents
-     *      emit right after their stop does not revive them.
+     *   2. Within 60 s of the stop only when it starts a real tool, so the
+     *      handback many agents log right after their stop does not revive them.
      *   3. Never on a tab with a workflow running; those agents are tracked
      *      separately.
      * Removed by the agent's next stop, a spawn or resume of the same id, a
@@ -1006,6 +1016,13 @@ export class HookWatcherService implements OnDestroy {
                 }
             }
         }
+        // Killed by TaskStop: gone, see `killedAgentId`. Noted as stopped, so it
+        // is counted again should it turn out to be alive.
+        const killed = killedAgentId(parsed)
+        if (killed && woken?.delete(killed)) {
+            this.noteStopped(tabId, killed, eventAt)
+            changed = true
+        }
         const agentId = parsed.agent_id
         if (!agentId) {
             return changed
@@ -1029,9 +1046,15 @@ export class HookWatcherService implements OnDestroy {
             return changed
         }
         const stopTs = this.stoppedAgents.get(tabId)?.get(agentId)
+        // Right after a stop, only the start of a real tool call is proof of a
+        // wake-up: the handback that ends an agent's turn is often logged just
+        // after its stop. In the hook logs of a real machine (2026-12-14) all
+        // ~1200 events trailing a final stop were SubagentHandback, and every
+        // agent that started another tool within 60 s went on to a later stop.
+        const startsWork = parsed.event === 'PreToolUse' && parsed.tool_name !== 'SubagentHandback'
         if (
             stopTs === undefined
-            || eventAt - stopTs <= SUBAGENT_TOMBSTONE_TTL_MS
+            || eventAt - stopTs <= SUBAGENT_TOMBSTONE_TTL_MS && !startsWork
             || !!this.liveAgentIds.get(tabId)?.has(agentId)
             || this.isWorkflowRunning(tabId)
             || parsed.agent_type === 'workflow-subagent'
@@ -1958,6 +1981,11 @@ export class HookWatcherService implements OnDestroy {
                 && (parsed.event === 'SubagentStop' || parsed.event === 'StopFailure')
             ) {
                 events.push({ kind: 'stop', agentId: parsed.agent_id })
+            }
+            const killed = killedAgentId(parsed)
+            if (killed && this.liveAgentIds.get(parsed.tab_id)?.has(killed)) {
+                events.push({ kind: 'stop', agentId: killed })
+                this.noteStopped(parsed.tab_id, killed, eventAt)
             }
             // WORKFLOW agents — tracked in their own map, passively, because
             // they never emit a spawn signal. See `workflowAgents` for the
