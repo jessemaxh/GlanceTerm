@@ -64,7 +64,7 @@
 另一台设备上什么都不用装。
 
 <p align="center">
-  <img src="assets/screenshots/remote-web.png" alt="GlanceTerm 远程访问:桌面浏览器和手机" width="900">
+  <img src="assets/screenshots/remote-web.png" alt="GlanceTerm 在家里的 Mac mini 上运行，用平板、手机和笔记本的浏览器远程控制" width="900">
 </p>
 
 - **默认关闭。** 在侧栏 ⚙ → **Remote Access** 里打开,设置用户名和密码。
