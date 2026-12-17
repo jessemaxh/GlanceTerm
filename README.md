@@ -66,7 +66,7 @@ computer** — see every tab, open one, and type into it. Nothing to install on 
 other device.
 
 <p align="center">
-  <img src="assets/screenshots/remote-web.png" alt="GlanceTerm remote access in a desktop browser and on a phone" width="900">
+  <img src="assets/screenshots/remote-web.png" alt="GlanceTerm running on a Mac mini at home, remotely controlled from a browser on a tablet, a phone and a laptop" width="900">
 </p>
 
 - **Off by default.** Turn it on in the sidebar ⚙ → **Remote Access** and set a username + password.
