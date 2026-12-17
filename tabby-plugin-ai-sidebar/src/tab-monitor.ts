@@ -1496,7 +1496,12 @@ export class TabMonitor implements OnDestroy {
             // Heuristic suppressed: trust the hook. A long-lived child of
             // aiPid that the hook never tagged as bg=1 is a synchronous
             // Bash (xcodebuild / npm install / …), not a bg job.
-            return confirmed.size
+            //
+            // Unless Claude moved it to the background itself once it outran
+            // its timeout. Such a shell never had a bg=1 arrival to claim, so
+            // its pid is not in `confirmed`; HookWatcher tracks it by the task
+            // id Claude returned instead, and the two sets do not overlap.
+            return confirmed.size + (tabId ? this.hooks.getAutoBgShellInFlight(tabId) : 0)
         }
 
         // Fallback (no adapter / non-bg-signalling adapter / hooks not yet

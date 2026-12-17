@@ -1,0 +1,539 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { spawn } from 'child_process'
+import * as fsSync from 'fs'
+import * as fs from 'fs/promises'
+import * as os from 'os'
+import * as path from 'path'
+
+import { HookRuntimeService } from '../hook-runtime.service'
+import { reportedLiveTaskIds } from '../hook-watcher.service'
+import { ReplayHarness, TraceEvent } from './replay/harness'
+
+/**
+ * Background shells tracked by Claude's own task id.
+ *
+ * The bug (2026-12-16, a real tab): a background subagent ran foreground Bash
+ * wait loops, Claude moved each to the background after 180 s, the subagent
+ * ended its turn "waiting on its own background work" and the row read "ready"
+ * while the shells — and so the work — were still running.
+ *
+ * The first half runs the REAL handler on payloads captured from Claude Code
+ * 2.1.347 (replay/fixtures/real-bg-task-payloads.json); the second half folds
+ * log lines through the watcher.
+ */
+
+// Each handler run is a process spawn; several of them per test.
+vi.setConfig({ testTimeout: 60_000 })
+
+interface Fixture { explicit: Record<string, any>[], autoMain: Record<string, any>[], subagentWake: Record<string, any>[] }
+const FIXTURE: Fixture = JSON.parse(
+    fsSync.readFileSync(path.join(process.cwd(), 'src/__tests__/replay/fixtures/real-bg-task-payloads.json'), 'utf8'),
+)
+
+const TAB = '44444444-4444-4444-8444-444444444444'
+let oldHome = process.env.HOME
+let oldUserProfile = process.env.USERPROFILE
+let tempHome = ''
+
+beforeEach(async () => {
+    oldHome = process.env.HOME
+    oldUserProfile = process.env.USERPROFILE
+    tempHome = await fs.mkdtemp(path.join(os.tmpdir(), 'glanceterm-bg-task-'))
+    process.env.HOME = tempHome
+    process.env.USERPROFILE = tempHome
+})
+
+afterEach(async () => {
+    process.env.HOME = oldHome
+    process.env.USERPROFILE = oldUserProfile
+    await fs.rm(tempHome, { recursive: true, force: true })
+})
+
+function runHandler (handlerPath: string, home: string, payload: unknown): Promise<void> {
+    // Not the CLAUDE_PID of a Claude Code this suite may be running inside.
+    const env: Record<string, string | undefined> = { ...process.env, HOME: home, GLANCETERM_TAB_ID: TAB }
+    delete env.CLAUDE_PID
+    return new Promise<void>((resolve, reject) => {
+        const child = spawn(handlerPath, ['claude'], { env, stdio: ['pipe', 'pipe', 'pipe'] })
+        child.on('error', reject)
+        child.on('close', code => code === 0 ? resolve() : reject(new Error(`handler exited ${code}`)))
+        child.stdin.end(typeof payload === 'string' ? payload : JSON.stringify(payload))
+    })
+}
+
+/** Run the real POSIX handler on each payload; return the lines it logged. */
+async function handle (...payloads: unknown[]): Promise<TraceEvent[]> {
+    const runtime = new HookRuntimeService()
+    await runtime.ensureReady()
+    for (const payload of payloads) {
+        await runHandler(runtime.shHandlerPath, tempHome, payload)
+    }
+    const raw = await fs.readFile(path.join(runtime.stateDir, `${TAB}.log`), 'utf8')
+    return raw.split('\n').filter(Boolean).map(l => JSON.parse(l))
+}
+
+const find = (seq: Record<string, any>[], event: string, pick: (p: Record<string, any>) => boolean = () => true): Record<string, any> => {
+    const hit = seq.find(p => p.hook_event_name === event && pick(p))
+    if (!hit) {
+        throw new Error(`fixture has no ${event}`)
+    }
+    return hit
+}
+
+describe('real sh handler — background shell fields, on captured payloads', () => {
+    it('reads the task id of a shell the agent asked to run in the background', async () => {
+        const [pre, post] = await handle(
+            find(FIXTURE.explicit, 'PreToolUse'),
+            find(FIXTURE.explicit, 'PostToolUse'),
+        )
+        expect(pre).toMatchObject({ event: 'PreToolUse', tool_name: 'Bash', bg: 1, bg_task_id: '' })
+        expect(post).toMatchObject({ event: 'PostToolUse', tool_name: 'Bash', bg: 1, bg_task_id: 'bz9czaof3', agent_id: '' })
+    })
+
+    it('reads the task id of a foreground command Claude moved to the background', async () => {
+        const [pre, post] = await handle(
+            find(FIXTURE.autoMain, 'PreToolUse'),
+            find(FIXTURE.autoMain, 'PostToolUse'),
+        )
+        expect(pre).toMatchObject({ bg: 0, bg_task_id: '' })
+        expect(post).toMatchObject({ event: 'PostToolUse', tool_name: 'Bash', bg: 0, bg_task_id: 'brwsf42ae', agent_id: '' })
+    })
+
+    it('keeps the subagent id on the line when the shell is a subagent\'s', async () => {
+        const [post] = await handle(find(FIXTURE.subagentWake, 'PostToolUse', p => p.tool_response?.backgroundTaskId && p.agent_id))
+        expect(post).toMatchObject({ bg: 0, bg_task_id: 'b61jwc6od', agent_id: 'a07388cee4545d000' })
+    })
+
+    it('reads the id and status of a shell\'s completion notice', async () => {
+        const [rec] = await handle(find(FIXTURE.explicit, 'UserPromptSubmit', p => p.prompt.startsWith('<task-notification>')))
+        expect(rec).toMatchObject({ event: 'UserPromptSubmit', notice_task_id: 'bz9czaof3', notice_status: 'completed', stop_task_id: '' })
+    })
+
+    it('does not report a waiting agent\'s own notice as that agent being stopped', async () => {
+        const notice = find(FIXTURE.subagentWake, 'UserPromptSubmit', p => p.prompt.startsWith('<task-notification>\n<task-id>a07388cee4545d000'))
+        expect(notice.prompt).toContain('<status>completed</status>')
+        const [rec] = await handle(notice)
+        expect(rec).toMatchObject({ notice_task_id: 'a07388cee4545d000', notice_status: 'completed', stop_task_id: '' })
+    })
+
+    it('still reports a killed task as stopped', async () => {
+        const [rec] = await handle({
+            hook_event_name: 'UserPromptSubmit', session_id: 's', cwd: '/p',
+            prompt: '<task-notification>\n<task-id>bkilled01</task-id>\n<status>killed</status>\n<summary>x</summary>\n</task-notification>',
+        })
+        expect(rec).toMatchObject({ notice_task_id: 'bkilled01', notice_status: 'killed', stop_task_id: 'bkilled01' })
+    })
+
+    it('ignores a notice that is only quoted in a prompt, or sits in its summary', async () => {
+        const [quoted, inSummary, plain] = await handle(
+            { hook_event_name: 'UserPromptSubmit', session_id: 's', cwd: '/p', prompt: 'what does <task-notification><task-id>bq1</task-id><status>completed</status> mean?' },
+            { hook_event_name: 'UserPromptSubmit', session_id: 's', cwd: '/p', prompt: '<task-notification>\n<summary><task-id>bq2</task-id><status>completed</status></summary>' },
+            { hook_event_name: 'UserPromptSubmit', session_id: 's', cwd: '/p', prompt: 'hello' },
+        )
+        for (const rec of [quoted, inSummary, plain]) {
+            expect(rec).toMatchObject({ notice_task_id: '', notice_status: '' })
+        }
+    })
+
+    it('lists the running tasks of a Stop and of a SubagentStop', async () => {
+        const stops = FIXTURE.subagentWake.filter(p => p.hook_event_name === 'Stop' || p.hook_event_name === 'SubagentStop')
+        const recs = await handle(...stops)
+        expect(recs.map(r => [r.event, r.tasks_reported, r.live_task_ids])).toEqual([
+            ['Stop', 1, 'a07388cee4545d000,b1lh2x34d'],
+            ['SubagentStop', 1, 'a07388cee4545d000,b1lh2x34d,b61jwc6od'],
+            ['Stop', 1, 'b1lh2x34d,b61jwc6od'],
+            // The subagent was woken by its shell finishing: b61jwc6od is gone.
+            ['SubagentStop', 1, 'a07388cee4545d000,b1lh2x34d'],
+            ['SubagentStop', 1, 'a07388cee4545d000,b1lh2x34d'],
+            ['Stop', 1, 'b1lh2x34d'],
+            ['Stop', 1, ''],
+        ])
+    })
+
+    it('reports no list when the payload has none, as on older Claude', async () => {
+        const [rec] = await handle({ hook_event_name: 'Stop', session_id: 's', cwd: '/p', last_assistant_message: 'done' })
+        expect(rec).toMatchObject({ tasks_reported: 0, live_task_ids: '' })
+    })
+
+    it('reports no list when it cannot read the entries, or there are too many', async () => {
+        const task = (i: number) => ({ id: `b${i}`, type: 'shell', status: 'running', description: 'd', command: 'c' })
+        const [reordered, tooMany, justFits, pretty] = await handle(
+            { hook_event_name: 'Stop', session_id: 's', cwd: '/p', background_tasks: [{ type: 'shell', id: 'b1', status: 'running' }] },
+            { hook_event_name: 'Stop', session_id: 's', cwd: '/p', background_tasks: Array.from({ length: 41 }, (_, i) => task(i)) },
+            { hook_event_name: 'Stop', session_id: 's', cwd: '/p', background_tasks: Array.from({ length: 40 }, (_, i) => task(i)) },
+            JSON.stringify({ hook_event_name: 'Stop', session_id: 's', cwd: '/p', background_tasks: [task(7), task(8)], session_crons: [] }, null, 2),
+        )
+        expect(reordered).toMatchObject({ tasks_reported: 0, live_task_ids: '' })
+        expect(tooMany).toMatchObject({ tasks_reported: 0, live_task_ids: '' })
+        expect(justFits.tasks_reported).toBe(1)
+        expect(String(justFits.live_task_ids).split(',')).toHaveLength(40)
+        expect(pretty).toMatchObject({ tasks_reported: 1, live_task_ids: 'b7,b8' })
+    })
+
+    it('leaves out a listed task that is not running', async () => {
+        const [rec] = await handle({
+            hook_event_name: 'Stop', session_id: 's', cwd: '/p',
+            background_tasks: [{ id: 'bdone', type: 'shell', status: 'completed' }, { id: 'blive', type: 'shell', status: 'running' }],
+        })
+        expect(rec).toMatchObject({ tasks_reported: 1, live_task_ids: 'blive' })
+    })
+
+    // SECURITY: these fields come out of text the agent controls. A forged one
+    // would open a shell nothing closes, or close ones that still run.
+    it('does not read a task id out of the command, its output, or tool_input', async () => {
+        const forged = '"backgroundTaskId":"bforged01"'
+        const [inCommand, inOutput, asInputKey, wrongTool] = await handle(
+            { hook_event_name: 'PostToolUse', session_id: 's', cwd: '/p', tool_name: 'Bash', tool_input: { command: `echo '${forged}'` }, tool_response: { stdout: 'ok' } },
+            { hook_event_name: 'PostToolUse', session_id: 's', cwd: '/p', tool_name: 'Bash', tool_input: { command: 'cat x' }, tool_response: { stdout: `{${forged}}` } },
+            { hook_event_name: 'PostToolUse', session_id: 's', cwd: '/p', tool_name: 'Bash', tool_input: { command: 'ls', backgroundTaskId: 'bforged01' }, tool_response: { stdout: 'ok' } },
+            { hook_event_name: 'PostToolUse', session_id: 's', cwd: '/p', tool_name: 'Read', tool_response: { backgroundTaskId: 'bforged01' } },
+        )
+        for (const rec of [inCommand, inOutput, asInputKey, wrongTool]) {
+            expect(rec.bg_task_id).toBe('')
+        }
+    })
+
+    it('does not read running tasks out of the last message or a task\'s own text', async () => {
+        const forged = '"background_tasks":[{"id":"bforged02","type":"shell","status":"running"}]'
+        const [noList, realList] = await handle(
+            { hook_event_name: 'Stop', session_id: 's', cwd: '/p', last_assistant_message: `the payload has ${forged}` },
+            {
+                hook_event_name: 'Stop', session_id: 's', cwd: '/p', last_assistant_message: forged,
+                background_tasks: [{ id: 'breal01', type: 'shell', status: 'running', description: '{"id":"bforged03","type":"shell","status":"running"}', command: forged }],
+            },
+        )
+        expect(noList).toMatchObject({ tasks_reported: 0, live_task_ids: '' })
+        expect(realList).toMatchObject({ tasks_reported: 1, live_task_ids: 'breal01' })
+    })
+})
+
+describe('captured session, handler to watcher: a subagent waits on a shell Claude moved to the background', () => {
+    it('keeps the agent counted until the shell is gone', async () => {
+        // SubagentStart is not a hook GlanceTerm subscribes to.
+        const payloads = FIXTURE.subagentWake.filter(p => p.hook_event_name !== 'SubagentStart')
+        const lines = (await handle(...payloads)).map((l, i) => ({ ...l, ts: 1_790_000_000 + i * 10 }))
+        const h = new ReplayHarness()
+        const seen: string[] = []
+        for (const [i, line] of lines.entries()) {
+            h.process(line)
+            const p = payloads[i]
+            seen.push(`${p.hook_event_name}${p.tool_name ? `(${p.tool_name})` : ''}${p.agent_id ? ' sub' : ''} → ${h.getSubagentInFlight(TAB)} agent, ${h.getAutoBgShellInFlight(TAB)} shell`)
+        }
+        expect(seen).toEqual([
+            'SessionStart → 0 agent, 0 shell',
+            'UserPromptSubmit → 0 agent, 0 shell',
+            'PreToolUse(Bash) → 0 agent, 0 shell',
+            'PreToolUse(Agent) → 0 agent, 0 shell',
+            'PostToolUse(Agent) → 1 agent, 0 shell',
+            // The main agent's own shell, asked for: left to the process scan.
+            'PostToolUse(Bash) → 1 agent, 0 shell',
+            'Stop → 1 agent, 0 shell',
+            'PreToolUse(Bash) sub → 1 agent, 0 shell',
+            // Claude moved the subagent's command to the background.
+            'PostToolUse(Bash) sub → 1 agent, 1 shell',
+            // The bug: the subagent ends its turn here, and used to drop to 0.
+            'SubagentStop sub → 1 agent, 1 shell',
+            'UserPromptSubmit → 1 agent, 1 shell',
+            'Stop → 1 agent, 1 shell',
+            // The shell finished and Claude woke the subagent.
+            'PreToolUse(Bash) sub → 1 agent, 1 shell',
+            'PostToolUse(Bash) sub → 1 agent, 1 shell',
+            // Its stop no longer lists the shell: done.
+            'SubagentStop sub → 0 agent, 0 shell',
+            'PreToolUse(SubagentHandback) sub → 0 agent, 0 shell',
+            'PostToolUse(SubagentHandback) sub → 0 agent, 0 shell',
+            'SubagentStop sub → 0 agent, 0 shell',
+            'UserPromptSubmit → 0 agent, 0 shell',
+            'Stop → 0 agent, 0 shell',
+            'UserPromptSubmit → 0 agent, 0 shell',
+            'Stop → 0 agent, 0 shell',
+            'SessionEnd → 0 agent, 0 shell',
+        ])
+    })
+})
+
+// ── Watcher folds ────────────────────────────────────────────────────────────
+
+const AGENT = 'ae3f3d5b24b7176ba'
+const OTHER = 'a5c07e1600000000a'
+const T0 = 1_790_000_000 // seconds
+
+const ev = (e: Partial<TraceEvent>): TraceEvent => ({ tab_id: TAB, agent: 'claude', event: 'PostToolUse', ts: T0, ...e } as TraceEvent)
+const spawnAgent = (id: string, ts: number) => ev({ tool_name: 'Agent', spawn_agent_id: id, ts })
+/** PostToolUse(Bash) that left shell `id` in the background. */
+const bgShell = (id: string, ts: number, by = '', asked = false) => ev({ tool_name: 'Bash', bg_task_id: id, bg: asked ? 1 : 0, agent_id: by, ts })
+const tool = (agentId: string, ts: number) => ev({ event: 'PreToolUse', tool_name: 'Bash', agent_id: agentId, ts })
+const subStop = (agentId: string, ts: number, running?: string[]) => ev({
+    event: 'SubagentStop', agent_id: agentId, ts,
+    ...running ? { tasks_reported: 1, live_task_ids: running.join(',') } : {},
+})
+const mainStop = (ts: number, running?: string[]) => ev({
+    event: 'Stop', ts,
+    ...running ? { tasks_reported: 1, live_task_ids: running.join(',') } : {},
+})
+const notice = (id: string, status: string, ts: number) => ev({ event: 'UserPromptSubmit', notice_task_id: id, notice_status: status, ts })
+
+/** Subagent spawned at T0, its command moved to the background at T0+180, turn
+ *  ended at T0+200 with the shell still listed. */
+function waitingSubagent (listed = true) {
+    const h = new ReplayHarness()
+    h.process(spawnAgent(AGENT, T0))
+    h.process(tool(AGENT, T0 + 1))
+    h.process(bgShell('b1zcu1d05', T0 + 180, AGENT))
+    h.process(subStop(AGENT, T0 + 200, listed ? [AGENT, 'b1zcu1d05'] : undefined))
+    return h
+}
+
+describe('a subagent that stopped with a background shell of its own', () => {
+    it('stays counted after its stop, through the main agent\'s notice and stop', () => {
+        const h = waitingSubagent()
+        expect(h.liveAgentIdsFor(TAB).size).toBe(0)
+        expect(h.getSubagentInFlight(TAB)).toBe(1)
+        // "Agent … is waiting on its own background work" — same id as the agent.
+        h.process(notice(AGENT, 'completed', T0 + 201))
+        h.process(mainStop(T0 + 205, ['b1zcu1d05']))
+        expect(h.getSubagentInFlight(TAB)).toBe(1)
+    })
+
+    it('is counted once while it works again, and released when its stop no longer lists the shell', () => {
+        const h = waitingSubagent()
+        h.process(tool(AGENT, T0 + 400))
+        expect(h.getSubagentInFlight(TAB)).toBe(1)
+        h.process(subStop(AGENT, T0 + 420, [AGENT]))
+        expect(h.getSubagentInFlight(TAB)).toBe(0)
+        expect(h.getAutoBgShellInFlight(TAB)).toBe(0)
+    })
+
+    it('stays counted when it wakes and stops with another shell still running', () => {
+        const h = waitingSubagent()
+        h.process(bgShell('bsecond01', T0 + 190, AGENT)) // logged late; same turn
+        h.process(tool(AGENT, T0 + 400))
+        h.process(subStop(AGENT, T0 + 420, [AGENT, 'bsecond01']))
+        expect(h.getSubagentInFlight(TAB)).toBe(1)
+        expect(h.getAutoBgShellInFlight(TAB)).toBe(1)
+        h.process(tool(AGENT, T0 + 600))
+        h.process(subStop(AGENT, T0 + 620, [AGENT]))
+        expect(h.getSubagentInFlight(TAB)).toBe(0)
+    })
+
+    it('is released by any later stop that no longer lists the shell', () => {
+        const h = waitingSubagent()
+        h.process(mainStop(T0 + 300, []))
+        expect(h.getSubagentInFlight(TAB)).toBe(0)
+    })
+
+    it('is released when the shell is stopped with TaskStop', () => {
+        const h = waitingSubagent()
+        h.process(ev({ event: 'PreToolUse', tool_name: 'TaskStop', stop_task_id: 'b1zcu1d05', ts: T0 + 300 }))
+        expect(h.getSubagentInFlight(TAB)).toBe(0)
+    })
+
+    it('is released, with its shells, when the agent itself is stopped', () => {
+        const h = waitingSubagent()
+        h.process(ev({ event: 'PreToolUse', tool_name: 'TaskStop', stop_task_id: AGENT, ts: T0 + 300 }))
+        expect(h.getSubagentInFlight(TAB)).toBe(0)
+        expect(h.getAutoBgShellInFlight(TAB)).toBe(0)
+    })
+
+    it('is released after 30 minutes if nothing ever says the shell ended', () => {
+        const h = waitingSubagent()
+        h.setNow((T0 + 180) * 1000 + 29 * 60_000)
+        expect(h.getSubagentInFlight(TAB)).toBe(1)
+        h.setNow((T0 + 180) * 1000 + 31 * 60_000)
+        expect(h.getSubagentInFlight(TAB)).toBe(0)
+        expect(h.getAutoBgShellInFlight(TAB)).toBe(0)
+    })
+
+    it('is not held any longer by stops that keep listing the shell', () => {
+        const h = waitingSubagent()
+        h.process(mainStop(T0 + 25 * 60, ['b1zcu1d05']))
+        h.setNow((T0 + 180) * 1000 + 31 * 60_000)
+        expect(h.getSubagentInFlight(TAB)).toBe(0)
+    })
+
+    it('is counted once, not twice, when a SendMessage resumes it', () => {
+        const h = waitingSubagent()
+        h.process(ev({ tool_name: 'SendMessage', resumed_agent_id: AGENT, ts: T0 + 300 }))
+        expect(h.getSubagentInFlight(TAB)).toBe(1)
+        h.process(subStop(AGENT, T0 + 320, [AGENT, 'b1zcu1d05']))
+        expect(h.getSubagentInFlight(TAB)).toBe(1) // shell still running
+        h.process(subStop(AGENT, T0 + 400, [AGENT]))
+        expect(h.getSubagentInFlight(TAB)).toBe(0)
+    })
+
+    it('survives the main agent compacting, and a compaction of its own', () => {
+        const h = waitingSubagent()
+        h.process(ev({ event: 'SessionStart', source: 'compact', ts: T0 + 300 }))
+        h.process(ev({ event: 'SessionStart', source: 'compact', agent_id: AGENT, ts: T0 + 301 }))
+        expect(h.getSubagentInFlight(TAB)).toBe(1)
+        expect(h.getAutoBgShellInFlight(TAB)).toBe(1)
+    })
+
+    it('is forgotten when the session ends, or on "Reset agent status"', () => {
+        const ended = waitingSubagent()
+        ended.process(ev({ event: 'SessionStart', source: 'clear', ts: T0 + 300 }))
+        expect(ended.getSubagentInFlight(TAB)).toBe(0)
+        expect(ended.getAutoBgShellInFlight(TAB)).toBe(0)
+
+        const reset = waitingSubagent()
+        expect(reset.watcher.clearSideChannel(TAB)).toBe(true)
+        expect(reset.getSubagentInFlight(TAB)).toBe(0)
+        expect(reset.getAutoBgShellInFlight(TAB)).toBe(0)
+    })
+
+    it('holds for a shell the subagent asked to run in the background too', () => {
+        const h = new ReplayHarness()
+        h.process(spawnAgent(AGENT, T0))
+        h.process(bgShell('basked001', T0 + 5, AGENT, true))
+        h.process(subStop(AGENT, T0 + 20, [AGENT, 'basked001']))
+        expect(h.getSubagentInFlight(TAB)).toBe(1)
+        // …but the badge leaves that one to the process scan.
+        expect(h.getAutoBgShellInFlight(TAB)).toBe(0)
+    })
+
+    it('counts two waiting agents separately, and each only once', () => {
+        const h = waitingSubagent()
+        h.process(bgShell('bsecond01', T0 + 185, AGENT))
+        h.process(spawnAgent(OTHER, T0 + 210))
+        h.process(bgShell('bother001', T0 + 400, OTHER))
+        h.process(subStop(OTHER, T0 + 410, [OTHER, 'b1zcu1d05', 'bsecond01', 'bother001']))
+        expect(h.getSubagentInFlight(TAB)).toBe(2)
+        expect(h.getAutoBgShellInFlight(TAB)).toBe(3)
+    })
+
+    it('never holds an agent this tab did not see running', () => {
+        const h = new ReplayHarness()
+        h.process(bgShell('borphan01', T0, 'orphan00000000000'))
+        h.process(subStop('orphan00000000000', T0 + 10, ['borphan01']))
+        expect(h.getSubagentInFlight(TAB)).toBe(0)
+    })
+})
+
+describe('a stop\'s list of running tasks', () => {
+    it('closes a shell that finished within the same second as its owner\'s stop', () => {
+        const h = new ReplayHarness()
+        h.process(spawnAgent(AGENT, T0))
+        h.process(bgShell('bquick001', T0 + 5, AGENT, true))
+        h.process(subStop(AGENT, T0 + 5, [AGENT]))
+        expect(h.getSubagentInFlight(TAB)).toBe(0)
+    })
+
+    it('from another agent does not close a shell that only just went to the background', () => {
+        const h = new ReplayHarness()
+        h.process(spawnAgent(AGENT, T0))
+        h.process(bgShell('bfresh001', T0 + 50, AGENT))
+        // Built an instant before the shell existed, logged just after it.
+        h.process(mainStop(T0 + 50, [AGENT]))
+        expect(h.getAutoBgShellInFlight(TAB)).toBe(1)
+        h.process(subStop(AGENT, T0 + 60, [AGENT, 'bfresh001']))
+        expect(h.getSubagentInFlight(TAB)).toBe(1)
+    })
+
+    it('is ignored when the handler could not read it', () => {
+        expect(reportedLiveTaskIds({ tasks_reported: 0, live_task_ids: '' })).toBeNull()
+        expect(reportedLiveTaskIds({})).toBeNull()
+        expect(reportedLiveTaskIds({ tasks_reported: 1, live_task_ids: '' })).toEqual(new Set())
+        expect(reportedLiveTaskIds({ tasks_reported: 1, live_task_ids: 'a,b' })).toEqual(new Set(['a', 'b']))
+    })
+})
+
+describe('without a list of running tasks (older Claude)', () => {
+    it('holds the agent, and releases it when it wakes and stops again', () => {
+        const h = waitingSubagent(false)
+        expect(h.getSubagentInFlight(TAB)).toBe(1)
+        h.process(tool(AGENT, T0 + 400))
+        expect(h.getSubagentInFlight(TAB)).toBe(1)
+        h.process(subStop(AGENT, T0 + 420))
+        expect(h.getSubagentInFlight(TAB)).toBe(0)
+    })
+
+    it('does not release it on the second stop Claude sends after the hand-back', () => {
+        const h = waitingSubagent(false)
+        h.process(ev({ event: 'PreToolUse', tool_name: 'SubagentHandback', agent_id: AGENT, ts: T0 + 200 }))
+        h.process(ev({ event: 'PostToolUse', tool_name: 'SubagentHandback', agent_id: AGENT, ts: T0 + 201 }))
+        h.process(subStop(AGENT, T0 + 201))
+        expect(h.getSubagentInFlight(TAB)).toBe(1)
+    })
+
+    it('keeps holding for a shell it started after waking', () => {
+        const h = waitingSubagent(false)
+        h.process(tool(AGENT, T0 + 400))
+        h.process(bgShell('bsecond01', T0 + 590, AGENT))
+        h.process(subStop(AGENT, T0 + 600))
+        expect(h.getSubagentInFlight(TAB)).toBe(1)
+        expect(h.getAutoBgShellInFlight(TAB)).toBe(1)
+    })
+
+    it('still expires after 30 minutes', () => {
+        const h = waitingSubagent(false)
+        h.setNow((T0 + 180) * 1000 + 31 * 60_000)
+        expect(h.getSubagentInFlight(TAB)).toBe(0)
+    })
+})
+
+describe('the main agent\'s own background shells', () => {
+    it('one Claude moved to the background shows on the badge until its notice', () => {
+        const h = new ReplayHarness()
+        h.process(bgShell('brwsf42ae', T0))
+        h.process(mainStop(T0 + 3, ['brwsf42ae']))
+        expect(h.getAutoBgShellInFlight(TAB)).toBe(1)
+        // Never holds the row at "working": shells are a badge, as before.
+        expect(h.getSubagentInFlight(TAB)).toBe(0)
+        h.process(notice('brwsf42ae', 'completed', T0 + 40))
+        expect(h.getAutoBgShellInFlight(TAB)).toBe(0)
+    })
+
+    it('is closed by a failed or killed notice, a TaskStop, or a stop that no longer lists it', () => {
+        for (const end of [
+            notice('bmain0001', 'failed', T0 + 40),
+            ev({ event: 'UserPromptSubmit', notice_task_id: 'bmain0001', notice_status: 'killed', stop_task_id: 'bmain0001', ts: T0 + 40 }),
+            ev({ event: 'PostToolUse', tool_name: 'TaskStop', stop_task_id: 'bmain0001', ts: T0 + 40 }),
+            mainStop(T0 + 40, []),
+        ]) {
+            const h = new ReplayHarness()
+            h.process(bgShell('bmain0001', T0))
+            h.process(end)
+            expect(h.getAutoBgShellInFlight(TAB)).toBe(0)
+        }
+    })
+
+    it('is not closed by a notice for some other task', () => {
+        const h = new ReplayHarness()
+        h.process(bgShell('bmain0001', T0))
+        h.process(notice('bother001', 'completed', T0 + 40))
+        expect(h.getAutoBgShellInFlight(TAB)).toBe(1)
+    })
+
+    it('one the agent asked for is left to the process scan, as before', () => {
+        const h = new ReplayHarness()
+        h.process(ev({ event: 'PreToolUse', tool_name: 'Bash', bg: 1, ts: T0 }))
+        h.process(bgShell('bz9czaof3', T0 + 1, '', true))
+        expect(h.getAutoBgShellInFlight(TAB)).toBe(0)
+        // The arrival TabMonitor matches to a pid is queued once, by the
+        // PreToolUse — the PostToolUse now also says bg: 1 and must not add one.
+        expect((h.watcher as any).pendingBgArrivals.get(TAB)).toHaveLength(1)
+    })
+
+    it('survives compaction and is dropped when the session ends', () => {
+        const h = new ReplayHarness()
+        h.process(bgShell('bmain0001', T0))
+        h.process(ev({ event: 'SessionStart', source: 'compact', ts: T0 + 10 }))
+        expect(h.getAutoBgShellInFlight(TAB)).toBe(1)
+        h.process(ev({ event: 'SessionEnd', ts: T0 + 20 }))
+        expect(h.getAutoBgShellInFlight(TAB)).toBe(0)
+    })
+})
+
+describe('log lines written before these fields existed', () => {
+    it('behave exactly as before', () => {
+        const h = new ReplayHarness()
+        h.process(spawnAgent(AGENT, T0))
+        h.process(ev({ event: 'PreToolUse', tool_name: 'Bash', agent_id: AGENT, bg: 1, ts: T0 + 1 }))
+        h.process(ev({ tool_name: 'Bash', agent_id: AGENT, ts: T0 + 2 }))
+        expect(h.getAutoBgShellInFlight(TAB)).toBe(0)
+        h.process(ev({ event: 'SubagentStop', agent_id: AGENT, ts: T0 + 10 }))
+        h.process(ev({ event: 'UserPromptSubmit', ts: T0 + 11 }))
+        h.process(ev({ event: 'Stop', ts: T0 + 12 }))
+        expect(h.getSubagentInFlight(TAB)).toBe(0)
+    })
+})

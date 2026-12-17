@@ -49,6 +49,8 @@ Adding a new agent means editing that file **and** adding a column here.
 | **Background-job indicator (`· N bg`)** |||||
 | Hook-anchored count (zero false positives) | ✅ | ❌ (Codex Bash bg-flag detection not implemented) | ❌ adapter | ❌ adapter |
 | Heuristic ≥2 s persistence fallback | ✅ (also active) | ❌ (suppressed: `spawnsNativeHelper()` true forces `hookAuthoritative` from t=0, and no Bash bg-flag is set → count stays 0) | 🧪 | ❌ (suppressed since `ce30262a`: like Codex, `spawnsNativeHelper()`+`signalsBgJobs()` force `hookAuthoritative` from t=0 and the plugin emits no bg signal → count stays 0) |
+| Shells the agent moved to the background itself (a foreground command that outran its timeout), tracked by task id | ✅ | ❌ | ❌ | ❌ |
+| A stopped subagent stays counted while a background shell of its own is still running (released by the next stop that no longer lists the shell, a TaskStop, or after 30 min) | ✅ | ❌ | ❌ | ❌ |
 | **Notifications** |||||
 | OS notification on `needs_permission` | ✅ | 🧪 (gated on PermissionRequest firing) | ❌ no needs_permission state yet | 🧪 (gated on `permission.asked`) |
 | OS notification on `working → idle` | ✅ | 🧪 (gated on Stop firing) | 🧪 (gated on `AfterAgent`) | 🧪 (gated on `session.idle`) |
