@@ -42,6 +42,9 @@ import { AppService, BaseTabComponent } from 'tabby-core'
  * out as soon as the tab leaves that state, i.e. once the user answers. A tab
  * in both sets counts once. The sidebar red dot stays "finished, unseen" only.
  */
+/** Kept in step with DOCK_BADGE_CHANNEL in app/lib/dockBadge.ts. */
+export const DOCK_BADGE_CHANNEL = 'dock-badge:set'
+
 @Injectable({ providedIn: 'root' })
 export class UnreadService implements OnDestroy {
     private unread = new Set<BaseTabComponent>()
@@ -53,7 +56,10 @@ export class UnreadService implements OnDestroy {
      * close. WeakMap so a tab destroyed before being read doesn't leak.
      */
     private clearListeners = new WeakMap<BaseTabComponent, Subscription>()
-    private dock: { setBadge: (s: string) => void } | null = null
+    /** Sends this window's count to the main process, which shows the sum of
+     *  all windows on the Dock (see app/lib/dockBadge.ts). Null off Electron. */
+    private ipc: { send: (channel: string, ...args: unknown[]) => void } | null = null
+    private sentCount = -1
     /** Tabs waiting on the user right now. Replaced whole by setWaiting(). */
     private waiting = new Set<BaseTabComponent>()
 
@@ -67,9 +73,11 @@ export class UnreadService implements OnDestroy {
         // listener so we don't leak a Subscription on a destroyed frontend.
         this.subs.push(this.app.tabRemoved$.subscribe(tab => this.clearTabAndChildren(tab)))
 
-        this.dock = resolveElectronDock()
-        // Push current value through to the dock so a stale badge from a
-        // previous run doesn't sit on the icon at startup.
+        try {
+            // Externalised by webpack, so a runtime require (see AutoUpdateService).
+            this.ipc = require('electron').ipcRenderer
+        } catch { /* not under Electron */ }
+        // Report 0 at once, so a count this window held before a reload goes away.
         this.subs.push(this.count$.subscribe(n => this.writeDockBadge(n)))
     }
 
@@ -110,7 +118,9 @@ export class UnreadService implements OnDestroy {
      */
     setWaiting (innerTabs: Iterable<BaseTabComponent>): void {
         const next = new Set(innerTabs)
-        if (next.size === this.waiting.size && [...next].every(t => this.waiting.has(t))) return
+        if (next.size === this.waiting.size && [...next].every(t => this.waiting.has(t))) {
+            return
+        }
         this.waiting = next
         this.emit()
     }
@@ -196,33 +206,24 @@ export class UnreadService implements OnDestroy {
     }
 
     private emit (): void {
+        // Fires on every change to either set, even when the total stays the
+        // same: the sidebar re-renders its red dots from this.
         let n = this.unread.size
-        for (const t of this.waiting) if (!this.unread.has(t)) n++
-        if (n !== this.subject.value) this.subject.next(n)
+        for (const t of this.waiting) {
+            if (!this.unread.has(t)) {
+                n++
+            }
+        }
+        this.subject.next(n)
     }
 
     private writeDockBadge (count: number): void {
-        if (!this.dock) return
-        try {
-            this.dock.setBadge(count > 0 ? String(count) : '')
-        } catch { /* dock APIs are macOS-only, swallow on others */ }
-    }
-}
-
-/**
- * Best-effort resolver for Electron's dock-badge API. Returns null on the web
- * build, on Linux/Windows (no dock), or if @electron/remote isn't reachable.
- * We deliberately avoid an import-time dependency on @electron/remote so the
- * plugin still loads on Tabby Web.
- */
-function resolveElectronDock (): { setBadge: (s: string) => void } | null {
-    try {
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        const remote = require('@electron/remote')
-        const dock = remote?.app?.dock
-        if (dock && typeof dock.setBadge === 'function') {
-            return dock
+        if (!this.ipc || count === this.sentCount) {
+            return
         }
-    } catch { /* not in electron */ }
-    return null
+        this.sentCount = count
+        try {
+            this.ipc.send(DOCK_BADGE_CHANNEL, count)
+        } catch { /* swallow */ }
+    }
 }

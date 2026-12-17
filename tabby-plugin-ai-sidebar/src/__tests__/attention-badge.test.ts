@@ -28,4 +28,12 @@ describe('needs-you tabs on the badge', () => {
         expect(unread.count).toBe(0)
         notifier.ngOnDestroy()
     })
+
+    it('counts a tab that already needs you when the window starts', () => {
+        const unread = new UnreadService({ tabRemoved$: new Subject() } as any)
+        const states = new BehaviorSubject<any[]>([st(a, TabStatus.NeedsPermission)])
+        const notifier = new AttentionNotifierService({ tabs: [] } as any, unread, { store: { ai: {} } } as any, { states$: states } as any)
+        expect(unread.count).toBe(1)
+        notifier.ngOnDestroy()
+    })
 })

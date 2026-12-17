@@ -14,6 +14,7 @@ import { pluginManager } from './pluginManager'
 import { PTYManager } from './pty'
 import { RemoteController } from './remote/controller'
 import { SpinWatchdog } from './spinWatchdog'
+import { DockBadge } from './dockBadge'
 import { updaterState, waitUntilStaged } from './updaterState'
 
 /* eslint-disable block-scoped-var */
@@ -28,6 +29,7 @@ export class Application {
     /** Remote browser access. Inert (no server, no observer) until enabled in settings. */
     readonly remoteAccess: RemoteController
     private spinWatchdog = new SpinWatchdog()
+    private dockBadge = new DockBadge()
     private windows: Window[] = []
     private cachedPlasmaVersion?: [number, number] | null
     private globalHotkey$ = new Subject<void>()
@@ -39,6 +41,7 @@ export class Application {
     constructor (private configStore: any) {
         remote.initialize()
         this.useBuiltinGraphics()
+        this.dockBadge.listen()
         this.ptyManager.init(this)
         this.remoteAccess = new RemoteController(this.ptyManager, (event, ...args) => this.broadcast(event, ...args))
 

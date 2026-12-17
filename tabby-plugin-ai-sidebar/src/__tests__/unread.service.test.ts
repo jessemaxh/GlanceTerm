@@ -82,10 +82,22 @@ describe('UnreadService', () => {
 
     it('writes the combined count to the Dock', () => {
         const badges: string[] = []
-        ;(svc as any).dock = { setBadge: (s: string) => badges.push(s) }
+        ;(svc as any).ipc = { send: (_c: string, n: number) => badges.push(String(n)) }
         svc.markReady(tab())
         svc.setWaiting([tab()])
         svc.setWaiting([])
         expect(badges).toEqual(['1', '2', '1'])
+    })
+
+    it('tells the sidebar when a tab is read, even if the total stays the same', () => {
+        const a = tab(); const b = tab()
+        svc.markReady(a)
+        svc.setWaiting([a, b])
+        const seen: number[] = []
+        const sub = svc.count$.subscribe(n => seen.push(n))
+        ;(svc as any).clearOnInteraction(a)
+        sub.unsubscribe()
+        expect(seen).toEqual([2, 2])
+        expect(svc.isUnread(a)).toBe(false)
     })
 })
