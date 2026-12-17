@@ -63,7 +63,7 @@ type FilterId = typeof FilterId[keyof typeof FilterId]
                     </svg>
                 </span>
                 <span class="sb-title">Glance<b>Term</b></span>
-                <span *ngIf="countAttn > 0" class="sb-attn"><span class="pip"></span>{{ countAttn }} need you</span>
+                <span *ngIf="countAttn > 0" class="sb-attn"><span class="pip"></span>{{ countAttn }} {{ countAttn === 1 ? 'needs' : 'need' }} you</span>
                 <span class="sb-grow"></span>
             </div>
 
@@ -198,7 +198,7 @@ type FilterId = typeof FilterId[keyof typeof FilterId]
             </div>
 
             <div *ngIf="visibleStates.length > 0" class="sb-footer">
-                <span *ngIf="countAttn > 0" class="stat attn-stat"><i></i>{{ countAttn }} need you</span>
+                <span *ngIf="countAttn > 0" class="stat attn-stat"><i></i>{{ countAttn }} {{ countAttn === 1 ? 'needs' : 'need' }} you</span>
                 <span *ngIf="countDone > 0" class="stat done-stat"><i></i>{{ countDone }} done</span>
                 <span class="stat work"><i></i>{{ countWorking }} working</span>
                 <span class="stat idle muted"><i></i>{{ countIdle }} idle</span>
