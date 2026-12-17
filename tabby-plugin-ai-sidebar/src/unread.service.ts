@@ -36,6 +36,11 @@ import { AppService, BaseTabComponent } from 'tabby-core'
  *
  * Tab close still clears (otherwise we'd leak strong refs to destroyed
  * tabs in `unread`).
+ *
+ * The toolbar and Dock count also include every tab that is waiting on the
+ * user right now ("needs you"). Those need no engagement to clear: they drop
+ * out as soon as the tab leaves that state, i.e. once the user answers. A tab
+ * in both sets counts once. The sidebar red dot stays "finished, unseen" only.
  */
 @Injectable({ providedIn: 'root' })
 export class UnreadService implements OnDestroy {
@@ -49,8 +54,10 @@ export class UnreadService implements OnDestroy {
      */
     private clearListeners = new WeakMap<BaseTabComponent, Subscription>()
     private dock: { setBadge: (s: string) => void } | null = null
+    /** Tabs waiting on the user right now. Replaced whole by setWaiting(). */
+    private waiting = new Set<BaseTabComponent>()
 
-    /** Latest count of unseen-ready tabs. Observable for any reactive consumer. */
+    /** Latest count of unseen-ready tabs plus tabs waiting on the user. Observable for any reactive consumer. */
     readonly count$: Observable<number> = this.subject.asObservable()
 
     constructor (
@@ -95,6 +102,17 @@ export class UnreadService implements OnDestroy {
      */
     clearForWorking (innerTab: BaseTabComponent): void {
         this.clearOnInteraction(innerTab)
+    }
+
+    /**
+     * The tabs that show "needs you" right now (all of them, each time). Any tab
+     * not in the list stops counting, closed tabs included.
+     */
+    setWaiting (innerTabs: Iterable<BaseTabComponent>): void {
+        const next = new Set(innerTabs)
+        if (next.size === this.waiting.size && [...next].every(t => this.waiting.has(t))) return
+        this.waiting = next
+        this.emit()
     }
 
     /** Sync check used by the sidebar template's red-dot binding. */
@@ -178,7 +196,9 @@ export class UnreadService implements OnDestroy {
     }
 
     private emit (): void {
-        this.subject.next(this.unread.size)
+        let n = this.unread.size
+        for (const t of this.waiting) if (!this.unread.has(t)) n++
+        if (n !== this.subject.value) this.subject.next(n)
     }
 
     private writeDockBadge (count: number): void {
