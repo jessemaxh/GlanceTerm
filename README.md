@@ -32,12 +32,12 @@
 
 Running 5+ **Claude Code / Codex / Gemini / opencode** sessions across tabs? Stop
 Cmd-Tabbing to figure out which one is done. GlanceTerm puts every tab in one
-**live-status side panel** — 🟢 working · 🔵 done & waiting · 🟠 needs permission —
+**live-status side panel** — 🟢 working · 🟠 needs you · 🔴 done · 🔵 idle —
 and **one click jumps you to the tab that needs you**.
 
 ## ✨ Highlights
 
-- 🟢 **Live status per tab** — working / done / needs-you, from each agent's **own hook events** (no polling, no screen-scraping, no false positives)
+- 🟢 **Live status per tab** — working / done / needs-you, from each agent's **own hook events** (no polling, no screen-scraping)
 - 🎯 **Click to jump** straight to the tab waiting on you
 - 🔄 **Restart-safe** — reopen and every agent resumes its *exact* prior session (`claude --resume`, `codex resume`, `opencode --session`)
 - 🤖 **Multi-agent** — Claude Code first-class & tested; Codex / Gemini CLI / opencode adapters too
@@ -47,17 +47,6 @@ and **one click jumps you to the tab that needs you**.
 - 📊 **Token usage** — in / cache / out per agent · session · project, with CSV export
 - 🛡️ **Opt-in auto-approve** (audit-logged, **off by default**) · 📸 **screenshot-to-paste** · split shell
 
-```
-┌────────────────┬──────────────────────────────────┐
-│  AI TABS       │   you@host ~/work/api $          │
-│ ● ai-backend   │   > what does this function do?  │
-│   working      │   ⏺ Reading src/handler.ts…      │
-│ ○ ai-frontend  │                                  │
-│   ready  •     │                                  │
-│ ◐ ai-tests     │                                  │
-│   needs you    │                                  │
-└────────────────┴──────────────────────────────────┘
-```
 
 ## 🌐 Remote access (opt-in)
 
@@ -93,7 +82,7 @@ brew install --cask jessemaxh/glanceterm/glanceterm
 
 **Linux** (x64) — from the [latest release](../../releases/latest): `.AppImage` · `.deb` · `.rpm` · `.pacman` · `.tar.gz`.
 
-**Windows** (x64) — `…-setup-x64.exe` or portable `.zip` from the [latest release](../../releases/latest). ⚠️ Unsigned → SmartScreen "More info → Run anyway".
+**Windows** (x64) — portable `.zip` from the [latest release](../../releases/latest). ⚠️ Unsigned → SmartScreen "More info → Run anyway".
 
 <sub>Every release builds **and** launch-smoke-tests all three platforms in CI automatically. macOS is Apple Silicon only; Linux/Windows are x64.</sub>
 
@@ -116,9 +105,9 @@ per-event breakdown: [docs/feature-matrix.md](docs/feature-matrix.md).
 
 Each tab gets a unique `GLANCETERM_TAB_ID` at PTY spawn; `claude` (and others)
 inherit it. On first launch GlanceTerm installs a tiny **hook** in the agent's
-settings that writes a JSON status file to `~/.glanceterm/hooks/<tab-id>` on each
+settings that appends a JSON line to `~/.glanceterm/hooks/<tab-id>.log` on each
 lifecycle event. The sidebar watches that directory and repaints each tab's status
-in real time — **zero polling, zero screen-scraping, zero false positives.**
+in real time — **no polling, no screen-scraping.**
 
 ## ⚠️ Auto-approve (opt-in, dangerous)
 
@@ -136,9 +125,10 @@ when babysitting many agents. **Off by default.** When on, Claude can run
 Prereqs: Node 22, [yarn](https://yarnpkg.com).
 
 ```bash
-cd glanceterm && yarn && npm run build
-cd tabby-plugin-ai-sidebar && npm install && npm run build
-cd .. && ./dev.sh        # launches the fork with remote debugging on :9222
+git clone https://github.com/jessemaxh/GlanceTerm.git && cd GlanceTerm
+yarn && npm run build
+(cd tabby-plugin-ai-sidebar && npm install && npm run build)
+./dev.sh        # launches the fork with remote debugging on :9222
 ```
 
 ## Credits

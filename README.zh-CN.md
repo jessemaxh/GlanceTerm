@@ -32,11 +32,11 @@
 
 同时开着 5+ 个 **Claude Code / Codex / Gemini / opencode** 会话?别再 Cmd-Tab 一个个翻、
 盯着标题栏猜哪个跑完了。GlanceTerm 把每个标签页放进一个 **实时状态侧栏** ——
-🟢 工作中 · 🔵 完成待你 · 🟠 需要授权 —— **点一下就跳到那个在等你的标签页**。
+🟢 工作中 · 🟠 等你处理 · 🔴 已完成 · 🔵 空闲 —— **点一下就跳到那个在等你的标签页**。
 
 ## ✨ 亮点
 
-- 🟢 **每个标签页实时状态** —— 工作中 / 完成 / 等你,来自每个 agent **自己的 hook 事件**(不轮询、不抓屏、零误判)
+- 🟢 **每个标签页实时状态** —— 工作中 / 完成 / 等你,来自每个 agent **自己的 hook 事件**(不轮询、不抓屏)
 - 🎯 **点击即跳** 到正在等你的那个标签页
 - 🔄 **重启不丢** —— 重开后每个 agent 恢复到它**之前那个**会话(`claude --resume`、`codex resume`、`opencode --session`)
 - 🤖 **多 agent** —— Claude Code 一等公民且已测试;Codex / Gemini CLI / opencode 也有 adapter
@@ -46,17 +46,6 @@
 - 📊 **Token 用量** —— in / cache / out 按 agent · 会话 · 项目拆分,支持 CSV 导出
 - 🛡️ **可选自动批准**(有审计日志,**默认关**)· 📸 **截图直接粘给 agent** · 旁边开 shell
 
-```
-┌────────────────┬──────────────────────────────────┐
-│  AI TABS       │   you@host ~/work/api $          │
-│ ● ai-backend   │   > what does this function do?  │
-│   working      │   ⏺ Reading src/handler.ts…      │
-│ ○ ai-frontend  │                                  │
-│   ready  •     │                                  │
-│ ◐ ai-tests     │                                  │
-│   needs you    │                                  │
-└────────────────┴──────────────────────────────────┘
-```
 
 ## 🌐 远程访问(可选)
 
@@ -91,7 +80,7 @@ brew install --cask jessemaxh/glanceterm/glanceterm
 
 **Linux**(x64)—— 从[最新发布版](../../releases/latest)下载:`.AppImage` · `.deb` · `.rpm` · `.pacman` · `.tar.gz`。
 
-**Windows**(x64)—— 从[最新发布版](../../releases/latest)下载 `…-setup-x64.exe` 或免安装 `.zip`。⚠️ 未签名 → SmartScreen 点 "More info → Run anyway"。
+**Windows**(x64)—— 从[最新发布版](../../releases/latest)下载免安装 `.zip`。⚠️ 未签名 → SmartScreen 点 "More info → Run anyway"。
 
 <sub>每个版本都由 CI **自动构建 + 启动冒烟测试** 全三平台。macOS 仅 Apple Silicon;Linux/Windows 是 x64。</sub>
 
@@ -113,9 +102,9 @@ brew install --cask jessemaxh/glanceterm/glanceterm
 ## 工作原理
 
 每个标签页在 PTY 启动时注入唯一的 `GLANCETERM_TAB_ID`,`claude`(及其他)都继承它。
-首次启动时 GlanceTerm 往 agent 的配置里装一个轻量 **hook**,在每个生命周期事件把一个
-JSON 状态文件写到 `~/.glanceterm/hooks/<tab-id>`。侧栏监视该目录、实时刷新每个标签页的
-状态 —— **不轮询、不抓屏、零误判。**
+首次启动时 GlanceTerm 往 agent 的配置里装一个轻量 **hook**,在每个生命周期事件把一行
+JSON 状态追加到 `~/.glanceterm/hooks/<tab-id>.log`。侧栏监视该目录、实时刷新每个标签页的
+状态 —— **不轮询、不抓屏。**
 
 ## ⚠️ 自动批准(可选,危险)
 
@@ -131,7 +120,8 @@ GlanceTerm 能替你对每个 Claude Code 权限请求自动回 `allow` —— �
 前置:Node 22、[yarn](https://yarnpkg.com)。
 
 ```bash
-cd glanceterm && yarn && npm run build
+git clone https://github.com/jessemaxh/GlanceTerm.git && cd GlanceTerm
+yarn && npm run build
 cd tabby-plugin-ai-sidebar && npm install && npm run build
 cd .. && ./dev.sh        # 用 :9222 远程调试启动 fork
 ```
