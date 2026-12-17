@@ -79,6 +79,17 @@ export interface TraceEvent {
      *  `compact` is acted on — a post-compaction SessionStart is held as a
      *  status no-op so the row doesn't read idle while the agent works on. */
     source?: string
+    /** `tool_response.backgroundTaskId` of a PostToolUse(Bash) that left a
+     *  shell in the background; `bg` on the same line says whether the agent
+     *  asked for that. Mirrors HookStatusFile.bg_task_id. */
+    bg_task_id?: string
+    /** `<task-id>` / `<status>` of a task notification (UserPromptSubmit). */
+    notice_task_id?: string
+    notice_status?: string
+    /** 1 when a Stop / SubagentStop carried Claude's list of running
+     *  background tasks; `live_task_ids` is then that list, comma-separated. */
+    tasks_reported?: 0 | 1
+    live_task_ids?: string
 }
 
 /**
@@ -174,6 +185,10 @@ export class ReplayHarness {
 
     getMonitorInFlight (tabId: string): number {
         return this.watcher.getMonitorInFlight(tabId)
+    }
+
+    getAutoBgShellInFlight (tabId: string): number {
+        return this.watcher.getAutoBgShellInFlight(tabId)
     }
 
     getWorkflowInFlight (tabId: string): number {

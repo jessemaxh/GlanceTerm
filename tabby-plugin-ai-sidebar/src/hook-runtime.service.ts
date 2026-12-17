@@ -343,6 +343,8 @@ fi
 # The prompt must START with the notice, and only the part before <summary> is
 # read, so quoting one in a message does nothing. Other statuses are left alone:
 # those agents did fire their stop, and may be working again by now.
+NOTICE_TASK_ID=""
+NOTICE_STATUS=""
 if [ "\$EVENT" = "UserPromptSubmit" ]; then
     NOTICE=$(printf '%s' "\$PAYLOAD" | tr '\\n' ' ' \\
         | grep -o '"prompt"[[:space:]]*:[[:space:]]*"<task-notification>.*' \\
@@ -354,6 +356,21 @@ if [ "\$EVENT" = "UserPromptSubmit" ]; then
                 | sed 's/<[^>]*>//g')
             ;;
     esac
+    # The same notice is also how Claude reports that a background shell has
+    # ended: <task-id> is the id PostToolUse(Bash) returned as backgroundTaskId
+    # (see BG_TASK_ID below) and <status> is completed / failed / killed.
+    # Captured for every status, under their own names, so that stop_task_id
+    # keeps meaning "ended from outside" — a completed notice for an AGENT id
+    # must not read as that agent being killed. Only the two envelope tags are
+    # read; the summary, which is prose, is cut off above.
+    if [ -n "\$NOTICE" ]; then
+        NOTICE_TASK_ID=$(printf '%s' "\$NOTICE" \\
+            | grep -oE '<task-id>[A-Za-z0-9_-]+</task-id>' | head -1 \\
+            | sed 's/<[^>]*>//g')
+        NOTICE_STATUS=$(printf '%s' "\$NOTICE" \\
+            | grep -oE '<status>[a-z_]+</status>' | head -1 \\
+            | sed 's/<[^>]*>//g')
+    fi
 fi
 
 # Background-shell indicator: set BG=1 when this is a PreToolUse for the
@@ -368,11 +385,130 @@ fi
 # Claude version embeds the substring inside something other than the
 # tool_input field we'd over-count, but the only known location for the
 # key in Claude's hook payloads IS tool_input.
+#
+# Also set on the matching PostToolUse (tool_input is repeated there), so the
+# line that carries bg_task_id below says whether the agent ASKED for a
+# background shell (bg=1) or Claude moved a foreground one there (bg=0).
 BG=0
-if [ "\$EVENT" = "PreToolUse" ] && [ "\$TOOL_NAME" = "Bash" ]; then
-    if printf '%s' "\$PAYLOAD" | grep -qE '"run_in_background"[[:space:]]*:[[:space:]]*true'; then
-        BG=1
-    fi
+if [ "\$TOOL_NAME" = "Bash" ] && { [ "\$EVENT" = "PreToolUse" ] || [ "\$EVENT" = "PostToolUse" ]; }; then
+    # The shell's own pattern match first: an ordinary Bash call, which has
+    # neither key, then starts no extra process here or in the block below.
+    case "\$PAYLOAD" in *'"run_in_background"'*)
+        if printf '%s' "\$PAYLOAD" | grep -qE '"run_in_background"[[:space:]]*:[[:space:]]*true'; then
+            BG=1
+        fi
+        ;;
+    esac
+fi
+
+# Background shell identity. Every Bash call that ends up in the background
+# returns tool_response.backgroundTaskId — both when the agent asked for it
+# (run_in_background) and when Claude moved a foreground command there itself
+# because it outran its timeout (the result then also has timedOutAfterMs; a
+# subagent's foreground calls are capped at 180 s). The second kind has no
+# run_in_background, so before this field it was invisible here: a subagent
+# could end its turn "waiting on its own background work" and the row read
+# "ready". Verified on Claude Code 2.1.347 for the main agent and for a
+# subagent, whose line also carries its agent_id.
+#
+# Same scoping as resumedAgentId: read ONLY inside the tool_response slice, so
+# a tool_input key of that name is ignored, and a copy quoted in the command or
+# its output is escaped and cannot match. The id itself is [A-Za-z0-9_-]+.
+BG_TASK_ID=""
+if [ "\$EVENT" = "PostToolUse" ] && [ "\$TOOL_NAME" = "Bash" ]; then
+    case "\$PAYLOAD" in *'"backgroundTaskId"'*)
+        BG_TASK_ID=$(printf '%s' "\$PAYLOAD" | tr '\\n' ' ' \\
+            | grep -o '"tool_response".*' \\
+            | grep -oE '"backgroundTaskId"[[:space:]]*:[[:space:]]*"[A-Za-z0-9_-]+"' \\
+            | head -1 \\
+            | sed -n 's/.*:[[:space:]]*"\\([^"]*\\)".*/\\1/p')
+        ;;
+    esac
+fi
+
+# What is still running in the background, as Claude itself lists it. Stop and
+# SubagentStop carry a top-level array for the whole session:
+#   "background_tasks":[{"id":"b61jwc6od","type":"shell","status":"running",…},
+#                       {"id":"a07388ce…","type":"subagent","status":"running",…}]
+# It is the only sign that a SUBAGENT's background shell has ended — Claude
+# sends no notice for that to any hook; the shell's id is simply missing from
+# the next list. HookWatcher closes the tasks it tracks that are not listed.
+#
+# TASKS_REPORTED=1 means "the whole list was read and LIVE_TASK_IDS is every
+# running task on it" — possibly none. It stays 0 whenever that cannot be
+# said, and HookWatcher then closes nothing on this line, because a partial
+# list would close shells that are still running:
+#   - the key is absent (older Claude);
+#   - the array never closes — the payload was cut at the 1 MiB cap above,
+#     which a long last_assistant_message can do;
+#   - a running entry has no usable id or type;
+#   - there are more than 40 running tasks (keeps the record small).
+# An entry that is not running is skipped, so a list of only finished tasks
+# reports "nothing running".
+#
+# The array is walked character by character in awk, tracking strings and
+# nesting, so the order of an entry's keys does not matter and text inside a
+# string (description, command — all agent-controlled) is never read as
+# structure. The walk starts at the first top-level-looking key: a copy inside
+# last_assistant_message is escaped (\\"background_tasks\\") and cannot match.
+# An id listed here that is not a task HookWatcher tracks does nothing.
+TASKS_REPORTED=0
+LIVE_TASK_IDS=""
+if [ "\$EVENT" = "Stop" ] || [ "\$EVENT" = "SubagentStop" ]; then
+    case "\$PAYLOAD" in *'"background_tasks"'*)
+        TASK_LIST=$(printf '%s' "\$PAYLOAD" | tr '\\n' ' ' \\
+            | grep -o '"background_tasks"[[:space:]]*:[[:space:]]*\\[.*' \\
+            | awk '{
+                s = $0; n = length(s)
+                depth = 0; instr = 0; done = 0; bad = 0; nid = 0; ids = ""
+                want = ""; key = ""; tok = ""; id = ""; type = ""; status = ""
+                for (i = index(s, "[") + 1; i <= n; i++) {
+                    c = substr(s, i, 1)
+                    if (instr) {
+                        if (c == "\\\\") { tok = tok "\\\\"; i++; continue }
+                        if (c != "\\"") { tok = tok c; continue }
+                        instr = 0
+                        if (depth == 1 && want == "key") { key = tok }
+                        if (depth == 1 && want == "value") {
+                            if (key == "id") { id = tok }
+                            if (key == "type") { type = tok }
+                            if (key == "status") { status = tok }
+                            want = ""
+                        }
+                        continue
+                    }
+                    if (c == "\\"") { instr = 1; tok = ""; continue }
+                    if (c == "{" || c == "[") {
+                        depth++
+                        if (depth == 1) { want = "key"; id = ""; type = ""; status = "" }
+                        continue
+                    }
+                    if (c == "}" || c == "]") {
+                        if (depth == 0) { done = 1; break }
+                        depth--
+                        if (depth == 0 && status == "running") {
+                            if (id ~ /^[A-Za-z0-9_-]+$/ && type ~ /^[a-z_]+$/) {
+                                nid++
+                                ids = ids (ids == "" ? "" : ",") id
+                            } else {
+                                bad = 1
+                            }
+                        }
+                        continue
+                    }
+                    if (depth == 1 && c == ":") { want = "value" }
+                    if (depth == 1 && c == ",") { want = "key" }
+                }
+                if (done && !bad && nid <= 40) { printf "ok %s", ids }
+            }')
+        case "\$TASK_LIST" in
+            'ok '*)
+                TASKS_REPORTED=1
+                LIVE_TASK_IDS="\${TASK_LIST#ok }"
+                ;;
+        esac
+        ;;
+    esac
 fi
 
 # User-interrupted tool calls surface on PostToolUse as
@@ -428,9 +564,9 @@ OUT="\$STATE_DIR/\$TAB_ID.log"
 # Append one newline-terminated JSON record. POSIX \`>>\` opens the file with
 # O_APPEND, which guarantees the write goes to current EOF; for writes
 # ≤ PIPE_BUF (4 KiB+ on macOS / Linux) the write is atomic with respect to
-# other concurrent appenders. Our records are ~250 bytes — well under the
-# limit — so two handler processes firing simultaneously cannot interleave
-# bytes mid-record.
+# other concurrent appenders. Our records are a few hundred bytes (the list of
+# live task ids is capped at 40) — well under the limit — so two handler
+# processes firing simultaneously cannot interleave bytes mid-record.
 # Pid of the claude process that fired this event. Claude exports CLAUDE_PID
 # into every hook's environment (the same env it gives its Bash tool). A NESTED
 # claude — one the tab's own agent launched, e.g. \`claude -p\` from a Bash
@@ -443,8 +579,8 @@ case "\${CLAUDE_PID:-}" in
     *) CLAUDE_PID_FIELD="\${CLAUDE_PID}" ;;
 esac
 
-printf '{"tab_id":"%s","agent":"%s","event":"%s","matcher":"%s","tool_name":"%s","session_id":"%s","cwd":"%s","transcript_path":"%s","ts":%s,"bg":%s,"interrupted":%s,"agent_id":"%s","agent_type":"%s","spawn_agent_id":"%s","resumed_agent_id":"%s","monitor_task_id":"%s","monitor_timeout_ms":%s,"stop_task_id":"%s","model":"%s","auto_approved":%s,"source":"%s","sm_result":"%s","claude_pid":"%s"}\\n' \\
-    "\$TAB_ID" "\$AGENT" "\$EVENT" "\$MATCHER" "\$TOOL_NAME" "\$SESSION_ID" "\$CWD" "\$TRANSCRIPT_PATH" "\$TS" "\$BG" "\$INTERRUPTED" "\$AGENT_ID" "\$AGENT_TYPE" "\$SPAWN_AGENT_ID" "\$RESUMED_AGENT_ID" "\$MONITOR_TASK_ID" "\$MONITOR_TIMEOUT_MS" "\$STOP_TASK_ID" "\$MODEL" "\$AUTO_APPROVED" "\$SOURCE" "\$SM_RESULT" "\$CLAUDE_PID_FIELD" \\
+printf '{"tab_id":"%s","agent":"%s","event":"%s","matcher":"%s","tool_name":"%s","session_id":"%s","cwd":"%s","transcript_path":"%s","ts":%s,"bg":%s,"interrupted":%s,"agent_id":"%s","agent_type":"%s","spawn_agent_id":"%s","resumed_agent_id":"%s","monitor_task_id":"%s","monitor_timeout_ms":%s,"stop_task_id":"%s","model":"%s","auto_approved":%s,"source":"%s","sm_result":"%s","claude_pid":"%s","bg_task_id":"%s","notice_task_id":"%s","notice_status":"%s","tasks_reported":%s,"live_task_ids":"%s"}\\n' \\
+    "\$TAB_ID" "\$AGENT" "\$EVENT" "\$MATCHER" "\$TOOL_NAME" "\$SESSION_ID" "\$CWD" "\$TRANSCRIPT_PATH" "\$TS" "\$BG" "\$INTERRUPTED" "\$AGENT_ID" "\$AGENT_TYPE" "\$SPAWN_AGENT_ID" "\$RESUMED_AGENT_ID" "\$MONITOR_TASK_ID" "\$MONITOR_TIMEOUT_MS" "\$STOP_TASK_ID" "\$MODEL" "\$AUTO_APPROVED" "\$SOURCE" "\$SM_RESULT" "\$CLAUDE_PID_FIELD" "\$BG_TASK_ID" "\$NOTICE_TASK_ID" "\$NOTICE_STATUS" "\$TASKS_REPORTED" "\$LIVE_TASK_IDS" \\
     >> "\$OUT" 2>/dev/null
 
 # Auto-approve permission prompts (Claude + Codex). When the user has
@@ -692,9 +828,15 @@ if ([string]$json.hook_event_name -in @("PreToolUse", "PostToolUse") -and $toolN
         }
     }
 }
-# An agent Claude ended itself — see HANDLER_SH.
+# An agent Claude ended itself — see HANDLER_SH. The same notice also reports
+# a background shell ending; its id and status are kept for every status under
+# their own names (notice_task_id / notice_status) — see HANDLER_SH.
+$noticeTaskId = ""
+$noticeStatus = ""
 if ([string]$json.hook_event_name -eq "UserPromptSubmit" -and $json.prompt -and ([string]$json.prompt).StartsWith("<task-notification>")) {
     $notice = ([string]$json.prompt -split "<summary>")[0]
+    if ($notice -cmatch "<task-id>([A-Za-z0-9_-]+)</task-id>") { $noticeTaskId = $Matches[1] }
+    if ($notice -cmatch "<status>([a-z_]+)</status>") { $noticeStatus = $Matches[1] }
     if ($notice -match "<status>killed</status>" -and $notice -match "<task-id>([A-Za-z0-9_-]+)</task-id>") {
         $stopTaskId = $Matches[1]
     }
@@ -703,10 +845,47 @@ if ([string]$json.hook_event_name -eq "UserPromptSubmit" -and $json.prompt -and 
 # Background-shell indicator — see HANDLER_SH for the rationale. PowerShell
 # has native JSON parsing so we can read tool_input.run_in_background
 # directly rather than regex-matching the raw payload.
+# Also set on the matching PostToolUse, so the line carrying bg_task_id says
+# whether the agent asked for the background (1) or Claude moved it there (0).
 $bg = 0
-if ([string]$json.hook_event_name -eq "PreToolUse" -and $toolName -eq "Bash") {
+if ([string]$json.hook_event_name -in @("PreToolUse", "PostToolUse") -and $toolName -eq "Bash") {
     if ($json.tool_input -and $json.tool_input.run_in_background -eq $true) {
         $bg = 1
+    }
+}
+
+# Background shell identity: tool_response.backgroundTaskId, present whenever a
+# Bash call ended up in the background, asked for or not — see HANDLER_SH.
+# Read from tool_response only.
+$bgTaskId = ""
+if ([string]$json.hook_event_name -eq "PostToolUse" -and $toolName -eq "Bash") {
+    if ($json.tool_response -and ($json.tool_response.backgroundTaskId -is [string]) -and ($json.tool_response.backgroundTaskId -cmatch '^[A-Za-z0-9_-]+$')) {
+        $bgTaskId = [string]$json.tool_response.backgroundTaskId
+    }
+}
+
+# What is still running in the background, from the top-level background_tasks
+# array on Stop / SubagentStop — see HANDLER_SH for the contract, which this
+# follows case for case: entries that are not running are skipped, a running
+# entry without a usable id or type makes the list unreadable, and more than 40
+# running ids are not reported. All comparisons are case-sensitive, as in sh.
+# (A payload cut at the 1 MiB cap never gets here: it fails to parse above.)
+$tasksReported = 0
+$liveTaskIds = ""
+if ([string]$json.hook_event_name -cin @("Stop", "SubagentStop") -and ($json.background_tasks -is [array])) {
+    $liveIds = @()
+    $unreadable = $false
+    foreach ($t in $json.background_tasks) {
+        if (-not $t -or -not ($t.status -is [string]) -or ($t.status -cne "running")) { continue }
+        if (($t.id -is [string]) -and ($t.id -cmatch '^[A-Za-z0-9_-]+$') -and ($t.type -is [string]) -and ($t.type -cmatch '^[a-z_]+$')) {
+            $liveIds += [string]$t.id
+        } else {
+            $unreadable = $true
+        }
+    }
+    if (-not $unreadable -and $liveIds.Count -le 40) {
+        $tasksReported = 1
+        $liveTaskIds = ($liveIds -join ",")
     }
 }
 
@@ -756,6 +935,12 @@ $out = [ordered]@{
     sm_result       = [string]$smResult
     # Pid of the claude that fired this event — see HANDLER_SH. Digits only.
     claude_pid      = $(if ($env:CLAUDE_PID -match '^[0-9]+$') { [string]$env:CLAUDE_PID } else { "" })
+    # Background shell lifecycle — see HANDLER_SH for each of these.
+    bg_task_id      = $bgTaskId
+    notice_task_id  = $noticeTaskId
+    notice_status   = $noticeStatus
+    tasks_reported  = [int]$tasksReported
+    live_task_ids   = $liveTaskIds
 }
 
 # IMPORTANT — write the per-tab .log line HERE (before any PermissionRequest

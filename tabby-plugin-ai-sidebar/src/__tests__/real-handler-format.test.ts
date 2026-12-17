@@ -27,7 +27,7 @@ import { HookRuntimeService } from '../hook-runtime.service'
  *     handler quietly renamed it, which would make every reducer test green
  *     against a contract that no longer exists.
  *   - The record shape is INVARIANT across event types (the handler's printf
- *     is unconditional), so we assert the same 20-key set for a Stop as for a
+ *     is unconditional), so we assert the same key set for a Stop as for a
  *     PostToolUse(Monitor). A future refactor that makes the key set
  *     event-dependent would break the watcher's JSON.parse expectations; this
  *     pins it.
@@ -46,6 +46,7 @@ const EXPECTED_KEYS = [
     'transcript_path', 'ts', 'bg', 'interrupted', 'agent_id', 'agent_type',
     'spawn_agent_id', 'resumed_agent_id', 'monitor_task_id', 'monitor_timeout_ms',
     'stop_task_id', 'model', 'auto_approved', 'source', 'sm_result', 'claude_pid',
+    'bg_task_id', 'notice_task_id', 'notice_status', 'tasks_reported', 'live_task_ids',
 ].sort()
 
 const TAB_ID = '33333333-3333-4333-8333-333333333333'
