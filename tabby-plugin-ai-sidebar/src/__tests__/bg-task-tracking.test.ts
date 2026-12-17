@@ -155,27 +155,66 @@ describe('real sh handler — background shell fields, on captured payloads', ()
         expect(rec).toMatchObject({ tasks_reported: 0, live_task_ids: '' })
     })
 
-    it('reports no list when it cannot read the entries, or there are too many', async () => {
+    it('reads an entry whatever the order of its keys, and a pretty-printed payload', async () => {
         const task = (i: number) => ({ id: `b${i}`, type: 'shell', status: 'running', description: 'd', command: 'c' })
-        const [reordered, tooMany, justFits, pretty] = await handle(
-            { hook_event_name: 'Stop', session_id: 's', cwd: '/p', background_tasks: [{ type: 'shell', id: 'b1', status: 'running' }] },
-            { hook_event_name: 'Stop', session_id: 's', cwd: '/p', background_tasks: Array.from({ length: 41 }, (_, i) => task(i)) },
-            { hook_event_name: 'Stop', session_id: 's', cwd: '/p', background_tasks: Array.from({ length: 40 }, (_, i) => task(i)) },
-            JSON.stringify({ hook_event_name: 'Stop', session_id: 's', cwd: '/p', background_tasks: [task(7), task(8)], session_crons: [] }, null, 2),
+        const [reordered, pretty] = await handle(
+            { hook_event_name: 'Stop', session_id: 's', cwd: '/p', background_tasks: [{ description: 'x', status: 'running', command: 'y', type: 'shell', id: 'b1' }, { type: 'subagent', agent_type: 'general-purpose', status: 'running', id: 'a2' }] },
+            JSON.stringify({ hook_event_name: 'Stop', session_id: 's', cwd: '/p', background_tasks: [task(7), task(8)], session_crons: [{ id: 'cron1', type: 'cron', status: 'running' }] }, null, 2),
         )
-        expect(reordered).toMatchObject({ tasks_reported: 0, live_task_ids: '' })
-        expect(tooMany).toMatchObject({ tasks_reported: 0, live_task_ids: '' })
-        expect(justFits.tasks_reported).toBe(1)
-        expect(String(justFits.live_task_ids).split(',')).toHaveLength(40)
+        expect(reordered).toMatchObject({ tasks_reported: 1, live_task_ids: 'b1,a2' })
+        // The list ends at its own bracket; what follows it is not read.
         expect(pretty).toMatchObject({ tasks_reported: 1, live_task_ids: 'b7,b8' })
     })
 
-    it('leaves out a listed task that is not running', async () => {
-        const [rec] = await handle({
-            hook_event_name: 'Stop', session_id: 's', cwd: '/p',
-            background_tasks: [{ id: 'bdone', type: 'shell', status: 'completed' }, { id: 'blive', type: 'shell', status: 'running' }],
-        })
-        expect(rec).toMatchObject({ tasks_reported: 1, live_task_ids: 'blive' })
+    it('reports "nothing running" for a list of only finished tasks, and leaves a finished one out', async () => {
+        const [allDone, mixed] = await handle(
+            { hook_event_name: 'Stop', session_id: 's', cwd: '/p', background_tasks: [{ id: 'bdone1', type: 'shell', status: 'completed' }, { id: 'bdone2', type: 'shell', status: 'failed' }] },
+            { hook_event_name: 'Stop', session_id: 's', cwd: '/p', background_tasks: [{ id: 'bdone', type: 'shell', status: 'completed' }, { id: 'blive', type: 'shell', status: 'running' }] },
+        )
+        expect(allDone).toMatchObject({ tasks_reported: 1, live_task_ids: '' })
+        expect(mixed).toMatchObject({ tasks_reported: 1, live_task_ids: 'blive' })
+    })
+
+    it('reports no list when a running entry cannot be identified, or there are too many', async () => {
+        const task = (i: number) => ({ id: `b${i}`, type: 'shell', status: 'running', description: 'd', command: 'c' })
+        const [noId, oddId, upperStatus, tooMany, justFits, notAnArray] = await handle(
+            { hook_event_name: 'Stop', session_id: 's', cwd: '/p', background_tasks: [task(1), { type: 'shell', status: 'running' }] },
+            { hook_event_name: 'Stop', session_id: 's', cwd: '/p', background_tasks: [task(1), { id: 'b 2"x', type: 'shell', status: 'running' }] },
+            { hook_event_name: 'Stop', session_id: 's', cwd: '/p', background_tasks: [task(1), { id: 'b2', type: 'shell', status: 'Running' }] },
+            { hook_event_name: 'Stop', session_id: 's', cwd: '/p', background_tasks: Array.from({ length: 41 }, (_, i) => task(i)) },
+            { hook_event_name: 'Stop', session_id: 's', cwd: '/p', background_tasks: Array.from({ length: 40 }, (_, i) => task(i)) },
+            { hook_event_name: 'Stop', session_id: 's', cwd: '/p', background_tasks: null },
+        )
+        expect(noId).toMatchObject({ tasks_reported: 0, live_task_ids: '' })
+        expect(oddId).toMatchObject({ tasks_reported: 0, live_task_ids: '' })
+        // Case-sensitive: "Running" is not the status Claude writes, so that
+        // entry is simply not a running one.
+        expect(upperStatus).toMatchObject({ tasks_reported: 1, live_task_ids: 'b1' })
+        expect(tooMany).toMatchObject({ tasks_reported: 0, live_task_ids: '' })
+        expect(justFits.tasks_reported).toBe(1)
+        expect(String(justFits.live_task_ids).split(',')).toHaveLength(40)
+        expect(notAnArray).toMatchObject({ tasks_reported: 0, live_task_ids: '' })
+    })
+
+    // The handler reads at most 1 MiB. A long last message pushes the list
+    // past that, and a list cut in the middle must not be reported: the
+    // watcher would close every shell the cut left out.
+    it('reports no list when the payload was cut off inside it', async () => {
+        const task = (id: string) => ({ id, type: 'shell', status: 'running', description: 'd'.repeat(200), command: 'c' })
+        const tasks = ['bkeep01', 'bkeep02', 'bkeep03', 'bkeep04', 'bLOST'].map(task)
+        const head = { hook_event_name: 'Stop', session_id: 's', cwd: '/p' }
+        const whole = (pad: number) => JSON.stringify({ ...head, last_assistant_message: 'm'.repeat(pad), background_tasks: tasks, session_crons: [] })
+        // Pad so that the cap falls inside the last entry.
+        const base = whole(0)
+        const cutInside = whole(1_048_576 - base.indexOf('bLOST') - 50)
+        expect(cutInside.length).toBeGreaterThan(1_048_576)
+        expect(cutInside.slice(0, 1_048_576)).toContain('bkeep04')
+        expect(cutInside.slice(0, 1_048_576)).not.toContain(']')
+        // Same size of message, but the cap falls after the list has closed.
+        const cutAfter = JSON.stringify({ ...head, background_tasks: tasks, last_assistant_message: 'm'.repeat(1_100_000) })
+        const [inside, after] = await handle(cutInside, cutAfter)
+        expect(inside).toMatchObject({ event: 'Stop', tasks_reported: 0, live_task_ids: '' })
+        expect(after).toMatchObject({ event: 'Stop', tasks_reported: 1, live_task_ids: 'bkeep01,bkeep02,bkeep03,bkeep04,bLOST' })
     })
 
     // SECURITY: these fields come out of text the agent controls. A forged one
@@ -199,7 +238,7 @@ describe('real sh handler — background shell fields, on captured payloads', ()
             { hook_event_name: 'Stop', session_id: 's', cwd: '/p', last_assistant_message: `the payload has ${forged}` },
             {
                 hook_event_name: 'Stop', session_id: 's', cwd: '/p', last_assistant_message: forged,
-                background_tasks: [{ id: 'breal01', type: 'shell', status: 'running', description: '{"id":"bforged03","type":"shell","status":"running"}', command: forged }],
+                background_tasks: [{ id: 'breal01', type: 'shell', status: 'running', description: '{"id":"bforged03","type":"shell","status":"running"}', command: `x"] ${forged} \\` }],
             },
         )
         expect(noList).toMatchObject({ tasks_reported: 0, live_task_ids: '' })
@@ -305,8 +344,11 @@ describe('a subagent that stopped with a background shell of its own', () => {
     })
 
     it('stays counted when it wakes and stops with another shell still running', () => {
-        const h = waitingSubagent()
-        h.process(bgShell('bsecond01', T0 + 190, AGENT)) // logged late; same turn
+        const h = new ReplayHarness()
+        h.process(spawnAgent(AGENT, T0))
+        h.process(bgShell('b1zcu1d05', T0 + 180, AGENT))
+        h.process(bgShell('bsecond01', T0 + 190, AGENT))
+        h.process(subStop(AGENT, T0 + 200, [AGENT, 'b1zcu1d05', 'bsecond01']))
         h.process(tool(AGENT, T0 + 400))
         h.process(subStop(AGENT, T0 + 420, [AGENT, 'bsecond01']))
         expect(h.getSubagentInFlight(TAB)).toBe(1)
@@ -333,6 +375,18 @@ describe('a subagent that stopped with a background shell of its own', () => {
         h.process(ev({ event: 'PreToolUse', tool_name: 'TaskStop', stop_task_id: AGENT, ts: T0 + 300 }))
         expect(h.getSubagentInFlight(TAB)).toBe(0)
         expect(h.getAutoBgShellInFlight(TAB)).toBe(0)
+    })
+
+    it('is released after 10 minutes when the shell is one it asked to run in the background', () => {
+        // It may be a job the agent waits for, or a dev server it left behind.
+        const h = new ReplayHarness()
+        h.process(spawnAgent(AGENT, T0))
+        h.process(bgShell('bserver01', T0 + 5, AGENT, true))
+        h.process(subStop(AGENT, T0 + 20, [AGENT, 'bserver01']))
+        h.setNow((T0 + 5) * 1000 + 9 * 60_000)
+        expect(h.getSubagentInFlight(TAB)).toBe(1)
+        h.setNow((T0 + 5) * 1000 + 11 * 60_000)
+        expect(h.getSubagentInFlight(TAB)).toBe(0)
     })
 
     it('is released after 30 minutes if nothing ever says the shell ended', () => {
@@ -418,15 +472,65 @@ describe('a stop\'s list of running tasks', () => {
         expect(h.getSubagentInFlight(TAB)).toBe(0)
     })
 
+    // Hooks are asynchronous: a line is stamped and logged when its handler
+    // ran, but a stop's list was built when the stop fired. Under load another
+    // agent's list from before the shell existed lands seconds after it.
     it('from another agent does not close a shell that only just went to the background', () => {
         const h = new ReplayHarness()
         h.process(spawnAgent(AGENT, T0))
-        h.process(bgShell('bfresh001', T0 + 50, AGENT))
-        // Built an instant before the shell existed, logged just after it.
-        h.process(mainStop(T0 + 50, [AGENT]))
+        h.process(spawnAgent(OTHER, T0))
+        h.process(bgShell('bs', T0 + 100, AGENT))
+        h.process(subStop(OTHER, T0 + 103, [AGENT]))
+        h.process(mainStop(T0 + 109, [AGENT]))
         expect(h.getAutoBgShellInFlight(TAB)).toBe(1)
-        h.process(subStop(AGENT, T0 + 60, [AGENT, 'bfresh001']))
+        h.process(subStop(AGENT, T0 + 110, [AGENT, 'bs']))
         expect(h.getSubagentInFlight(TAB)).toBe(1)
+        expect(h.getAutoBgShellInFlight(TAB)).toBe(1)
+    })
+
+    it('from another agent closes it once the list is clearly later', () => {
+        const h = new ReplayHarness()
+        h.process(spawnAgent(AGENT, T0))
+        h.process(bgShell('bs', T0 + 100, AGENT))
+        h.process(subStop(AGENT, T0 + 105, [AGENT, 'bs']))
+        h.process(mainStop(T0 + 110, []))
+        expect(h.getSubagentInFlight(TAB)).toBe(0)
+    })
+
+    // The other ordering: the shell's own line lands after the stop that
+    // ended its turn. That stop already said whether it was still running.
+    it('of the owner, logged just before the shell\'s own line, decides whether the shell is opened', () => {
+        const ended = new ReplayHarness()
+        ended.process(spawnAgent(AGENT, T0))
+        ended.process(subStop(AGENT, T0 + 50, [AGENT]))
+        ended.process(bgShell('blate0001', T0 + 51, AGENT, true))
+        expect(ended.getSubagentInFlight(TAB)).toBe(0)
+
+        const running = new ReplayHarness()
+        running.process(spawnAgent(AGENT, T0))
+        running.process(subStop(AGENT, T0 + 50, [AGENT, 'blate0001']))
+        running.process(bgShell('blate0001', T0 + 49, AGENT))
+        expect(running.getSubagentInFlight(TAB)).toBe(1)
+        running.process(tool(AGENT, T0 + 300))
+        running.process(subStop(AGENT, T0 + 320, [AGENT]))
+        expect(running.getSubagentInFlight(TAB)).toBe(0)
+    })
+
+    it('of the owner does not stop a shell it starts in a later turn from being opened', () => {
+        const h = new ReplayHarness()
+        h.process(spawnAgent(AGENT, T0))
+        h.process(subStop(AGENT, T0 + 50, [AGENT]))
+        h.process(tool(AGENT, T0 + 200))
+        h.process(bgShell('bnext0001', T0 + 380, AGENT))
+        h.process(subStop(AGENT, T0 + 400, [AGENT, 'bnext0001']))
+        expect(h.getSubagentInFlight(TAB)).toBe(1)
+    })
+
+    it('of the main agent does the same for the main agent\'s own late line', () => {
+        const h = new ReplayHarness()
+        h.process(mainStop(T0 + 50, []))
+        h.process(bgShell('blate0002', T0 + 50))
+        expect(h.getAutoBgShellInFlight(TAB)).toBe(0)
     })
 
     it('is ignored when the handler could not read it', () => {

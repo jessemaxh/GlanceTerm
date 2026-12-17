@@ -262,31 +262,38 @@ const WOKEN_AGENT_STALE_MS = 900_000
 /**
  * How long a background shell stays tracked when nothing ever says it ended
  * (see `bgTasks`). Counted from the moment it went to the background and never
- * extended, so the longest a subagent can be held as "still working" by a
- * shell that in fact runs for good — a dev server it started and left — is
- * this, once. Every real ending arrives earlier: the completion notice, a
+ * extended. Every real ending arrives earlier: the completion notice, a
  * TaskStop, or the next Stop / SubagentStop that no longer lists the shell.
  *
- * 30 min, the same horizon as a Monitor with no known timeout. A command that
- * Claude moved to the background itself is stopped by Claude after 10 minutes
- * there (Claude Code 2.1.347), so this is three times the longest such wait;
- * only a shell the agent asked to run in the background can outlive it, and
- * then the row falls back to what it showed before this tracking existed:
- * "ready" until the agent wakes.
+ * Two horizons, because the two kinds of shell fail in different directions:
+ *
+ *   - One that Claude moved to the background itself is a command the agent
+ *     was WAITING for, and Claude stops it after 10 minutes there (Claude Code
+ *     2.1.347). 30 min — the horizon of a Monitor with no known timeout — is
+ *     three times the longest such wait, a pure safety net.
+ *   - One the agent ASKED to run in the background may be a job it will wait
+ *     for, or a dev server / `tail -f` it simply leaves behind, and nothing in
+ *     the hooks tells the two apart. The second kind never ends, so its limit
+ *     is how long a finished subagent can keep the row on "working" for
+ *     nothing. 10 min covers "start a job, wait for it" and bounds that. Past
+ *     it the row falls back to what it showed before this tracking existed:
+ *     "ready" until the agent wakes.
  */
 const BG_TASK_TTL_MS = 30 * 60_000
+const BG_ASKED_TASK_TTL_MS = 10 * 60_000
 
 /**
  * Another agent's stop is not allowed to close a shell that went to the
- * background this recently. The list of running tasks is built when the stop
- * fires and each hook writes its own line, so a shell one agent started in the
- * same instant can be logged just ahead of a list another agent's stop built
- * just before it. Hook timestamps are whole seconds; two of them is the
- * smallest margin that is never zero. The owner's own stop needs no margin —
- * it can only come after its own tool call — and is what closes the shell if
- * this skips it.
+ * background this recently. Claude's hooks run asynchronously: a line's `ts`
+ * and its place in the log are when its handler RAN, while the list of running
+ * tasks on a stop was built when the stop FIRED. Under load the two drift
+ * apart, so a list built before a shell existed can be logged after the line
+ * that opens it. Only a list logged clearly later is proof. The owner's own
+ * stop needs no margin — it fires after its own tool call, whatever order the
+ * two lines land in (see `lastTaskList` for the other order) — and is what
+ * closes the shell if this skips it.
  */
-const BG_TASK_SETTLE_MS = 2_000
+const BG_TASK_SETTLE_MS = 10_000
 
 /** Cap on remembered stopped subagents per tab. */
 const MAX_STOPPED_AGENTS = 1_000
@@ -847,11 +854,25 @@ export class HookWatcherService implements OnDestroy {
      *     the list;
      *   - without such a list (older Claude): the owning agent waking and
      *     stopping again closes what it had open at its previous stop;
-     *   - BG_TASK_TTL_MS, so nothing here can keep a row "working" for good;
+     *   - BG_TASK_TTL_MS / BG_ASKED_TASK_TTL_MS, so nothing here can keep a row
+     *     "working" for good;
      *   - the session ending, a reset, the tab closing.
      * Kept across compaction, which stops nothing that runs in the background.
      */
     private readonly bgTasks = new Map<string, Map<string, BgTask>>()
+
+    /**
+     * Per tab, the last list of running tasks each agent's own stop carried
+     * ('' = the main agent): when it was logged and what was on it.
+     *
+     * For one ordering only. Hooks are asynchronous, so the line for a Bash
+     * call can land AFTER the stop that ended the same turn. That stop's list
+     * was built after the call, so it already says whether the shell was still
+     * running — but it has been processed, and no later event would close the
+     * shell. A shell opened within BG_TASK_SETTLE_MS of its owner's last list
+     * is therefore checked against it, and not opened if it is not there.
+     */
+    private readonly lastTaskList = new Map<string, Map<string, { at: number, ids: Set<string> }>>()
 
     /** Per-tab timestamp (ms) of the `PostToolUse(Workflow)` that armed the tab.
      *  Not restamped by a later launch while one is already running, so the
@@ -1116,9 +1137,10 @@ export class HookWatcherService implements OnDestroy {
         }
         const now = this.now()
         for (const [id, task] of tasks) {
-            if (now - task.openedAt > BG_TASK_TTL_MS) {
+            const ttl = task.auto ? BG_TASK_TTL_MS : BG_ASKED_TASK_TTL_MS
+            if (now - task.openedAt > ttl) {
                 tasks.delete(id)
-                debugLog.log('debug', 'bgtask', `${tabId.slice(0, 8)} -bgtask ${id} (no end seen for ${Math.round(BG_TASK_TTL_MS / 60_000)} min)`)
+                debugLog.log('debug', 'bgtask', `${tabId.slice(0, 8)} -bgtask ${id} (no end seen for ${Math.round(ttl / 60_000)} min)`)
             }
         }
         if (tasks.size === 0) {
@@ -1157,6 +1179,7 @@ export class HookWatcherService implements OnDestroy {
         const tabId = parsed.tab_id
         const short = tabId.slice(0, 8)
         if (endsSession(parsed)) {
+            this.lastTaskList.delete(tabId)
             return this.bgTasks.delete(tabId)
         }
         let tasks = this.bgTasks.get(tabId)
@@ -1169,13 +1192,35 @@ export class HookWatcherService implements OnDestroy {
         }
 
         if (parsed.event === 'PostToolUse' && parsed.tool_name === 'Bash' && parsed.bg_task_id) {
+            const owner = parsed.agent_id ?? ''
+            // This line may have landed after the stop that ended its turn —
+            // see `lastTaskList`.
+            const last = this.lastTaskList.get(tabId)?.get(owner)
+            const endedAlready = !!last && Math.abs(eventAt - last.at) <= BG_TASK_SETTLE_MS && !last.ids.has(parsed.bg_task_id)
+            if (endedAlready) {
+                debugLog.log('debug', 'bgtask', `${short} skip bgtask ${parsed.bg_task_id} (not on its owner's stop just before)`)
+            }
             tasks ??= new Map()
-            if (!tasks.has(parsed.bg_task_id)) {
-                const owner = parsed.agent_id ?? ''
+            if (!endedAlready && !tasks.has(parsed.bg_task_id)) {
                 tasks.set(parsed.bg_task_id, { owner, auto: parsed.bg !== 1, openedAt: eventAt })
                 this.bgTasks.set(tabId, tasks)
                 changed = true
                 debugLog.log('debug', 'bgtask', `${short} +bgtask ${parsed.bg_task_id} (${owner ? `agent ${owner.slice(0, 8)}` : 'main'}, ${parsed.bg === 1 ? 'asked for' : 'moved by Claude'}) → ${tasks.size}`)
+            }
+        }
+        const isStop = parsed.event === 'Stop' || parsed.event === 'SubagentStop' || parsed.event === 'StopFailure'
+        const listed = isStop ? reportedLiveTaskIds(parsed) : null
+        const stopper = parsed.agent_id ?? ''
+        if (listed) {
+            let lists = this.lastTaskList.get(tabId)
+            if (!lists) {
+                lists = new Map()
+                this.lastTaskList.set(tabId, lists)
+            }
+            lists.delete(stopper)
+            lists.set(stopper, { at: eventAt, ids: listed })
+            if (lists.size > MAX_STOPPED_AGENTS) {
+                lists.delete(lists.keys().next().value)
             }
         }
         if (!tasks) {
@@ -1198,10 +1243,7 @@ export class HookWatcherService implements OnDestroy {
             close(parsed.notice_task_id, parsed.notice_status)
         }
 
-        const isStop = parsed.event === 'Stop' || parsed.event === 'SubagentStop' || parsed.event === 'StopFailure'
-        const listed = isStop ? reportedLiveTaskIds(parsed) : null
         if (listed) {
-            const stopper = parsed.agent_id ?? ''
             for (const [id, task] of tasks) {
                 if (!listed.has(id) && (task.owner === stopper || eventAt - task.openedAt >= BG_TASK_SETTLE_MS)) {
                     close(id, 'no longer listed as running')
@@ -1998,6 +2040,7 @@ export class HookWatcherService implements OnDestroy {
         const wokenDropped = this.wokenAgents.delete(tabId)
         this.stoppedAgents.delete(tabId)
         const bgTasksDropped = this.bgTasks.delete(tabId)
+        this.lastTaskList.delete(tabId)
         this.lastEscAt.delete(tabId)
         return snapshotDropped || liveDropped || offsetDropped || bgDropped || monDropped || tombDropped
             || wfDropped || wfStartDropped || wokenDropped || bgTasksDropped
@@ -2103,6 +2146,7 @@ export class HookWatcherService implements OnDestroy {
         this.wokenAgents.delete(tabId)
         this.stoppedAgents.delete(tabId)
         this.bgTasks.delete(tabId)
+        this.lastTaskList.delete(tabId)
         return true
     }
 

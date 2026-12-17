@@ -290,6 +290,29 @@ export function resolveRawStatus (
     return TabStatus.Idle
 }
 
+/**
+ * The shell badge for a tab whose hooks are trusted to say which Bash calls run
+ * in the background. Pure, so it can be tested without a process tree.
+ *
+ *   confirmed        children of the agent matched to a `bg: 1` hook — shells
+ *                    the agent asked to run in the background.
+ *   unclaimedChildren  its other live children. Normally foreground commands,
+ *                    which is why they are not counted on their own.
+ *   autoMoved        shells Claude moved to the background by itself, which
+ *                    HookWatcher tracks by task id. They never had a `bg: 1`
+ *                    hook, so each of them is one of the unclaimed children.
+ *
+ * So an auto-moved shell counts only while an unclaimed child is there to be
+ * it. That keeps the two sources from counting one process twice — a child
+ * wrongly matched to another call's `bg: 1` and later moved to the background
+ * is in `confirmed` already, and no longer among the unclaimed — and it drops
+ * a finished shell from the badge as soon as its process is gone, before its
+ * notice or the next stop closes the id.
+ */
+export function hookAnchoredShellCount (confirmed: number, unclaimedChildren: number, autoMoved: number): number {
+    return confirmed + Math.min(autoMoved, unclaimedChildren)
+}
+
 export function detectAiToolFromCommand (command: string): AiTool | null {
     const match = AI_PATTERNS.find(p => p.regexes.some(r => r.test(command)))
     return match?.tool ?? null
@@ -1498,10 +1521,12 @@ export class TabMonitor implements OnDestroy {
             // Bash (xcodebuild / npm install / …), not a bg job.
             //
             // Unless Claude moved it to the background itself once it outran
-            // its timeout. Such a shell never had a bg=1 arrival to claim, so
-            // its pid is not in `confirmed`; HookWatcher tracks it by the task
-            // id Claude returned instead, and the two sets do not overlap.
-            return confirmed.size + (tabId ? this.hooks.getAutoBgShellInFlight(tabId) : 0)
+            // its timeout: see hookAnchoredShellCount.
+            return hookAnchoredShellCount(
+                confirmed.size,
+                firstSeen.size,
+                tabId ? this.hooks.getAutoBgShellInFlight(tabId) : 0,
+            )
         }
 
         // Fallback (no adapter / non-bg-signalling adapter / hooks not yet

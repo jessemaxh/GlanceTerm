@@ -391,9 +391,14 @@ fi
 # background shell (bg=1) or Claude moved a foreground one there (bg=0).
 BG=0
 if [ "\$TOOL_NAME" = "Bash" ] && { [ "\$EVENT" = "PreToolUse" ] || [ "\$EVENT" = "PostToolUse" ]; }; then
-    if printf '%s' "\$PAYLOAD" | grep -qE '"run_in_background"[[:space:]]*:[[:space:]]*true'; then
-        BG=1
-    fi
+    # The shell's own pattern match first: an ordinary Bash call, which has
+    # neither key, then starts no extra process here or in the block below.
+    case "\$PAYLOAD" in *'"run_in_background"'*)
+        if printf '%s' "\$PAYLOAD" | grep -qE '"run_in_background"[[:space:]]*:[[:space:]]*true'; then
+            BG=1
+        fi
+        ;;
+    esac
 fi
 
 # Background shell identity. Every Bash call that ends up in the background
@@ -411,11 +416,14 @@ fi
 # its output is escaped and cannot match. The id itself is [A-Za-z0-9_-]+.
 BG_TASK_ID=""
 if [ "\$EVENT" = "PostToolUse" ] && [ "\$TOOL_NAME" = "Bash" ]; then
-    BG_TASK_ID=$(printf '%s' "\$PAYLOAD" | tr '\\n' ' ' \\
-        | grep -o '"tool_response".*' \\
-        | grep -oE '"backgroundTaskId"[[:space:]]*:[[:space:]]*"[A-Za-z0-9_-]+"' \\
-        | head -1 \\
-        | sed -n 's/.*:[[:space:]]*"\\([^"]*\\)".*/\\1/p')
+    case "\$PAYLOAD" in *'"backgroundTaskId"'*)
+        BG_TASK_ID=$(printf '%s' "\$PAYLOAD" | tr '\\n' ' ' \\
+            | grep -o '"tool_response".*' \\
+            | grep -oE '"backgroundTaskId"[[:space:]]*:[[:space:]]*"[A-Za-z0-9_-]+"' \\
+            | head -1 \\
+            | sed -n 's/.*:[[:space:]]*"\\([^"]*\\)".*/\\1/p')
+        ;;
+    esac
 fi
 
 # What is still running in the background, as Claude itself lists it. Stop and
@@ -426,37 +434,81 @@ fi
 # sends no notice for that to any hook; the shell's id is simply missing from
 # the next list. HookWatcher closes the tasks it tracks that are not listed.
 #
-# TASKS_REPORTED=1 means "the list was there and LIVE_TASK_IDS is all of it".
-# It stays 0 when the key is absent (older Claude), when a non-empty list
-# yields no id (the object layout changed), or when there are more than 40 —
-# in each case HookWatcher closes nothing on this line, since an incomplete
-# list would close shells that are still running. Entries are matched by their
-# first three keys in the order Claude writes them. The free text after them
-# (description, command) and before the array (last_assistant_message) is
-# JSON-escaped, so it cannot produce an unescaped {"id":… of its own. An id
-# listed here that is not a task HookWatcher tracks does nothing.
+# TASKS_REPORTED=1 means "the whole list was read and LIVE_TASK_IDS is every
+# running task on it" — possibly none. It stays 0 whenever that cannot be
+# said, and HookWatcher then closes nothing on this line, because a partial
+# list would close shells that are still running:
+#   - the key is absent (older Claude);
+#   - the array never closes — the payload was cut at the 1 MiB cap above,
+#     which a long last_assistant_message can do;
+#   - a running entry has no usable id or type;
+#   - there are more than 40 running tasks (keeps the record small).
+# An entry that is not running is skipped, so a list of only finished tasks
+# reports "nothing running".
+#
+# The array is walked character by character in awk, tracking strings and
+# nesting, so the order of an entry's keys does not matter and text inside a
+# string (description, command — all agent-controlled) is never read as
+# structure. The walk starts at the first top-level-looking key: a copy inside
+# last_assistant_message is escaped (\\"background_tasks\\") and cannot match.
+# An id listed here that is not a task HookWatcher tracks does nothing.
 TASKS_REPORTED=0
 LIVE_TASK_IDS=""
 if [ "\$EVENT" = "Stop" ] || [ "\$EVENT" = "SubagentStop" ]; then
-    TASKS=$(printf '%s' "\$PAYLOAD" | tr '\\n' ' ' \\
-        | grep -o '"background_tasks"[[:space:]]*:[[:space:]]*\\[.*')
-    if [ -n "\$TASKS" ]; then
-        if printf '%s' "\$TASKS" | grep -qE '^"background_tasks"[[:space:]]*:[[:space:]]*\\[[[:space:]]*\\]'; then
-            TASKS_REPORTED=1
-        else
-            # One id per line, then counted: a shell pattern with 40 wildcards
-            # to bound the list takes exponential time on a list that fits.
-            TASK_IDS=$(printf '%s' "\$TASKS" \\
-                | grep -oE '\\{[[:space:]]*"id"[[:space:]]*:[[:space:]]*"[A-Za-z0-9_-]+"[[:space:]]*,[[:space:]]*"type"[[:space:]]*:[[:space:]]*"[a-z_]+"[[:space:]]*,[[:space:]]*"status"[[:space:]]*:[[:space:]]*"running"' \\
-                | sed -n 's/^{[[:space:]]*"id"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' \\
-                | head -41)
-            TASK_COUNT=$(printf '%s\\n' "\$TASK_IDS" | grep -c .)
-            if [ "\$TASK_COUNT" -ge 1 ] && [ "\$TASK_COUNT" -le 40 ]; then
+    case "\$PAYLOAD" in *'"background_tasks"'*)
+        TASK_LIST=$(printf '%s' "\$PAYLOAD" | tr '\\n' ' ' \\
+            | grep -o '"background_tasks"[[:space:]]*:[[:space:]]*\\[.*' \\
+            | awk '{
+                s = $0; n = length(s)
+                depth = 0; instr = 0; done = 0; bad = 0; nid = 0; ids = ""
+                want = ""; key = ""; tok = ""; id = ""; type = ""; status = ""
+                for (i = index(s, "[") + 1; i <= n; i++) {
+                    c = substr(s, i, 1)
+                    if (instr) {
+                        if (c == "\\\\") { tok = tok "\\\\"; i++; continue }
+                        if (c != "\\"") { tok = tok c; continue }
+                        instr = 0
+                        if (depth == 1 && want == "key") { key = tok }
+                        if (depth == 1 && want == "value") {
+                            if (key == "id") { id = tok }
+                            if (key == "type") { type = tok }
+                            if (key == "status") { status = tok }
+                            want = ""
+                        }
+                        continue
+                    }
+                    if (c == "\\"") { instr = 1; tok = ""; continue }
+                    if (c == "{" || c == "[") {
+                        depth++
+                        if (depth == 1) { want = "key"; id = ""; type = ""; status = "" }
+                        continue
+                    }
+                    if (c == "}" || c == "]") {
+                        if (depth == 0) { done = 1; break }
+                        depth--
+                        if (depth == 0 && status == "running") {
+                            if (id ~ /^[A-Za-z0-9_-]+$/ && type ~ /^[a-z_]+$/) {
+                                nid++
+                                ids = ids (ids == "" ? "" : ",") id
+                            } else {
+                                bad = 1
+                            }
+                        }
+                        continue
+                    }
+                    if (depth == 1 && c == ":") { want = "value" }
+                    if (depth == 1 && c == ",") { want = "key" }
+                }
+                if (done && !bad && nid <= 40) { printf "ok %s", ids }
+            }')
+        case "\$TASK_LIST" in
+            'ok '*)
                 TASKS_REPORTED=1
-                LIVE_TASK_IDS=$(printf '%s' "\$TASK_IDS" | tr '\\n' ',')
-            fi
-        fi
-    fi
+                LIVE_TASK_IDS="\${TASK_LIST#ok }"
+                ;;
+        esac
+        ;;
+    esac
 fi
 
 # User-interrupted tool calls surface on PostToolUse as
@@ -783,7 +835,7 @@ $noticeTaskId = ""
 $noticeStatus = ""
 if ([string]$json.hook_event_name -eq "UserPromptSubmit" -and $json.prompt -and ([string]$json.prompt).StartsWith("<task-notification>")) {
     $notice = ([string]$json.prompt -split "<summary>")[0]
-    if ($notice -match "<task-id>([A-Za-z0-9_-]+)</task-id>") { $noticeTaskId = $Matches[1] }
+    if ($notice -cmatch "<task-id>([A-Za-z0-9_-]+)</task-id>") { $noticeTaskId = $Matches[1] }
     if ($notice -cmatch "<status>([a-z_]+)</status>") { $noticeStatus = $Matches[1] }
     if ($notice -match "<status>killed</status>" -and $notice -match "<task-id>([A-Za-z0-9_-]+)</task-id>") {
         $stopTaskId = $Matches[1]
@@ -807,26 +859,31 @@ if ([string]$json.hook_event_name -in @("PreToolUse", "PostToolUse") -and $toolN
 # Read from tool_response only.
 $bgTaskId = ""
 if ([string]$json.hook_event_name -eq "PostToolUse" -and $toolName -eq "Bash") {
-    if ($json.tool_response -and ($json.tool_response.backgroundTaskId -is [string]) -and ($json.tool_response.backgroundTaskId -match '^[A-Za-z0-9_-]+$')) {
+    if ($json.tool_response -and ($json.tool_response.backgroundTaskId -is [string]) -and ($json.tool_response.backgroundTaskId -cmatch '^[A-Za-z0-9_-]+$')) {
         $bgTaskId = [string]$json.tool_response.backgroundTaskId
     }
 }
 
 # What is still running in the background, from the top-level background_tasks
-# array on Stop / SubagentStop — see HANDLER_SH for the contract. Reported only
-# when the list is empty or every usable id fits (1..40), so HookWatcher never
-# acts on a list it only partly understood.
+# array on Stop / SubagentStop — see HANDLER_SH for the contract, which this
+# follows case for case: entries that are not running are skipped, a running
+# entry without a usable id or type makes the list unreadable, and more than 40
+# running ids are not reported. All comparisons are case-sensitive, as in sh.
+# (A payload cut at the 1 MiB cap never gets here: it fails to parse above.)
 $tasksReported = 0
 $liveTaskIds = ""
-if ([string]$json.hook_event_name -in @("Stop", "SubagentStop") -and $json.PSObject.Properties['background_tasks']) {
-    $allTasks = @($json.background_tasks)
+if ([string]$json.hook_event_name -cin @("Stop", "SubagentStop") -and ($json.background_tasks -is [array])) {
     $liveIds = @()
-    foreach ($t in $allTasks) {
-        if ($t -and ([string]$t.status -eq "running") -and ($t.id -is [string]) -and ($t.id -match '^[A-Za-z0-9_-]+$') -and ($t.type -is [string]) -and ($t.type -cmatch '^[a-z_]+$')) {
+    $unreadable = $false
+    foreach ($t in $json.background_tasks) {
+        if (-not $t -or -not ($t.status -is [string]) -or ($t.status -cne "running")) { continue }
+        if (($t.id -is [string]) -and ($t.id -cmatch '^[A-Za-z0-9_-]+$') -and ($t.type -is [string]) -and ($t.type -cmatch '^[a-z_]+$')) {
             $liveIds += [string]$t.id
+        } else {
+            $unreadable = $true
         }
     }
-    if ($allTasks.Count -eq 0 -or ($liveIds.Count -ge 1 -and $liveIds.Count -le 40)) {
+    if (-not $unreadable -and $liveIds.Count -le 40) {
         $tasksReported = 1
         $liveTaskIds = ($liveIds -join ",")
     }
