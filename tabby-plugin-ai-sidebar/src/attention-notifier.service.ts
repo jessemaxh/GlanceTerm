@@ -106,6 +106,9 @@ export class AttentionNotifierService implements OnDestroy {
     }
 
     private diff (states: TabState[]): void {
+        // Every tab showing "needs you" counts on the toolbar and Dock badge
+        // until it leaves that state. An auto-approved request never shows it.
+        this.unread.setWaiting(states.filter(s => s.status === TabStatus.NeedsPermission).map(s => s.innerTab))
         for (const s of states) {
             const key = s.innerTab as unknown as object
             const prev = this.prevStatus.get(key)
