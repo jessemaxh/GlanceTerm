@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.23](https://github.com/jessemaxh/GlanceTerm/compare/v0.3.22...v0.3.23) (2026-12-17)
+
+
+### Features
+
+* **sidebar:** tabs that need you are counted on the Dock and toolbar badge ([#160](https://github.com/jessemaxh/GlanceTerm/issues/160)) ([ed4c62f](https://github.com/jessemaxh/GlanceTerm/commit/ed4c62ffe3d5330efc795c776eb71d012eb0bad8))
+
 ## [0.3.22](https://github.com/jessemaxh/GlanceTerm/compare/v0.3.21...v0.3.22) (2026-12-14)
 
 
