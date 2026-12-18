@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.3.24](https://github.com/jessemaxh/GlanceTerm/compare/v0.3.23...v0.3.24) (2026-12-18)
+
+
+### Bug Fixes
+
+* **sidebar:** a subagent waiting long on its own shell stays working, and ended monitors leave the badge ([#170](https://github.com/jessemaxh/GlanceTerm/issues/170)) ([60b3d9b](https://github.com/jessemaxh/GlanceTerm/commit/60b3d9b781d867cde8d572264bdcddaf183eb34e))
+* **sidebar:** a subagent waiting on its own background shell stays counted ([#168](https://github.com/jessemaxh/GlanceTerm/issues/168)) ([7783a3a](https://github.com/jessemaxh/GlanceTerm/commit/7783a3ae4ba1fd36a2822da3bc5e6cb6d27ac1d1))
+* **sidebar:** follow a conversation Claude forked into a background session ([#169](https://github.com/jessemaxh/GlanceTerm/issues/169)) ([44bbfe0](https://github.com/jessemaxh/GlanceTerm/commit/44bbfe0ac8b4ff68eb874301b71ed3f162624498))
+* **sidebar:** say "1 needs you" for a single waiting tab ([#166](https://github.com/jessemaxh/GlanceTerm/issues/166)) ([d4282d1](https://github.com/jessemaxh/GlanceTerm/commit/d4282d12aa0bf7c611123c185bf8d29735729b10))
+
 ## [0.3.23](https://github.com/jessemaxh/GlanceTerm/compare/v0.3.22...v0.3.23) (2026-12-17)
 
 
