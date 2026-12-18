@@ -484,6 +484,94 @@ export function isClaudeBackgroundSessionProcess (args: string | null): boolean 
     return words.length >= 2 && /(^|\/)claude$/.test(words[0]) && words[1] === 'bg-spare'
 }
 
+/** Most bytes read from the end of a transcript when looking for a
+ *  `continued-in` record. The record is appended to the tab's transcript a few
+ *  seconds before the forked session's first hook, and the viewer claude
+ *  writes little after it, so it sits right at the end. Transcripts reach
+ *  hundreds of MB — never read more than this. */
+export const CONTINUED_IN_TAIL_BYTES = 256 * 1024
+
+/** How long after a failed `continued-in` lookup the same (tab, session) may
+ *  be looked up again. The forked session's first events can race the record,
+ *  so a miss is retried — but not on every event of a foreign session. */
+export const CONTINUED_IN_RETRY_MS = 3000
+
+/**
+ * Session ids the conversation `fromSessionId` was continued in, according to
+ * the `continued-in` records at the end of its transcript.
+ *
+ * Claude Code 2.1.347 moves a conversation into its background daemon (esc,
+ * then the agents view) by FORKING it: a new process runs
+ * `--session-id <new> --fork-session --resume <transcript>`, and Claude appends
+ * one line to the old transcript —
+ * `{"type":"continued-in","sessionId":<old>,"continuedInSessionId":<new>}`.
+ * Observed 2026-12-17: the tab's claude stayed alive as a viewer and every
+ * event of the forked session was dropped as nested, freezing the row for 13 h.
+ *
+ * Decided from parsed JSON fields only. Reads at most `maxBytes` from the end
+ * of the file; the first, possibly cut, line of that window is skipped.
+ * Unreadable or missing file → empty.
+ */
+export function readContinuedInSessions (
+    transcriptPath: string,
+    fromSessionId: string,
+    maxBytes = CONTINUED_IN_TAIL_BYTES,
+): string[] {
+    let fd: number | null = null
+    try {
+        fd = fsSync.openSync(transcriptPath, 'r')
+        const size = fsSync.fstatSync(fd).size
+        const start = Math.max(0, size - maxBytes)
+        const len = size - start
+        if (len <= 0) {
+            return []
+        }
+        const buf = Buffer.alloc(len)
+        let read = 0
+        while (read < len) {
+            const n = fsSync.readSync(fd, buf, read, len - read, start + read)
+            if (n <= 0) {
+                break
+            }
+            read += n
+        }
+        const lines = buf.subarray(0, read).toString('utf8').split('\n')
+        if (start > 0) {
+            lines.shift()
+        }
+        const out: string[] = []
+        for (const line of lines) {
+            // Cheap skip before parsing; the decision itself is on the parsed fields.
+            if (!line.includes('continuedInSessionId')) {
+                continue
+            }
+            let rec: unknown = null
+            try {
+                rec = JSON.parse(line)
+            } catch {
+                continue
+            }
+            if (!rec || typeof rec !== 'object') {
+                continue
+            }
+            const r = rec as Record<string, unknown>
+            if (r.type === 'continued-in' && r.sessionId === fromSessionId &&
+                typeof r.continuedInSessionId === 'string' && r.continuedInSessionId) {
+                out.push(r.continuedInSessionId)
+            }
+        }
+        return out
+    } catch {
+        return []
+    } finally {
+        if (fd !== null) {
+            try {
+                fsSync.closeSync(fd)
+            } catch { /* ignore */ }
+        }
+    }
+}
+
 /** Command line of a live process, or null (exited, or no `ps` — Windows). */
 export function processArgsSync (pid: number): string | null {
     if (process.platform === 'win32') {
@@ -781,6 +869,16 @@ export class HookWatcherService implements OnDestroy {
     /** pids already probed and found not to be a background session, so a
      *  nested claude costs one `ps`, not one per event. Bounded. */
     private readonly notBackgroundPids = new Set<number>()
+    /** Per-tab transcript of the anchor session (`ownerSession`), as the
+     *  tab's own claude reported it. Where a fork into a background session
+     *  leaves its `continued-in` record. */
+    private readonly ownerTranscript = new Map<string, string>()
+    /** `continued-in` lookup probe; a field so tests can substitute it. */
+    readContinuedIn: (transcriptPath: string, fromSessionId: string) => string[] = readContinuedInSessions
+    /** `${tab}:${session}` -> time of the last lookup that found no record
+     *  linking that session to the tab's conversation. Throttles retries to
+     *  one per CONTINUED_IN_RETRY_MS. Bounded. */
+    private readonly continuedInMissAt = new Map<string, number>()
 
     /** Notable drift findings since the user last dismissed them, newest last.
      *  Read by the sidebar to show a notice; bounded so it can't grow. */
@@ -1557,6 +1655,7 @@ export class HookWatcherService implements OnDestroy {
             // because the viewer claude sends no hooks to rebuild the anchor.
             this.adoptedPid.delete(tabId)
             this.ownerSession.delete(tabId)
+            this.ownerTranscript.delete(tabId)
         }
         if (pid && pid > 0) {
             this.tabOwnerPid.set(tabId, pid)
@@ -1584,6 +1683,9 @@ export class HookWatcherService implements OnDestroy {
             const switchesByClear = parsed.event === 'SessionStart' && (parsed.source === 'clear' || parsed.source === 'compact')
             return parsed.session_id === anchor || switchesByClear
         }
+        if (anchor && parsed.session_id && parsed.session_id !== anchor) {
+            return this.followsContinuedSession(parsed, claudePid, ownerPid, anchor)
+        }
         if (!anchor || parsed.session_id !== anchor || this.notBackgroundPids.has(claudePid)) {
             return false
         }
@@ -1602,6 +1704,46 @@ export class HookWatcherService implements OnDestroy {
         }
         this.adoptedPid.set(tabId, claudePid)
         debugLog.log('info', 'nested', `${tabId.slice(0, 8)} following background session ${anchor.slice(0, 8)} in claude pid ${claudePid} (tab owner ${ownerPid})`)
+        return true
+    }
+
+    /** True when a non-owner claude's event belongs to a session the tab's
+     *  conversation was FORKED into (see readContinuedInSessions): the anchor
+     *  session's transcript ends with a `continued-in` record naming exactly
+     *  this event's session. Needs no `ps`, so it also works on Windows. On a
+     *  match the pid is adopted and the anchor moves to the new session, so
+     *  its follow-up events and a later fork of the fork are followed too.
+     *  The transcript is read at most once per CONTINUED_IN_RETRY_MS per
+     *  (tab, session) while there is no match; never after adoption. */
+    private followsContinuedSession (parsed: HookStatusFile, claudePid: number, ownerPid: number, anchor: string): boolean {
+        const tabId = parsed.tab_id
+        const sessionId = parsed.session_id!
+        const transcript = this.ownerTranscript.get(tabId)
+        if (!transcript) {
+            return false
+        }
+        const key = `${tabId}:${sessionId}`
+        const now = this.now()
+        const missAt = this.continuedInMissAt.get(key)
+        if (missAt !== undefined && now - missAt < CONTINUED_IN_RETRY_MS && now >= missAt) {
+            return false
+        }
+        if (!this.readContinuedIn(transcript, anchor).includes(sessionId)) {
+            if (this.continuedInMissAt.size > 1000) {
+                this.continuedInMissAt.clear()
+            }
+            this.continuedInMissAt.set(key, now)
+            return false
+        }
+        this.continuedInMissAt.delete(key)
+        this.adoptedPid.set(tabId, claudePid)
+        this.ownerSession.set(tabId, sessionId)
+        if (parsed.transcript_path) {
+            this.ownerTranscript.set(tabId, parsed.transcript_path)
+        } else {
+            this.ownerTranscript.delete(tabId)
+        }
+        debugLog.log('info', 'nested', `${tabId.slice(0, 8)} following background session ${sessionId.slice(0, 8)} continued from ${anchor.slice(0, 8)} in claude pid ${claudePid} (tab owner ${ownerPid})`)
         return true
     }
 
@@ -2034,6 +2176,7 @@ export class HookWatcherService implements OnDestroy {
         this.tabOwnerPid.delete(tabId)
         this.adoptedPid.delete(tabId)
         this.ownerSession.delete(tabId)
+        this.ownerTranscript.delete(tabId)
         const wfDropped = this.workflowAgents.delete(tabId)
         const wfStartDropped = this.workflowStartedAt.delete(tabId)
         this.workflowLastAgentAt.delete(tabId)
@@ -2187,7 +2330,14 @@ export class HookWatcherService implements OnDestroy {
         // followsBackgroundSession checks. Unverified pids never move it.
         if (adapter.id === 'claude' && claudePid !== null && parsed.session_id &&
             (claudePid === ownerPid || claudePid === this.adoptedPid.get(parsed.tab_id))) {
+            if (this.ownerSession.get(parsed.tab_id) !== parsed.session_id) {
+                // A new session: its transcript is the one to read, never the old one's.
+                this.ownerTranscript.delete(parsed.tab_id)
+            }
             this.ownerSession.set(parsed.tab_id, parsed.session_id)
+            if (parsed.transcript_path) {
+                this.ownerTranscript.set(parsed.tab_id, parsed.transcript_path)
+            }
         }
 
         // The subagent / monitor / bg-arrival side-channel below keys off fields
