@@ -190,6 +190,11 @@ TS=$(date +%s)
 AGENT_ID=$(extract agent_id)
 AGENT_TYPE=$(extract agent_type)
 SPAWN_AGENT_ID=""
+# The finished foreground agent's id goes in a field of its own, which changes
+# no count: HookWatcher's drift detector reads it to recognise that agent's
+# tool calls (all logged before this line) instead of calling it "never
+# spawned".
+FG_DONE_AGENT_ID=""
 if [ "\$EVENT" = "PostToolUse" ] && [ "\$TOOL_NAME" = "Agent" ]; then
     # A FOREGROUND agent (web-fetch runs this way) blocks the main agent, so its
     # PostToolUse(Agent) arrives when it has already FINISHED, with status
@@ -204,7 +209,7 @@ if [ "\$EVENT" = "PostToolUse" ] && [ "\$TOOL_NAME" = "Agent" ]; then
         | grep -o '"status"[[:space:]]*:[[:space:]]*"[^"]*"' \\
         | head -1)
     case "\$AGENT_STATUS" in
-        *'"completed"') : ;;
+        *'"completed"') FG_DONE_AGENT_ID=$(extract agentId) ;;
         *) SPAWN_AGENT_ID=$(extract agentId) ;;
     esac
 fi
@@ -363,6 +368,10 @@ if [ "\$EVENT" = "UserPromptSubmit" ]; then
     # keeps meaning "ended from outside" — a completed notice for an AGENT id
     # must not read as that agent being killed. Only the two envelope tags are
     # read; the summary, which is prose, is cut off above.
+    # Only the FIRST <task-id> is kept. Every notice seen so far names one task;
+    # should Claude ever batch several into one prompt, the rest are not closed
+    # here and fall back to the next stop's list of running tasks or the TTL —
+    # never to a wrong close. Same in the PowerShell handler.
     if [ -n "\$NOTICE" ]; then
         NOTICE_TASK_ID=$(printf '%s' "\$NOTICE" \\
             | grep -oE '<task-id>[A-Za-z0-9_-]+</task-id>' | head -1 \\
@@ -579,8 +588,8 @@ case "\${CLAUDE_PID:-}" in
     *) CLAUDE_PID_FIELD="\${CLAUDE_PID}" ;;
 esac
 
-printf '{"tab_id":"%s","agent":"%s","event":"%s","matcher":"%s","tool_name":"%s","session_id":"%s","cwd":"%s","transcript_path":"%s","ts":%s,"bg":%s,"interrupted":%s,"agent_id":"%s","agent_type":"%s","spawn_agent_id":"%s","resumed_agent_id":"%s","monitor_task_id":"%s","monitor_timeout_ms":%s,"stop_task_id":"%s","model":"%s","auto_approved":%s,"source":"%s","sm_result":"%s","claude_pid":"%s","bg_task_id":"%s","notice_task_id":"%s","notice_status":"%s","tasks_reported":%s,"live_task_ids":"%s"}\\n' \\
-    "\$TAB_ID" "\$AGENT" "\$EVENT" "\$MATCHER" "\$TOOL_NAME" "\$SESSION_ID" "\$CWD" "\$TRANSCRIPT_PATH" "\$TS" "\$BG" "\$INTERRUPTED" "\$AGENT_ID" "\$AGENT_TYPE" "\$SPAWN_AGENT_ID" "\$RESUMED_AGENT_ID" "\$MONITOR_TASK_ID" "\$MONITOR_TIMEOUT_MS" "\$STOP_TASK_ID" "\$MODEL" "\$AUTO_APPROVED" "\$SOURCE" "\$SM_RESULT" "\$CLAUDE_PID_FIELD" "\$BG_TASK_ID" "\$NOTICE_TASK_ID" "\$NOTICE_STATUS" "\$TASKS_REPORTED" "\$LIVE_TASK_IDS" \\
+printf '{"tab_id":"%s","agent":"%s","event":"%s","matcher":"%s","tool_name":"%s","session_id":"%s","cwd":"%s","transcript_path":"%s","ts":%s,"bg":%s,"interrupted":%s,"agent_id":"%s","agent_type":"%s","spawn_agent_id":"%s","resumed_agent_id":"%s","monitor_task_id":"%s","monitor_timeout_ms":%s,"stop_task_id":"%s","model":"%s","auto_approved":%s,"source":"%s","sm_result":"%s","claude_pid":"%s","bg_task_id":"%s","notice_task_id":"%s","notice_status":"%s","tasks_reported":%s,"live_task_ids":"%s","fg_done_agent_id":"%s"}\\n' \\
+    "\$TAB_ID" "\$AGENT" "\$EVENT" "\$MATCHER" "\$TOOL_NAME" "\$SESSION_ID" "\$CWD" "\$TRANSCRIPT_PATH" "\$TS" "\$BG" "\$INTERRUPTED" "\$AGENT_ID" "\$AGENT_TYPE" "\$SPAWN_AGENT_ID" "\$RESUMED_AGENT_ID" "\$MONITOR_TASK_ID" "\$MONITOR_TIMEOUT_MS" "\$STOP_TASK_ID" "\$MODEL" "\$AUTO_APPROVED" "\$SOURCE" "\$SM_RESULT" "\$CLAUDE_PID_FIELD" "\$BG_TASK_ID" "\$NOTICE_TASK_ID" "\$NOTICE_STATUS" "\$TASKS_REPORTED" "\$LIVE_TASK_IDS" "\$FG_DONE_AGENT_ID" \\
     >> "\$OUT" 2>/dev/null
 
 # Auto-approve permission prompts (Claude + Codex). When the user has
@@ -753,11 +762,18 @@ if ($json.agent_id -and ($json.agent_id -is [string])) { $agentId = [string]$jso
 $agentType = ""
 if ($json.agent_type -and ($json.agent_type -is [string])) { $agentType = [string]$json.agent_type }
 $spawnAgentId = ""
+# The finished foreground agent's id, in a field of its own that changes no
+# count — see HANDLER_SH.
+$fgDoneAgentId = ""
 if ([string]$json.hook_event_name -eq "PostToolUse" -and $toolName -eq "Agent") {
     # status "completed" = a foreground agent that already finished, and gets no
     # SubagentStop — see HANDLER_SH.
-    if ($json.tool_response -and $json.tool_response.agentId -and ([string]$json.tool_response.status -ne "completed")) {
-        $spawnAgentId = [string]$json.tool_response.agentId
+    if ($json.tool_response -and $json.tool_response.agentId) {
+        if ([string]$json.tool_response.status -ne "completed") {
+            $spawnAgentId = [string]$json.tool_response.agentId
+        } else {
+            $fgDoneAgentId = [string]$json.tool_response.agentId
+        }
     }
 }
 
@@ -835,6 +851,7 @@ $noticeTaskId = ""
 $noticeStatus = ""
 if ([string]$json.hook_event_name -eq "UserPromptSubmit" -and $json.prompt -and ([string]$json.prompt).StartsWith("<task-notification>")) {
     $notice = ([string]$json.prompt -split "<summary>")[0]
+    # First <task-id> only, as in HANDLER_SH.
     if ($notice -cmatch "<task-id>([A-Za-z0-9_-]+)</task-id>") { $noticeTaskId = $Matches[1] }
     if ($notice -cmatch "<status>([a-z_]+)</status>") { $noticeStatus = $Matches[1] }
     if ($notice -match "<status>killed</status>" -and $notice -match "<task-id>([A-Za-z0-9_-]+)</task-id>") {
@@ -941,6 +958,7 @@ $out = [ordered]@{
     notice_status   = $noticeStatus
     tasks_reported  = [int]$tasksReported
     live_task_ids   = $liveTaskIds
+    fg_done_agent_id = $fgDoneAgentId
 }
 
 # IMPORTANT — write the per-tab .log line HERE (before any PermissionRequest

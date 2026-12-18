@@ -90,6 +90,9 @@ export interface TraceEvent {
      *  background tasks; `live_task_ids` is then that list, comma-separated. */
     tasks_reported?: 0 | 1
     live_task_ids?: string
+    /** PostToolUse(Agent) of a foreground agent that already finished: its id.
+     *  Mirrors HookStatusFile.fg_done_agent_id; read by the drift detector only. */
+    fg_done_agent_id?: string
 }
 
 /**

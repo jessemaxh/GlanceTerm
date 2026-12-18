@@ -249,3 +249,93 @@ describe('Monitor lifecycle', () => {
         expect(h.getMonitorInFlight(TAB)).toBe(1)
     })
 })
+
+/**
+ * A monitor that ends on its own. Claude fires no hook for that; the two signs
+ * are its task notice (main agent's monitors) and its id going missing from a
+ * stop's list of running tasks (the only one for a subagent's monitor). The
+ * badge used to keep a subagent's finished monitor 12–30 min, until timeout.
+ */
+describe('Monitor that completed on its own', () => {
+    const SUB = 'a5555555555555555'
+    const T = 1_790_000_000
+    const ev = (e: Partial<TraceEvent>): TraceEvent => ({ tab_id: TAB, agent: 'claude', event: 'PostToolUse', ts: T, ...e } as TraceEvent)
+    const started = (id: string, ts: number, owner = '') => ev({ tool_name: 'Monitor', monitor_task_id: id, monitor_timeout_ms: 3_600_000, agent_id: owner, ts })
+    const stop = (ts: number, running: string[], agent = '') => ev({ event: agent ? 'SubagentStop' : 'Stop', agent_id: agent, ts, tasks_reported: 1, live_task_ids: running.join(',') })
+
+    it('ends on its notice with any ending status, not on an event notice', () => {
+        for (const status of ['completed', 'failed', 'killed']) {
+            const h = new ReplayHarness()
+            h.process(started('bmon00001', T))
+            h.process(ev({ event: 'UserPromptSubmit', notice_task_id: 'bmon00001', notice_status: '', ts: T + 30 }))
+            h.process(ev({ event: 'UserPromptSubmit', notice_task_id: 'bmon00001', notice_status: 'running', ts: T + 31 }))
+            expect(h.getMonitorInFlight(TAB)).toBe(1)
+            h.process(ev({ event: 'UserPromptSubmit', notice_task_id: 'bmon00001', notice_status: status, ts: T + 60 }))
+            expect(h.getMonitorInFlight(TAB), status).toBe(0)
+        }
+    })
+
+    it('is not ended by a notice for another task', () => {
+        const h = new ReplayHarness()
+        h.process(started('bmon00001', T))
+        h.process(ev({ event: 'UserPromptSubmit', notice_task_id: 'bother001', notice_status: 'completed', ts: T + 60 }))
+        expect(h.getMonitorInFlight(TAB)).toBe(1)
+    })
+
+    it('ends, once lists are known to carry monitors, when its owner\'s stop no longer lists it', () => {
+        const h = new ReplayHarness()
+        h.process(ev({ tool_name: 'Agent', spawn_agent_id: SUB, ts: T }))
+        h.process(started('bmon00001', T + 10, SUB))
+        h.process(stop(T + 20, [SUB, 'bmon00001'], SUB))
+        expect(h.getMonitorInFlight(TAB)).toBe(1)
+        // Its event woke the subagent, which ended the monitor's run and stopped.
+        h.process(stop(T + 300, [SUB], SUB))
+        expect(h.getMonitorInFlight(TAB)).toBe(0)
+    })
+
+    it('ends on any later list that no longer has it, but not on one from the same few seconds', () => {
+        const h = new ReplayHarness()
+        h.process(ev({ tool_name: 'Agent', spawn_agent_id: SUB, ts: T }))
+        h.process(started('bmon00001', T + 10, SUB))
+        h.process(started('bmon00002', T + 10))
+        h.process(stop(T + 12, [SUB, 'bmon00001'], SUB))
+        // From the subagent, 2 s after the main agent's bmon00002 started: that
+        // list may have been built before it existed.
+        expect(h.getMonitorInFlight(TAB)).toBe(2)
+        h.process(stop(T + 100, []))
+        expect(h.getMonitorInFlight(TAB)).toBe(0)
+    })
+
+    it('is left to its timeout while no list has ever shown a monitor (unverified that Claude lists them)', () => {
+        const h = new ReplayHarness()
+        h.process(ev({ tool_name: 'Agent', spawn_agent_id: SUB, ts: T }))
+        h.process(started('bmon00001', T + 10, SUB))
+        h.process(stop(T + 300, [SUB], SUB))
+        h.process(stop(T + 400, []))
+        expect(h.getMonitorInFlight(TAB)).toBe(1)
+    })
+
+    it('learns that lists carry monitors per tab, and forgets it with the session', () => {
+        const h = new ReplayHarness()
+        const TAB_B = '77777777-7777-4777-8777-777777777777'
+        h.process(started('bmon00001', T))
+        h.process(stop(T + 5, ['bmon00001']))
+        // Another tab has not seen a monitor listed yet.
+        h.process({ ...started('bmonB0001', T), tab_id: TAB_B })
+        h.process({ ...stop(T + 300, []), tab_id: TAB_B })
+        expect(h.getMonitorInFlight(TAB_B)).toBe(1)
+        // A new session on the first tab starts from scratch too.
+        h.process(ev({ event: 'SessionStart', source: 'startup', ts: T + 400 }))
+        h.process(started('bmon00002', T + 410))
+        h.process(stop(T + 500, []))
+        expect(h.getMonitorInFlight(TAB)).toBe(1)
+    })
+
+    it('is not ended by a stop that carried no readable list', () => {
+        const h = new ReplayHarness()
+        h.process(started('bmon00001', T))
+        h.process(stop(T + 5, ['bmon00001']))
+        h.process(ev({ event: 'Stop', ts: T + 300, tasks_reported: 0, live_task_ids: '' }))
+        expect(h.getMonitorInFlight(TAB)).toBe(1)
+    })
+})

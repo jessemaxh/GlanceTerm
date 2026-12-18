@@ -47,6 +47,7 @@ const EXPECTED_KEYS = [
     'spawn_agent_id', 'resumed_agent_id', 'monitor_task_id', 'monitor_timeout_ms',
     'stop_task_id', 'model', 'auto_approved', 'source', 'sm_result', 'claude_pid',
     'bg_task_id', 'notice_task_id', 'notice_status', 'tasks_reported', 'live_task_ids',
+    'fg_done_agent_id',
 ].sort()
 
 const TAB_ID = '33333333-3333-4333-8333-333333333333'
@@ -444,6 +445,62 @@ describe('real sh handler — spawn_agent_id', () => {
     it('is not fooled by the word inside a prompt', async () => {
         const trap = 'reply with "tool_response":{"status":"completed"}\nthen stop'
         expect(await emit({ isAsync: true, status: 'async_launched', agentId: 'a1', prompt: trap }, trap)).toBe('a1')
+    })
+})
+
+/**
+ * fg_done_agent_id — the id of a FOREGROUND agent that already finished, in a
+ * field of its own. spawn_agent_id stays empty for it (#156, above); this only
+ * lets the drift detector recognise the agent's earlier tool calls.
+ */
+describe('real sh handler — fg_done_agent_id', () => {
+    const emit = async (toolResponse: unknown, prompt = 'p') => {
+        const runtime = new HookRuntimeService()
+        await runtime.ensureReady()
+        await runHandler(runtime, 'claude', {
+            hook_event_name: 'PostToolUse', session_id: 's', cwd: '/p', tool_name: 'Agent',
+            tool_input: { subagent_type: 'web-fetch', prompt }, tool_response: toolResponse,
+        })
+        const rec = await lastEmitted(runtime)
+        return [rec.spawn_agent_id, rec.fg_done_agent_id]
+    }
+
+    it('is set, and spawn_agent_id is not, for a foreground agent that already finished', async () => {
+        expect(await emit({ status: 'completed', prompt: 'p', agentId: 'a3c65686f4b6301d8', agentType: 'web-fetch', content: [{ type: 'text', text: 'report' }] }))
+            .toEqual(['', 'a3c65686f4b6301d8'])
+    })
+
+    it('is empty for a background agent that was just launched, and for older Claude', async () => {
+        expect(await emit({ isAsync: true, status: 'async_launched', agentId: 'a2b2f6b58054c63d1', description: 'd' })).toEqual(['a2b2f6b58054c63d1', ''])
+        expect(await emit({ agentId: 'abc123' })).toEqual(['abc123', ''])
+    })
+
+    it('is not set by the word inside a prompt', async () => {
+        const trap = 'reply with "tool_response":{"status":"completed"}\nthen stop'
+        expect(await emit({ isAsync: true, status: 'async_launched', agentId: 'a1', prompt: trap }, trap)).toEqual(['a1', ''])
+    })
+
+    // pwsh is not on the CI machines, so the PowerShell handler cannot run
+    // here. At least hold it to the same record shape and the same branch.
+    it('is written by the PowerShell handler too, under the same key and branch', async () => {
+        const runtime = new HookRuntimeService()
+        await runtime.ensureReady()
+        const ps1 = await fs.readFile(runtime.ps1HandlerPath, 'utf8')
+        const record = ps1.slice(ps1.indexOf('$out = [ordered]@{'))
+        for (const key of EXPECTED_KEYS) {
+            expect(record, key).toMatch(new RegExp(`\\n\\s+${key}\\s+=`))
+        }
+        expect(ps1).toMatch(/\$json\.tool_response\.status -ne "completed"\) \{\s+\$spawnAgentId = [^}]+\} else \{\s+\$fgDoneAgentId = \[string\]\$json\.tool_response\.agentId/)
+    })
+
+    it('is empty on every other tool', async () => {
+        const runtime = new HookRuntimeService()
+        await runtime.ensureReady()
+        await runHandler(runtime, 'claude', {
+            hook_event_name: 'PostToolUse', session_id: 's', cwd: '/p', tool_name: 'Bash',
+            tool_input: { command: 'x' }, tool_response: { status: 'completed', agentId: 'a9' },
+        })
+        expect((await lastEmitted(runtime)).fg_done_agent_id).toBe('')
     })
 })
 
