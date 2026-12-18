@@ -279,13 +279,18 @@ const WOKEN_AGENT_STALE_MS = 900_000
  * stretch of a waiting subagent starting 600–630 s after its shell started —
  * this TTL, then counted from the start and never extended. 43 shells a
  * subagent asked for ran past 10 min; none outlived its owner's hand-back.
- * Only BG_TASK_MAX_MS bounds those.
+ * Only BG_ASKED_HOLD_MAX_MS / BG_AUTO_HOLD_MAX_MS bound those.
  *
  * Two horizons, because the two kinds of shell fail in different directions:
  *
  *   - One that Claude moved to the background itself is a command the agent
- *     was WAITING for. 30 min — the horizon of a Monitor with no known timeout
- *     — is a safety net.
+ *     was WAITING for. Where the session has background time limits Claude
+ *     stops it about 10 minutes later ("stopped after reaching its background
+ *     time limit", a `killed` notice — probed on Claude Code 2.1.351 in a
+ *     headless session, fixture real-agent-lifecycle-payloads.json autoLimit).
+ *     That limit is not universal: interactive sessions in the replay ran such
+ *     shells for up to 67 min. 30 min — the horizon of a Monitor with no known
+ *     timeout — is a safety net once nothing refreshes it.
  *   - One the agent ASKED to run in the background may be a job it will wait
  *     for, or a dev server / `tail -f` it simply leaves behind, and nothing in
  *     the hooks tells the two apart. Once its owner has handed back (or for the
@@ -296,15 +301,28 @@ const BG_TASK_TTL_MS = 30 * 60_000
 const BG_ASKED_TASK_TTL_MS = 10 * 60_000
 
 /**
- * Hard cap on how long one background shell is tracked, counted from the
- * moment it went to the background and never extended — not by its owner
- * still running, not by lists that keep showing it. The safety net for an
- * owner whose end is never seen: an agent type that does not hand back (the
- * `fork` agents seen in real logs end with a plain SubagentStop), or a lost
- * line. In the same 4-day replay the longest shell a subagent waited on ran
- * 88 min; 3 h is twice that, and bounds a wrongly "working" row to 3 h.
+ * How long one background shell may hold its owning subagent at "working",
+ * counted from the moment it went to the background and never extended. It
+ * caps the HOLD only: a shell that Claude's lists keep showing as running stays
+ * tracked (and on the shell badge) past it, and drops out by the TTL once the
+ * lists stop showing it.
+ *
+ * Why a cap at all: Claude itself calls an agent that stopped with a process of
+ * its own still running "waiting on its own background work" — it may resume
+ * when that process ends — and nothing in the hooks tells a job it waits for
+ * from a dev server it left behind. A subagent is also left off the lists of
+ * running tasks while it waits (probed 2026-12-18), so those lists cannot say
+ * it finished either. This is the bound for that case.
+ *
+ * BG_ASKED_HOLD_MAX_MS: in the 4-day replay the longest shell a subagent
+ * asked for and waited on ran 88 min; 3 h is twice that.
+ * BG_AUTO_HOLD_MAX_MS: a shell Claude moved to the background is stopped by
+ * Claude after ~10 min where the session has background time limits (see
+ * BG_TASK_TTL_MS), but interactive sessions in the replay ran them for up to
+ * 67 min; 2 h is about twice that.
  */
-const BG_TASK_MAX_MS = 3 * 60 * 60_000
+const BG_ASKED_HOLD_MAX_MS = 3 * 60 * 60_000
+const BG_AUTO_HOLD_MAX_MS = 2 * 60 * 60_000
 
 /** Cap on remembered expired shells per tab (see `expiredBgTasks`). */
 const MAX_EXPIRED_BG_TASKS = 200
@@ -1020,9 +1038,10 @@ export class HookWatcherService implements OnDestroy {
      *   - without such a list (older Claude): the owning agent waking and
      *     stopping again closes what it had open at its previous stop;
      *   - BG_TASK_TTL_MS / BG_ASKED_TASK_TTL_MS from its last sign of life, but
-     *     only once its owner has finished (`finishedAgents`) or for the main
-     *     agent; BG_TASK_MAX_MS from its start in every case, so nothing here
-     *     can keep a row "working" for good;
+     *     only once its owner has finished (`finishedAgents`), is past its hold
+     *     cap (BG_ASKED_HOLD_MAX_MS / BG_AUTO_HOLD_MAX_MS, which also ends the
+     *     hold), or for the main agent — so nothing here can keep a row
+     *     "working" for good;
      *   - the session ending, a reset, the tab closing.
      * Kept across compaction, which stops nothing that runs in the background.
      */
@@ -1043,11 +1062,21 @@ export class HookWatcherService implements OnDestroy {
     private readonly finishedAgents = new Map<string, Map<string, number>>()
 
     /**
-     * Per tab, shells dropped by the TTL (never by an explicit end or by
-     * BG_TASK_MAX_MS), so that a later stop OF THEIR OWNER that still lists
-     * them as running can put them back. Bounded by MAX_EXPIRED_BG_TASKS.
+     * Per tab, shells dropped by the TTL (never by an explicit end), with when,
+     * so that a later stop that still lists them as running can put them back.
+     * Bounded by MAX_EXPIRED_BG_TASKS.
      */
-    private readonly expiredBgTasks = new Map<string, Map<string, BgTask>>()
+    private readonly expiredBgTasks = new Map<string, Map<string, BgTask & { droppedAt: number }>>()
+
+    /**
+     * Per tab, when each subagent was last seen starting work again: a spawn,
+     * a SendMessage resume, a new background shell, or its own stop still
+     * listing a task of its own (Claude then calls it "waiting on its own
+     * background work"). A hand-back logged with an EARLIER timestamp is a late
+     * line from before that and does not mark the agent finished — hook lines
+     * land out of order under load (see BG_TASK_SETTLE_MS).
+     */
+    private readonly agentWorkedAt = new Map<string, Map<string, number>>()
 
     /**
      * Per tab, the last list of running tasks each agent's own stop carried
@@ -1142,13 +1171,15 @@ export class HookWatcherService implements OnDestroy {
      *     monitors the main agent started; a subagent's monitor reports to the
      *     subagent, which fires no prompt hook, so it needs the second sign.
      *   - a Stop / SubagentStop list of running tasks that no longer has the
-     *     id, with the same owner / settle rules as shells. Whether Claude puts
-     *     monitors on that list is NOT verified (the captured payloads have no
-     *     monitor). So this is only used once a list has been seen to contain a
-     *     tracked monitor id — before that, a missing id proves nothing and the
-     *     monitor is left to its timeout as before.
+     *     id, with the same owner / settle rules as shells. Claude Code 2.1.351
+     *     lists a running Monitor there as `{type: "monitor", status:
+     *     "running"}` (probed 2026-12-18, replay/fixtures/real-agent-lifecycle-
+     *     payloads.json). Still only used per tab once a list there has been
+     *     seen to contain a tracked monitor id, so an older Claude that lists
+     *     shells but not monitors cannot end every monitor at its next stop.
+     *     Reset with the session.
      */
-    private monitorsSeenInTaskLists = false
+    private readonly monitorsSeenInTaskLists = new Set<string>()
 
     /**
      * Per-tab byte offset of the next unread byte in `<TAB_ID>.log`. Append-only
@@ -1332,8 +1363,13 @@ export class HookWatcherService implements OnDestroy {
         return n
     }
 
-    /** The tab's tracked background shells, without the ones past their TTL
-     *  or BG_TASK_MAX_MS — see `bgTasks`. */
+    /**
+     * The tab's tracked background shells, without the ones dropped by the TTL —
+     * see `bgTasks`. A shell whose owner may still be waiting on it is exempt
+     * from the TTL until the owner's hold cap; past that, only lists that keep
+     * showing it running keep it (the shell badge must not lose a shell Claude
+     * still reports as running).
+     */
     private openBgTasks (tabId: string): Map<string, BgTask> | undefined {
         const tasks = this.bgTasks.get(tabId)
         if (!tasks) {
@@ -1342,18 +1378,13 @@ export class HookWatcherService implements OnDestroy {
         const now = this.now()
         const short = tabId.slice(0, 8)
         for (const [id, task] of tasks) {
-            if (now - task.openedAt > BG_TASK_MAX_MS) {
-                tasks.delete(id)
-                debugLog.log('debug', 'bgtask', `${short} -bgtask ${id} (tracked for ${Math.round(BG_TASK_MAX_MS / 60_000)} min, the cap)`)
-                continue
-            }
-            if (this.ownerStillWorking(tabId, task.owner)) {
+            if (!this.pastHoldCap(task, now) && this.ownerStillWorking(tabId, task.owner)) {
                 continue
             }
             const ttl = task.auto ? BG_TASK_TTL_MS : BG_ASKED_TASK_TTL_MS
             if (now - task.seenAt > ttl) {
                 tasks.delete(id)
-                this.rememberExpired(tabId, id, task)
+                this.rememberExpired(tabId, id, task, now)
                 debugLog.log('debug', 'bgtask', `${short} -bgtask ${id} (no sign of it for ${Math.round(ttl / 60_000)} min)`)
             }
         }
@@ -1362,6 +1393,11 @@ export class HookWatcherService implements OnDestroy {
             return undefined
         }
         return tasks
+    }
+
+    /** Has this shell been holding its owner for longer than it may? */
+    private pastHoldCap (task: BgTask, now: number): boolean {
+        return now - task.openedAt > (task.auto ? BG_AUTO_HOLD_MAX_MS : BG_ASKED_HOLD_MAX_MS)
     }
 
     /**
@@ -1379,14 +1415,14 @@ export class HookWatcherService implements OnDestroy {
             || !!this.wokenAgents.get(tabId)?.has(owner)
     }
 
-    private rememberExpired (tabId: string, id: string, task: BgTask): void {
+    private rememberExpired (tabId: string, id: string, task: BgTask, droppedAt: number): void {
         let expired = this.expiredBgTasks.get(tabId)
         if (!expired) {
             expired = new Map()
             this.expiredBgTasks.set(tabId, expired)
         }
         expired.delete(id)
-        expired.set(id, task)
+        expired.set(id, { ...task, droppedAt })
         if (expired.size > MAX_EXPIRED_BG_TASKS) {
             expired.delete(expired.keys().next().value)
         }
@@ -1423,9 +1459,14 @@ export class HookWatcherService implements OnDestroy {
         const woken = this.wokenAgents.get(tabId)
         const stopped = this.stoppedAgents.get(tabId)
         const finished = this.finishedAgents.get(tabId)
+        const now = this.now()
         const held = new Set<string>()
-        for (const { owner } of tasks.values()) {
-            if (owner && stopped?.has(owner) && !live?.has(owner) && !woken?.has(owner) && !finished?.has(owner)) {
+        for (const task of tasks.values()) {
+            const owner = task.owner
+            if (
+                owner && stopped?.has(owner) && !live?.has(owner) && !woken?.has(owner) && !finished?.has(owner)
+                && !this.pastHoldCap(task, now)
+            ) {
                 held.add(owner)
             }
         }
@@ -1444,7 +1485,9 @@ export class HookWatcherService implements OnDestroy {
         if (endsSession(parsed)) {
             this.lastTaskList.delete(tabId)
             this.finishedAgents.delete(tabId)
+            this.agentWorkedAt.delete(tabId)
             this.expiredBgTasks.delete(tabId)
+            this.monitorsSeenInTaskLists.delete(tabId)
             return this.bgTasks.delete(tabId)
         }
         let tasks = this.bgTasks.get(tabId)
@@ -1494,12 +1537,23 @@ export class HookWatcherService implements OnDestroy {
             if (lists.size > MAX_STOPPED_AGENTS) {
                 lists.delete(lists.keys().next().value)
             }
+            const expired = this.expiredBgTasks.get(tabId)
+            // A subagent whose own stop still lists a task of its own is
+            // "waiting on its own background work", in Claude's words, whatever
+            // it handed back before: Claude wakes it when that work ends (seen
+            // in a probe: hand-back, then a stop listing its shell, then woken
+            // and working again 40 s later). Not finished.
+            if (parsed.event === 'SubagentStop' && stopper) {
+                const ownsListed = [...listed].some(id => tasks?.get(id)?.owner === stopper || expired?.get(id)?.owner === stopper)
+                if (ownsListed && this.noteAgentWorked(tabId, stopper, eventAt)) {
+                    changed = true
+                }
+            }
             // Claude still lists it as running: that is a sign of life, from
             // any agent's list. And a shell the TTL already dropped comes back
-            // when its OWNER's own stop still lists it — that agent is not
-            // done with it. Never past BG_TASK_MAX_MS, never for an owner that
-            // has handed back, never on another agent's list.
-            const expired = this.expiredBgTasks.get(tabId)
+            // when a list still has it: its owner's own stop at once, anyone
+            // else's once it is clearly later than the drop (BG_TASK_SETTLE_MS).
+            // Never past its hold cap, never for an owner that has finished.
             for (const id of listed) {
                 const open = tasks?.get(id)
                 if (open) {
@@ -1509,16 +1563,17 @@ export class HookWatcherService implements OnDestroy {
                 const old = expired?.get(id)
                 if (
                     old
-                    && old.owner === stopper
-                    && !this.finishedAgents.get(tabId)?.has(stopper)
-                    && eventAt - old.openedAt <= BG_TASK_MAX_MS
+                    && (old.owner === stopper || eventAt - old.droppedAt >= BG_TASK_SETTLE_MS)
+                    && !this.finishedAgents.get(tabId)?.has(old.owner)
+                    && !this.pastHoldCap(old, eventAt)
                 ) {
                     expired!.delete(id)
                     tasks ??= new Map()
-                    tasks.set(id, { ...old, seenAt: eventAt })
+                    const { droppedAt: _dropped, ...task } = old
+                    tasks.set(id, { ...task, seenAt: eventAt })
                     this.bgTasks.set(tabId, tasks)
                     changed = true
-                    debugLog.log('debug', 'bgtask', `${short} +bgtask ${id} (its owner's stop still lists it) → ${tasks.size}`)
+                    debugLog.log('debug', 'bgtask', `${short} +bgtask ${id} (a stop still lists it) → ${tasks.size}`)
                 }
             }
         }
@@ -1603,10 +1658,10 @@ export class HookWatcherService implements OnDestroy {
         if (listed) {
             for (const id of live.keys()) {
                 if (listed.has(id)) {
-                    this.monitorsSeenInTaskLists = true
+                    this.monitorsSeenInTaskLists.add(tabId)
                 }
             }
-            if (this.monitorsSeenInTaskLists) {
+            if (this.monitorsSeenInTaskLists.has(tabId)) {
                 // Same rules as for shells: the owner's own list is proof at
                 // once, anyone else's only once it is clearly later than the
                 // start (hooks run asynchronously — see BG_TASK_SETTLE_MS).
@@ -1627,15 +1682,16 @@ export class HookWatcherService implements OnDestroy {
     /**
      * Fold one event into `finishedAgents`. Returns true if the set changed.
      * Finished: the agent's SubagentHandback, or Claude's notice that it
-     * `failed`. Not finished any more: a spawn or resume of the id, or the
-     * agent putting a new shell in the background.
+     * `failed` — unless the agent was seen starting work again at a later
+     * timestamp (`agentWorkedAt`). Not finished any more: a spawn or resume of
+     * the id, or the agent putting a new shell in the background. (Its own stop
+     * still listing a task of its own does the same — see trackBgTasks.)
      */
     private trackFinishedAgent (parsed: HookStatusFile, eventAt: number): boolean {
         const tabId = parsed.tab_id
-        let finished = this.finishedAgents.get(tabId)
         let changed = false
         for (const id of [parsed.spawn_agent_id, parsed.resumed_agent_id, parsed.bg_task_id ? parsed.agent_id : '']) {
-            if (id && finished?.delete(id)) {
+            if (id && this.noteAgentWorked(tabId, id, eventAt)) {
                 changed = true
             }
         }
@@ -1648,22 +1704,51 @@ export class HookWatcherService implements OnDestroy {
         ) {
             done = parsed.notice_task_id
         }
-        if (done && !finished?.has(done)) {
-            if (!finished) {
-                finished = new Map()
-                this.finishedAgents.set(tabId, finished)
-            }
-            finished.set(done, eventAt)
-            if (finished.size > MAX_STOPPED_AGENTS) {
-                finished.delete(finished.keys().next().value)
-            }
-            changed = true
-            debugLog.log('debug', 'bgtask', `${tabId.slice(0, 8)} finished ${done.slice(0, 8)}`)
+        if (!done) {
+            return changed
         }
-        if (finished?.size === 0) {
+        const worked = this.agentWorkedAt.get(tabId)?.get(done)
+        if (worked !== undefined && worked > eventAt) {
+            debugLog.log('debug', 'bgtask', `${tabId.slice(0, 8)} ignore late hand-back of ${done.slice(0, 8)}`)
+            return changed
+        }
+        let finished = this.finishedAgents.get(tabId)
+        if (finished?.has(done)) {
+            return changed
+        }
+        if (!finished) {
+            finished = new Map()
+            this.finishedAgents.set(tabId, finished)
+        }
+        finished.set(done, eventAt)
+        if (finished.size > MAX_STOPPED_AGENTS) {
+            finished.delete(finished.keys().next().value)
+        }
+        debugLog.log('debug', 'bgtask', `${tabId.slice(0, 8)} finished ${done.slice(0, 8)}`)
+        return true
+    }
+
+    /** The agent started work again at `at`: not finished, and a hand-back
+     *  stamped before `at` is stale. Returns true if it had been finished. */
+    private noteAgentWorked (tabId: string, agentId: string, at: number): boolean {
+        let worked = this.agentWorkedAt.get(tabId)
+        if (!worked) {
+            worked = new Map()
+            this.agentWorkedAt.set(tabId, worked)
+        }
+        worked.delete(agentId)
+        worked.set(agentId, Math.max(at, worked.get(agentId) ?? at))
+        if (worked.size > MAX_STOPPED_AGENTS) {
+            worked.delete(worked.keys().next().value)
+        }
+        const finished = this.finishedAgents.get(tabId)
+        if (!finished?.delete(agentId)) {
+            return false
+        }
+        if (finished.size === 0) {
             this.finishedAgents.delete(tabId)
         }
-        return changed
+        return true
     }
 
     /** Self-woken subagents still counted — see `wokenAgents`. */
@@ -2596,7 +2681,10 @@ export class HookWatcherService implements OnDestroy {
         const bgTasksDropped = this.bgTasks.delete(tabId)
         this.lastTaskList.delete(tabId)
         this.finishedAgents.delete(tabId)
+        this.agentWorkedAt.delete(tabId)
         this.expiredBgTasks.delete(tabId)
+        this.monitorsSeenInTaskLists.delete(tabId)
+        this.drift.forgetTab(tabId)
         this.lastEscAt.delete(tabId)
         return snapshotDropped || liveDropped || offsetDropped || bgDropped || monDropped || tombDropped
             || wfDropped || wfStartDropped || wokenDropped || bgTasksDropped
@@ -2679,6 +2767,9 @@ export class HookWatcherService implements OnDestroy {
      * re-reads from the retained offset rather than re-scanning the whole log.
      */
     clearSideChannel (tabId: string): boolean {
+        // The drift detector's per-tab memory too (stops, held findings): a
+        // dead agent's state must not explain away a new one's.
+        this.drift.forgetTab(tabId)
         // Cheap guard so the per-tick call from every plain (never-AI) shell
         // tab is a set of has-checks, not four Map.delete misses.
         if (
@@ -2704,7 +2795,9 @@ export class HookWatcherService implements OnDestroy {
         this.bgTasks.delete(tabId)
         this.lastTaskList.delete(tabId)
         this.finishedAgents.delete(tabId)
+        this.agentWorkedAt.delete(tabId)
         this.expiredBgTasks.delete(tabId)
+        this.monitorsSeenInTaskLists.delete(tabId)
         return true
     }
 

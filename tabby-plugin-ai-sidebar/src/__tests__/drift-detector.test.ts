@@ -396,3 +396,29 @@ describe('HookWatcher feeds ownership and foreground ids to the detector', () =>
         expect(driftLines(spy).some(l => l.includes('never-spawned'))).toBe(true)
     })
 })
+
+describe('DriftDetector.forgetTab', () => {
+    it('drops a tab\'s stops, held findings and foreground ids', () => {
+        const d = new DriftDetector()
+        d.observe(ev({ event: 'SubagentStop', agentId: 'af1', toolName: '', at: 1000 * S }), live)
+        d.observe(ev({ agentId: 'apend1', at: 1001 * S }), live)
+        d.observe(ev({ event: 'PostToolUse', toolName: 'Agent', fgDoneAgentId: 'afg9', at: 1002 * S }), live)
+        d.forgetTab(TAB)
+        // The held never-spawned finding is gone…
+        expect(endTurn(d, 1010 * S)).toEqual([])
+        // …the stop is forgotten, so this reads never-spawned (held), not active-after-stop…
+        expect(kinds(d, ev({ agentId: 'af1', at: 1200 * S }))).toEqual([])
+        // …and the foreground id no longer explains its agent away.
+        d.observe(ev({ agentId: 'afg9', at: 1300 * S }), live)
+        expect(endTurn(d, 1400 * S).map(f => f.message).join()).toContain('afg9')
+    })
+
+    it('is called when HookWatcher clears a tab', () => {
+        const h = new ReplayHarness()
+        const spy = vi.spyOn((h.watcher as any).drift, 'forgetTab')
+        h.watcher.clearSideChannel(TAB)
+        h.watcher.retainOnly(new Set(['some-other-tab']))
+        expect(spy).toHaveBeenCalledWith(TAB)
+        vi.restoreAllMocks()
+    })
+})

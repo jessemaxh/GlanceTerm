@@ -127,6 +127,17 @@ export class DriftDetector {
      *  NEVER_SPAWNED_SETTLE_MS). `due` is set once the main agent stopped. */
     private readonly pendingNeverSpawned = new Map<string, Map<string, { key: string, message: string, due: number | null }>>()
 
+    /** Drop everything remembered for a tab — called when the tab closes or
+     *  its agent died without a SessionEnd. Reported keys stay: they only
+     *  dedupe log lines, and are bounded by MAX_KEYS. */
+    forgetTab (tabId: string): void {
+        this.stoppedAt.delete(tabId)
+        this.lastUnattributedResumeAt.delete(tabId)
+        this.resumedAt.delete(tabId)
+        this.fgDone.delete(tabId)
+        this.pendingNeverSpawned.delete(tabId)
+    }
+
     /** Feed one live event. Returns the findings it produced, already deduped,
      *  so the caller only has to log them. */
     observe (ev: DriftEvent, ctx: DriftContext): DriftFinding[] {

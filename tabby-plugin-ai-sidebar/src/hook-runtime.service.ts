@@ -368,6 +368,10 @@ if [ "\$EVENT" = "UserPromptSubmit" ]; then
     # keeps meaning "ended from outside" — a completed notice for an AGENT id
     # must not read as that agent being killed. Only the two envelope tags are
     # read; the summary, which is prose, is cut off above.
+    # Only the FIRST <task-id> is kept. Every notice seen so far names one task;
+    # should Claude ever batch several into one prompt, the rest are not closed
+    # here and fall back to the next stop's list of running tasks or the TTL —
+    # never to a wrong close. Same in the PowerShell handler.
     if [ -n "\$NOTICE" ]; then
         NOTICE_TASK_ID=$(printf '%s' "\$NOTICE" \\
             | grep -oE '<task-id>[A-Za-z0-9_-]+</task-id>' | head -1 \\
@@ -847,6 +851,7 @@ $noticeTaskId = ""
 $noticeStatus = ""
 if ([string]$json.hook_event_name -eq "UserPromptSubmit" -and $json.prompt -and ([string]$json.prompt).StartsWith("<task-notification>")) {
     $notice = ([string]$json.prompt -split "<summary>")[0]
+    # First <task-id> only, as in HANDLER_SH.
     if ($notice -cmatch "<task-id>([A-Za-z0-9_-]+)</task-id>") { $noticeTaskId = $Matches[1] }
     if ($notice -cmatch "<status>([a-z_]+)</status>") { $noticeStatus = $Matches[1] }
     if ($notice -match "<status>killed</status>" -and $notice -match "<task-id>([A-Za-z0-9_-]+)</task-id>") {

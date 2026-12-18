@@ -315,6 +315,22 @@ describe('Monitor that completed on its own', () => {
         expect(h.getMonitorInFlight(TAB)).toBe(1)
     })
 
+    it('learns that lists carry monitors per tab, and forgets it with the session', () => {
+        const h = new ReplayHarness()
+        const TAB_B = '77777777-7777-4777-8777-777777777777'
+        h.process(started('bmon00001', T))
+        h.process(stop(T + 5, ['bmon00001']))
+        // Another tab has not seen a monitor listed yet.
+        h.process({ ...started('bmonB0001', T), tab_id: TAB_B })
+        h.process({ ...stop(T + 300, []), tab_id: TAB_B })
+        expect(h.getMonitorInFlight(TAB_B)).toBe(1)
+        // A new session on the first tab starts from scratch too.
+        h.process(ev({ event: 'SessionStart', source: 'startup', ts: T + 400 }))
+        h.process(started('bmon00002', T + 410))
+        h.process(stop(T + 500, []))
+        expect(h.getMonitorInFlight(TAB)).toBe(1)
+    })
+
     it('is not ended by a stop that carried no readable list', () => {
         const h = new ReplayHarness()
         h.process(started('bmon00001', T))
