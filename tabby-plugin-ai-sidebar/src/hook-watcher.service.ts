@@ -496,6 +496,17 @@ export const CONTINUED_IN_TAIL_BYTES = 256 * 1024
  *  so a miss is retried — but not on every event of a foreign session. */
 export const CONTINUED_IN_RETRY_MS = 3000
 
+/** Events dropped as nested while their session might still turn out to be a
+ *  fork of the tab's conversation (its first events can arrive before the
+ *  `continued-in` record) are held this long, at most this many per session,
+ *  and replayed if the session is adopted. */
+export const PENDING_FORK_EVENT_MS = 30_000
+export const PENDING_FORK_EVENT_MAX = 50
+/** Most candidate sessions held per tab (a spare, a nested `claude -p`, …). */
+const PENDING_FORK_SESSIONS_MAX = 4
+/** Most claude pids remembered per tab in `seenPidSession`. */
+const SEEN_PIDS_PER_TAB_MAX = 16
+
 /**
  * Session ids the conversation `fromSessionId` was continued in, according to
  * the `continued-in` records at the end of its transcript.
@@ -879,6 +890,23 @@ export class HookWatcherService implements OnDestroy {
      *  linking that session to the tab's conversation. Throttles retries to
      *  one per CONTINUED_IN_RETRY_MS. Bounded. */
     private readonly continuedInMissAt = new Map<string, number>()
+    /** Tabs whose anchor session was reached through a `continued-in` record,
+     *  i.e. it runs in a background process, not in the tab's claude. While
+     *  set, a NEW pid resuming exactly that session after the adopted one
+     *  died (the daemon respawning its worker) is adopted too. Cleared when
+     *  the tab's own claude reports a session again, or the owner changes. */
+    private readonly anchorFromContinuedIn = new Set<string>()
+    /** Last owner pid TabMonitor reported per tab, kept through a null so a
+     *  real replacement after a gap still resets the adoption. */
+    private readonly lastOwnerPid = new Map<string, number>()
+    /** Per tab: claude pid -> the session and transcript its latest event
+     *  carried, from every claude event including cold-loaded ones. Lets the
+     *  anchor be rebuilt when the owner becomes known after a window reload,
+     *  since a viewer claude sends no more hooks. Bounded per tab. */
+    private readonly seenPidSession = new Map<string, Map<number, { session: string, transcript?: string }>>()
+    /** Per tab: session -> events dropped as nested that a later
+     *  `continued-in` adoption should replay. Bounded and expiring. */
+    private readonly pendingForkEvents = new Map<string, Map<string, { parsed: HookStatusFile, adapter: HookAdapter, at: number }[]>>()
 
     /** Notable drift findings since the user last dismissed them, newest last.
      *  Read by the sidebar to show a notice; bounded so it can't grow. */
@@ -1647,21 +1675,112 @@ export class HookWatcherService implements OnDestroy {
     /** Record which claude owns a tab (null when the tab has no claude). Called
      *  by TabMonitor on every poll with the pid its process scan found. */
     setTabOwnerPid (tabId: string, pid: number | null): void {
-        const prev = this.tabOwnerPid.get(tabId)
+        // Compared with the last NON-null owner: a transient null must not
+        // wipe the adoption (the viewer claude sends no hooks to rebuild the
+        // anchor), but a different claude after a null is still a replacement.
+        const prev = this.lastOwnerPid.get(tabId)
         if (prev !== undefined && pid && pid > 0 && pid !== prev) {
             // A different claude now owns the tab: a background session
-            // adopted for the previous one is no longer this tab's. Only a
-            // real replacement counts — a transient null must not wipe it,
-            // because the viewer claude sends no hooks to rebuild the anchor.
+            // adopted for the previous one is no longer this tab's.
             this.adoptedPid.delete(tabId)
             this.ownerSession.delete(tabId)
             this.ownerTranscript.delete(tabId)
+            this.anchorFromContinuedIn.delete(tabId)
+            this.pendingForkEvents.delete(tabId)
         }
         if (pid && pid > 0) {
             this.tabOwnerPid.set(tabId, pid)
+            this.lastOwnerPid.set(tabId, pid)
+            if (!this.ownerSession.has(tabId)) {
+                // Owner just learned (window reload, or a new claude): rebuild
+                // the anchor from what that pid last reported, if anything.
+                const seen = this.seenPidSession.get(tabId)?.get(pid)
+                if (seen) {
+                    this.ownerSession.set(tabId, seen.session)
+                    if (seen.transcript) {
+                        this.ownerTranscript.set(tabId, seen.transcript)
+                    }
+                }
+            }
         } else {
             this.tabOwnerPid.delete(tabId)
         }
+    }
+
+    private rememberPidSession (tabId: string, pid: number, session: string, transcript: string | undefined): void {
+        let perTab = this.seenPidSession.get(tabId)
+        if (!perTab) {
+            perTab = new Map()
+            this.seenPidSession.set(tabId, perTab)
+        }
+        perTab.delete(pid)
+        perTab.set(pid, { session, transcript: transcript === '' ? undefined : transcript })
+        if (perTab.size > SEEN_PIDS_PER_TAB_MAX) {
+            perTab.delete(perTab.keys().next().value)
+        }
+    }
+
+    /** Hold an event dropped as nested in case its session is adopted later
+     *  through a `continued-in` record that hasn't been written yet. Only
+     *  sessions that could still qualify are held: a different session than
+     *  the anchor, an anchor transcript to look in, and not the adopted pid
+     *  (whose off-anchor events are a deliberate refusal). */
+    private holdPendingForkEvent (parsed: HookStatusFile, adapter: HookAdapter, claudePid: number | null): void {
+        const tabId = parsed.tab_id
+        const session = parsed.session_id
+        const anchor = this.ownerSession.get(tabId)
+        if (!session || !anchor || session === anchor || !this.ownerTranscript.has(tabId) ||
+            claudePid === null || this.adoptedPid.get(tabId) === claudePid) {
+            return
+        }
+        const now = this.now()
+        let perTab = this.pendingForkEvents.get(tabId)
+        if (!perTab) {
+            perTab = new Map()
+            this.pendingForkEvents.set(tabId, perTab)
+        }
+        let list = perTab.get(session) ?? []
+        list = list.filter(e => now - e.at <= PENDING_FORK_EVENT_MS)
+        list.push({ parsed, adapter, at: now })
+        if (list.length > PENDING_FORK_EVENT_MAX) {
+            list.splice(0, list.length - PENDING_FORK_EVENT_MAX)
+        }
+        perTab.delete(session)
+        perTab.set(session, list)
+        if (perTab.size > PENDING_FORK_SESSIONS_MAX) {
+            perTab.delete(perTab.keys().next().value)
+        }
+    }
+
+    private replayHeldForkEvents (tabId: string, session: string, pid: number): boolean {
+        let changed = false
+        for (const held of this.takePendingForkEvents(tabId, session, pid)) {
+            try {
+                if (this.processEvent(held.parsed, held.adapter)) {
+                    changed = true
+                }
+            } catch (err) {
+                // eslint-disable-next-line no-console
+                console.error('[glanceterm] replaying held fork event failed', err)
+            }
+        }
+        return changed
+    }
+
+    /** Held events of a just-adopted session from that pid, oldest first,
+     *  still fresh. Removes the session's held events. */
+    private takePendingForkEvents (tabId: string, session: string, pid: number): { parsed: HookStatusFile, adapter: HookAdapter }[] {
+        const perTab = this.pendingForkEvents.get(tabId)
+        const list = perTab?.get(session)
+        if (!perTab || !list) {
+            return []
+        }
+        perTab.delete(session)
+        if (!perTab.size) {
+            this.pendingForkEvents.delete(tabId)
+        }
+        const now = this.now()
+        return list.filter(e => now - e.at <= PENDING_FORK_EVENT_MS && parseClaudePid(e.parsed.claude_pid) === pid)
     }
 
     /** True when a non-owner claude's event is the tab's own conversation
@@ -1685,6 +1804,19 @@ export class HookWatcherService implements OnDestroy {
         }
         if (anchor && parsed.session_id && parsed.session_id !== anchor) {
             return this.followsContinuedSession(parsed, claudePid, ownerPid, anchor)
+        }
+        if (anchor && parsed.session_id === anchor && this.anchorFromContinuedIn.has(tabId)) {
+            // The anchor is a forked session that only ever ran in a background
+            // process. A new pid on exactly that session, once the adopted one
+            // is gone, is the daemon running it again — not a bg-spare, so the
+            // ps check below would refuse it for good.
+            const adopted = this.adoptedPid.get(tabId)
+            if (adopted !== undefined && this.isPidAlive(adopted)) {
+                return false
+            }
+            this.adoptedPid.set(tabId, claudePid)
+            debugLog.log('info', 'nested', `${tabId.slice(0, 8)} following background session ${anchor.slice(0, 8)} again in claude pid ${claudePid} (tab owner ${ownerPid})`)
+            return true
         }
         if (!anchor || parsed.session_id !== anchor || this.notBackgroundPids.has(claudePid)) {
             return false
@@ -1714,7 +1846,11 @@ export class HookWatcherService implements OnDestroy {
      *  match the pid is adopted and the anchor moves to the new session, so
      *  its follow-up events and a later fork of the fork are followed too.
      *  The transcript is read at most once per CONTINUED_IN_RETRY_MS per
-     *  (tab, session) while there is no match; never after adoption. */
+     *  (tab, session) while there is no match; never after adoption.
+     *  Known gap: the daemon's workers carry the GLANCETERM_TAB_ID of the tab
+     *  that started the daemon, so a fork made from ANOTHER tab into an
+     *  already-running daemon may report to the wrong tab's log and is then
+     *  not followed (its record is in the other tab's transcript). */
     private followsContinuedSession (parsed: HookStatusFile, claudePid: number, ownerPid: number, anchor: string): boolean {
         const tabId = parsed.tab_id
         const sessionId = parsed.session_id!
@@ -1737,6 +1873,7 @@ export class HookWatcherService implements OnDestroy {
         }
         this.continuedInMissAt.delete(key)
         this.adoptedPid.set(tabId, claudePid)
+        this.anchorFromContinuedIn.add(tabId)
         this.ownerSession.set(tabId, sessionId)
         if (parsed.transcript_path) {
             this.ownerTranscript.set(tabId, parsed.transcript_path)
@@ -2177,6 +2314,10 @@ export class HookWatcherService implements OnDestroy {
         this.adoptedPid.delete(tabId)
         this.ownerSession.delete(tabId)
         this.ownerTranscript.delete(tabId)
+        this.anchorFromContinuedIn.delete(tabId)
+        this.lastOwnerPid.delete(tabId)
+        this.seenPidSession.delete(tabId)
+        this.pendingForkEvents.delete(tabId)
         const wfDropped = this.workflowAgents.delete(tabId)
         const wfStartDropped = this.workflowStartedAt.delete(tabId)
         this.workflowLastAgentAt.delete(tabId)
@@ -2313,17 +2454,32 @@ export class HookWatcherService implements OnDestroy {
         // in the handler, before this point.
         const claudePid = parseClaudePid(parsed.claude_pid)
         const ownerPid = this.tabOwnerPid.get(parsed.tab_id)
-        if (adapter.id === 'claude' && isNestedClaudeEvent(claudePid, ownerPid, this.isPidAlive) &&
-            !this.followsBackgroundSession(parsed, claudePid!, ownerPid!)) {
-            const key = `${parsed.tab_id}:${claudePid}`
-            if (!this.nestedReported.has(key)) {
-                if (this.nestedReported.size > 1000) {
-                    this.nestedReported.clear()
+        if (adapter.id === 'claude' && claudePid !== null && parsed.session_id) {
+            this.rememberPidSession(parsed.tab_id, claudePid, parsed.session_id, parsed.transcript_path)
+        }
+        if (adapter.id === 'claude' && isNestedClaudeEvent(claudePid, ownerPid, this.isPidAlive)) {
+            const adoptedBefore = this.adoptedPid.get(parsed.tab_id)
+            const anchorBefore = this.ownerSession.get(parsed.tab_id)
+            if (this.followsBackgroundSession(parsed, claudePid!, ownerPid!)) {
+                // Just adopted through a continued-in record: first replay the
+                // session's events that were dropped while the record was not
+                // written yet, in order, through this same path.
+                if (adoptedBefore !== claudePid && anchorBefore !== parsed.session_id && parsed.session_id &&
+                    this.ownerSession.get(parsed.tab_id) === parsed.session_id) {
+                    changed = this.replayHeldForkEvents(parsed.tab_id, parsed.session_id, claudePid!)
                 }
-                this.nestedReported.add(key)
-                debugLog.log('debug', 'nested', `${parsed.tab_id.slice(0, 8)} ignoring events from nested claude pid ${claudePid} (tab owner ${ownerPid}, session ${(parsed.session_id ?? '').slice(0, 8)})`)
+            } else {
+                this.holdPendingForkEvent(parsed, adapter, claudePid)
+                const key = `${parsed.tab_id}:${claudePid}`
+                if (!this.nestedReported.has(key)) {
+                    if (this.nestedReported.size > 1000) {
+                        this.nestedReported.clear()
+                    }
+                    this.nestedReported.add(key)
+                    debugLog.log('debug', 'nested', `${parsed.tab_id.slice(0, 8)} ignoring events from nested claude pid ${claudePid} (tab owner ${ownerPid}, session ${(parsed.session_id ?? '').slice(0, 8)})`)
+                }
+                return false
             }
-            return false
         }
 
         // Remember which session the tab's OWN claude is on — the anchor
@@ -2333,6 +2489,10 @@ export class HookWatcherService implements OnDestroy {
             if (this.ownerSession.get(parsed.tab_id) !== parsed.session_id) {
                 // A new session: its transcript is the one to read, never the old one's.
                 this.ownerTranscript.delete(parsed.tab_id)
+            }
+            if (claudePid === ownerPid) {
+                // The tab's own claude speaks again: the anchor is its session.
+                this.anchorFromContinuedIn.delete(parsed.tab_id)
             }
             this.ownerSession.set(parsed.tab_id, parsed.session_id)
             if (parsed.transcript_path) {
