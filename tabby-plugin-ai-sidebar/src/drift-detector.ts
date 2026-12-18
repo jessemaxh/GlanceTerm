@@ -53,6 +53,21 @@ const RESUME_WINDOW_MS = 60_000
 /** Cap on remembered findings, so a pathological session can't grow memory. */
 const MAX_KEYS = 5_000
 
+/**
+ * A FOREGROUND agent (web-fetch runs this way) does all its work before the
+ * main agent's PostToolUse(Agent) names it, so its first tool call always looks
+ * "never spawned" — 12 of 24 such findings in a real debug.log were web-fetch.
+ * A never-spawned finding is therefore held until the main agent's turn ends
+ * (its Stop: a foreground agent cannot outlive the call that waits for it),
+ * plus this margin for hook lines landing out of order, and dropped if the
+ * agent's id turns up in the meantime as finished in the foreground, spawned
+ * or resumed.
+ */
+const NEVER_SPAWNED_SETTLE_MS = 10_000
+
+/** Cap on remembered finished foreground agents per tab. */
+const MAX_FG_DONE = 500
+
 export interface DriftEvent {
     tabId: string
     event: string
@@ -62,6 +77,12 @@ export interface DriftEvent {
     smResult: string
     /** The agent a SendMessage resumed, when the handler could tell. */
     resumedAgentId: string
+    /** The agent a PostToolUse(Agent) launched in the background. Optional so
+     *  older callers stay valid. */
+    spawnAgentId?: string
+    /** The agent a PostToolUse(Agent) reports as finished in the foreground
+     *  (handler field `fg_done_agent_id`). */
+    fgDoneAgentId?: string
     source: string
     /** ms since epoch */
     at: number
@@ -72,6 +93,9 @@ export interface DriftContext {
     tracked: boolean
     /** The tab has a harness Workflow running; its agents are tracked apart. */
     workflowRunning: boolean
+    /** The agent owns a background shell or monitor that is still tracked —
+     *  Claude wakes it when that ends, with no hook to say so. */
+    ownsBackgroundWork?: boolean
 }
 
 export type DriftKind = 'untracked' | 'new-tool' | 'sendmessage'
@@ -97,6 +121,11 @@ export class DriftDetector {
     private readonly lastUnattributedResumeAt = new Map<string, number>()
     /** tab -> agent id -> time a SendMessage last resumed it by id */
     private readonly resumedAt = new Map<string, Map<string, number>>()
+    /** tab -> agents a PostToolUse(Agent) said finished in the foreground */
+    private readonly fgDone = new Map<string, Set<string>>()
+    /** tab -> agent id -> a held never-spawned finding (see
+     *  NEVER_SPAWNED_SETTLE_MS). `due` is set once the main agent stopped. */
+    private readonly pendingNeverSpawned = new Map<string, Map<string, { key: string, message: string, due: number | null }>>()
 
     /** Feed one live event. Returns the findings it produced, already deduped,
      *  so the caller only has to log them. */
@@ -108,6 +137,13 @@ export class DriftDetector {
             this.stoppedAt.delete(ev.tabId)
             this.lastUnattributedResumeAt.delete(ev.tabId)
             this.resumedAt.delete(ev.tabId)
+            this.fgDone.delete(ev.tabId)
+            this.pendingNeverSpawned.delete(ev.tabId)
+        }
+
+        this.settleNeverSpawned(out, ev)
+        if (ev.agentId && ctx.tracked) {
+            this.pendingNeverSpawned.get(ev.tabId)?.delete(ev.agentId)
         }
 
         if (ev.toolName && !ev.toolName.startsWith('mcp__') && !KNOWN_CLAUDE_TOOLS.has(ev.toolName)) {
@@ -158,6 +194,11 @@ export class DriftDetector {
             if (stop !== undefined && ev.at - stop <= TRAILING_EVENT_MS) {
                 return out
             }
+            // A finished foreground agent's late line (its hand-back often
+            // lands after the main agent's PostToolUse(Agent)).
+            if (this.fgDone.get(ev.tabId)?.has(ev.agentId)) {
+                return out
+            }
             const resumedSince = (at: number | undefined) => at !== undefined && stop !== undefined && at >= stop && ev.at - at <= RESUME_WINDOW_MS
             let cause = 'active-after-stop: working again after its SubagentStop with no resume'
             if (stop === undefined) {
@@ -165,12 +206,75 @@ export class DriftDetector {
             } else if (resumedSince(this.lastUnattributedResumeAt.get(ev.tabId)) || resumedSince(this.resumedAt.get(ev.tabId)?.get(ev.agentId))) {
                 cause = 'resumed-uncounted: re-woken by SendMessage but not re-counted — the resume signal may have changed'
             }
+            // Woken by its own background shell or monitor ending — Claude
+            // fires no hook for that, so it is expected, not drift.
+            if (stop !== undefined && cause.startsWith('active-after-stop') && ctx.ownsBackgroundWork) {
+                return out
+            }
             const id8 = ev.agentId.slice(0, 8)
-            this.report(out, `untracked:${ev.tabId}:${ev.agentId}:${stop ?? 'none'}`, 'untracked',
-                `untracked subagent ${id8}${ev.agentType ? ` (${ev.agentType})` : ''} on tab ${tab8} — ${cause}`,
-                cause.startsWith('resumed-uncounted'))
+            const key = `untracked:${ev.tabId}:${ev.agentId}:${stop ?? 'none'}`
+            const message = `untracked subagent ${id8}${ev.agentType ? ` (${ev.agentType})` : ''} on tab ${tab8} — ${cause}`
+            if (stop === undefined) {
+                // Held: it may be a foreground agent — see NEVER_SPAWNED_SETTLE_MS.
+                if (!this.reported.has(key)) {
+                    let m = this.pendingNeverSpawned.get(ev.tabId)
+                    if (!m) {
+                        m = new Map()
+                        this.pendingNeverSpawned.set(ev.tabId, m)
+                    }
+                    if (!m.has(ev.agentId) && m.size < MAX_FG_DONE) {
+                        m.set(ev.agentId, { key, message, due: null })
+                    }
+                }
+                return out
+            }
+            this.report(out, key, 'untracked', message, cause.startsWith('resumed-uncounted'))
         }
         return out
+    }
+
+    /**
+     * Resolve held never-spawned findings: drop the ones this event names as a
+     * finished foreground agent, a spawn or a resume; arm them all on the main
+     * agent's Stop; report the armed ones whose margin has passed.
+     */
+    private settleNeverSpawned (out: DriftFinding[], ev: DriftEvent): void {
+        if (ev.fgDoneAgentId) {
+            let s = this.fgDone.get(ev.tabId)
+            if (!s) {
+                s = new Set()
+                this.fgDone.set(ev.tabId, s)
+            }
+            s.add(ev.fgDoneAgentId)
+            if (s.size > MAX_FG_DONE) {
+                s.delete(s.values().next().value as string)
+            }
+        }
+        const pending = this.pendingNeverSpawned.get(ev.tabId)
+        if (!pending) {
+            return
+        }
+        for (const id of [ev.fgDoneAgentId, ev.spawnAgentId, ev.resumedAgentId]) {
+            if (id) {
+                pending.delete(id)
+            }
+        }
+        const mainStop = !ev.agentId && (ev.event === 'Stop' || ev.event === 'StopFailure')
+        for (const [id, p] of pending) {
+            if (p.due === null) {
+                if (mainStop) {
+                    p.due = ev.at + NEVER_SPAWNED_SETTLE_MS
+                }
+                continue
+            }
+            if (ev.at >= p.due) {
+                pending.delete(id)
+                this.report(out, p.key, 'untracked', p.message, false)
+            }
+        }
+        if (pending.size === 0) {
+            this.pendingNeverSpawned.delete(ev.tabId)
+        }
     }
 
     private report (out: DriftFinding[], key: string, kind: DriftKind, message: string, notable = true): void {

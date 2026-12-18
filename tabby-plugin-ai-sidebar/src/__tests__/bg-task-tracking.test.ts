@@ -311,6 +311,8 @@ const mainStop = (ts: number, running?: string[]) => ev({
     ...running ? { tasks_reported: 1, live_task_ids: running.join(',') } : {},
 })
 const notice = (id: string, status: string, ts: number) => ev({ event: 'UserPromptSubmit', notice_task_id: id, notice_status: status, ts })
+/** The subagent hands its result back: Pre + PostToolUse(SubagentHandback). */
+const handback = (agentId: string, ts: number) => ev({ event: 'PostToolUse', tool_name: 'SubagentHandback', agent_id: agentId, ts })
 
 /** Subagent spawned at T0, its command moved to the background at T0+180, turn
  *  ended at T0+200 with the shell still listed. */
@@ -377,31 +379,35 @@ describe('a subagent that stopped with a background shell of its own', () => {
         expect(h.getAutoBgShellInFlight(TAB)).toBe(0)
     })
 
-    it('is released after 10 minutes when the shell is one it asked to run in the background', () => {
-        // It may be a job the agent waits for, or a dev server it left behind.
+    it('stays held past 10 minutes on a shell it asked for, until it hands back', () => {
+        // It may be a job the agent waits for, or a dev server it left behind:
+        // while the agent has not handed back, it may still be waiting.
         const h = new ReplayHarness()
         h.process(spawnAgent(AGENT, T0))
         h.process(bgShell('bserver01', T0 + 5, AGENT, true))
         h.process(subStop(AGENT, T0 + 20, [AGENT, 'bserver01']))
-        h.setNow((T0 + 5) * 1000 + 9 * 60_000)
+        h.setNow((T0 + 5) * 1000 + 60 * 60_000)
         expect(h.getSubagentInFlight(TAB)).toBe(1)
-        h.setNow((T0 + 5) * 1000 + 11 * 60_000)
+        h.process(handback(AGENT, T0 + 3601))
+        h.process(subStop(AGENT, T0 + 3601, [AGENT, 'bserver01']))
         expect(h.getSubagentInFlight(TAB)).toBe(0)
     })
 
-    it('is released after 30 minutes if nothing ever says the shell ended', () => {
+    it('is released at the 3 h cap if nothing ever says the shell ended', () => {
         const h = waitingSubagent()
-        h.setNow((T0 + 180) * 1000 + 29 * 60_000)
+        h.setNow((T0 + 180) * 1000 + 179 * 60_000)
         expect(h.getSubagentInFlight(TAB)).toBe(1)
-        h.setNow((T0 + 180) * 1000 + 31 * 60_000)
+        expect(h.getAutoBgShellInFlight(TAB)).toBe(1)
+        h.setNow((T0 + 180) * 1000 + 181 * 60_000)
         expect(h.getSubagentInFlight(TAB)).toBe(0)
         expect(h.getAutoBgShellInFlight(TAB)).toBe(0)
     })
 
-    it('is not held any longer by stops that keep listing the shell', () => {
+    it('is released at the cap even by stops that keep listing the shell', () => {
         const h = waitingSubagent()
-        h.process(mainStop(T0 + 25 * 60, ['b1zcu1d05']))
-        h.setNow((T0 + 180) * 1000 + 31 * 60_000)
+        h.process(mainStop(T0 + 170 * 60, ['b1zcu1d05']))
+        h.process(subStop(AGENT, T0 + 175 * 60, [AGENT, 'b1zcu1d05']))
+        h.setNow((T0 + 180) * 1000 + 181 * 60_000)
         expect(h.getSubagentInFlight(TAB)).toBe(0)
     })
 
@@ -551,12 +557,14 @@ describe('without a list of running tasks (older Claude)', () => {
         expect(h.getSubagentInFlight(TAB)).toBe(0)
     })
 
-    it('does not release it on the second stop Claude sends after the hand-back', () => {
+    it('does not close its shell on the second stop Claude sends after the hand-back', () => {
         const h = waitingSubagent(false)
         h.process(ev({ event: 'PreToolUse', tool_name: 'SubagentHandback', agent_id: AGENT, ts: T0 + 200 }))
         h.process(ev({ event: 'PostToolUse', tool_name: 'SubagentHandback', agent_id: AGENT, ts: T0 + 201 }))
         h.process(subStop(AGENT, T0 + 201))
-        expect(h.getSubagentInFlight(TAB)).toBe(1)
+        // The hand-back itself ends the hold; the shell stays on the badge.
+        expect(h.getSubagentInFlight(TAB)).toBe(0)
+        expect(h.getAutoBgShellInFlight(TAB)).toBe(1)
     })
 
     it('keeps holding for a shell it started after waking', () => {
@@ -568,10 +576,21 @@ describe('without a list of running tasks (older Claude)', () => {
         expect(h.getAutoBgShellInFlight(TAB)).toBe(1)
     })
 
-    it('still expires after 30 minutes', () => {
+    it('still expires at the cap', () => {
         const h = waitingSubagent(false)
         h.setNow((T0 + 180) * 1000 + 31 * 60_000)
+        expect(h.getSubagentInFlight(TAB)).toBe(1)
+        h.setNow((T0 + 180) * 1000 + 181 * 60_000)
         expect(h.getSubagentInFlight(TAB)).toBe(0)
+    })
+
+    it('expires 30 minutes after the hand-back if nothing says the shell ended', () => {
+        const h = waitingSubagent(false)
+        h.process(handback(AGENT, T0 + 300))
+        h.setNow((T0 + 180) * 1000 + 29 * 60_000)
+        expect(h.getAutoBgShellInFlight(TAB)).toBe(1)
+        h.setNow((T0 + 180) * 1000 + 31 * 60_000)
+        expect(h.getAutoBgShellInFlight(TAB)).toBe(0)
     })
 })
 
@@ -639,5 +658,143 @@ describe('log lines written before these fields existed', () => {
         h.process(ev({ event: 'UserPromptSubmit', ts: T0 + 11 }))
         h.process(ev({ event: 'Stop', ts: T0 + 12 }))
         expect(h.getSubagentInFlight(TAB)).toBe(0)
+    })
+})
+
+// ── Long waits (2026-12-18 log replay) ───────────────────────────────────────
+
+describe('a subagent waiting more than 10 minutes on a shell it asked for', () => {
+    // Real timeline, agent a3f70e94 on 2026-12-15 (seconds after the shell
+    // started at 22:56:24): its SubagentStops at +663 s and +843 s still listed
+    // btsd7sf04 as running, yet the row read "ready" from +600 s — the old TTL,
+    // counted from the start and never extended.
+    const A = 'a3f70e94e57c01fdc'
+    const SH = 'btsd7sf04'
+    const S0 = T0 + 1000
+    const timeline = () => {
+        const h = new ReplayHarness()
+        h.process(spawnAgent(A, T0))
+        h.process(ev({ tool_name: 'SendMessage', resumed_agent_id: A, ts: S0 - 97 }))
+        h.process(bgShell(SH, S0, A, true))
+        h.process(subStop(A, S0 + 93, [A, SH]))
+        // "completed" notice for the agent's own id — a turn that ends waiting
+        // on its own work. Not the end of the agent.
+        h.process(notice(A, 'completed', S0 + 99))
+        h.process(mainStop(S0 + 100, [A, SH]))
+        return h
+    }
+
+    it('stays working through stops that list the shell at 11 and 14 minutes', () => {
+        const h = timeline()
+        for (const t of [S0 + 274, S0 + 610]) {
+            h.setNow(t * 1000)
+            expect(h.getSubagentInFlight(TAB)).toBe(1)
+        }
+        h.process(tool(A, S0 + 650))
+        h.process(subStop(A, S0 + 663, [A, SH]))
+        h.setNow((S0 + 700) * 1000)
+        expect(h.getSubagentInFlight(TAB)).toBe(1)
+        h.process(tool(A, S0 + 830))
+        h.process(subStop(A, S0 + 843, [A, SH]))
+        h.setNow((S0 + 1100) * 1000)
+        expect(h.getSubagentInFlight(TAB)).toBe(1)
+    })
+
+    it('is released once a stop no longer lists the shell', () => {
+        const h = timeline()
+        h.process(tool(A, S0 + 1180))
+        h.process(subStop(A, S0 + 1190, [A]))
+        h.setNow((S0 + 1190) * 1000)
+        expect(h.getSubagentInFlight(TAB)).toBe(0)
+    })
+
+    it('is released by its hand-back, and counted again when a SendMessage resumes it', () => {
+        const h = timeline()
+        h.process(handback(A, S0 + 700))
+        h.process(subStop(A, S0 + 700, [A, SH]))
+        h.setNow((S0 + 710) * 1000)
+        expect(h.getSubagentInFlight(TAB)).toBe(0)
+        // The shell is still running; resumed, the agent is back to waiting on it.
+        h.process(ev({ tool_name: 'SendMessage', resumed_agent_id: A, ts: S0 + 800 }))
+        h.process(subStop(A, S0 + 820, [A, SH]))
+        h.setNow((S0 + 1500) * 1000)
+        expect(h.getSubagentInFlight(TAB)).toBe(1)
+    })
+
+    it('is held without any list (older Claude), until the hand-back', () => {
+        const h = new ReplayHarness()
+        h.process(spawnAgent(A, T0))
+        h.process(bgShell(SH, S0, A, true))
+        h.process(subStop(A, S0 + 93))
+        h.setNow((S0 + 40 * 60) * 1000)
+        expect(h.getSubagentInFlight(TAB)).toBe(1)
+        h.process(handback(A, S0 + 40 * 60))
+        h.process(subStop(A, S0 + 40 * 60))
+        expect(h.getSubagentInFlight(TAB)).toBe(0)
+    })
+
+    it('treats a failed notice for the agent as its end, a completed one not', () => {
+        const done = timeline()
+        done.process(notice(A, 'failed', S0 + 200))
+        done.setNow((S0 + 700) * 1000)
+        expect(done.getSubagentInFlight(TAB)).toBe(0)
+
+        const waiting = timeline()
+        waiting.process(notice(A, 'completed', S0 + 200))
+        waiting.setNow((S0 + 700) * 1000)
+        expect(waiting.getSubagentInFlight(TAB)).toBe(1)
+    })
+})
+
+describe('a shell the TTL dropped', () => {
+    // The main agent never holds the row, so its shells keep the TTL; the
+    // revive path is easiest to see there.
+    it('is kept alive by lists that still have it, from any agent', () => {
+        const h = new ReplayHarness()
+        h.process(bgShell('bmain0001', T0))
+        h.process(subStop(OTHER, T0 + 25 * 60, ['bmain0001']))
+        h.setNow((T0 + 31 * 60) * 1000)
+        expect(h.getAutoBgShellInFlight(TAB)).toBe(1)
+        h.setNow((T0 + 56 * 60) * 1000)
+        expect(h.getAutoBgShellInFlight(TAB)).toBe(0)
+    })
+
+    it('comes back when its owner\'s own stop still lists it as running', () => {
+        const h = new ReplayHarness()
+        h.process(bgShell('bmain0001', T0))
+        h.setNow((T0 + 31 * 60) * 1000)
+        expect(h.getAutoBgShellInFlight(TAB)).toBe(0)
+        h.process(mainStop(T0 + 40 * 60, ['bmain0001']))
+        expect(h.getAutoBgShellInFlight(TAB)).toBe(1)
+        h.process(notice('bmain0001', 'completed', T0 + 41 * 60))
+        expect(h.getAutoBgShellInFlight(TAB)).toBe(0)
+    })
+
+    it('is not brought back by another agent\'s list', () => {
+        const h = new ReplayHarness()
+        h.process(bgShell('bmain0001', T0))
+        h.setNow((T0 + 31 * 60) * 1000)
+        expect(h.getAutoBgShellInFlight(TAB)).toBe(0)
+        h.process(subStop(OTHER, T0 + 40 * 60, [OTHER, 'bmain0001']))
+        expect(h.getAutoBgShellInFlight(TAB)).toBe(0)
+    })
+
+    it('of a subagent that handed back is not brought back by the stop right after', () => {
+        const h = waitingSubagent()
+        h.process(handback(AGENT, T0 + 300))
+        h.setNow((T0 + 300 + 31 * 60) * 1000)
+        expect(h.getAutoBgShellInFlight(TAB)).toBe(0)
+        h.process(subStop(AGENT, T0 + 300 + 32 * 60, [AGENT, 'b1zcu1d05']))
+        expect(h.getAutoBgShellInFlight(TAB)).toBe(0)
+        expect(h.getSubagentInFlight(TAB)).toBe(0)
+    })
+
+    it('is never brought back past the cap', () => {
+        const h = new ReplayHarness()
+        h.process(bgShell('bmain0001', T0))
+        h.setNow((T0 + 31 * 60) * 1000)
+        expect(h.getAutoBgShellInFlight(TAB)).toBe(0)
+        h.process(mainStop(T0 + 181 * 60, ['bmain0001']))
+        expect(h.getAutoBgShellInFlight(TAB)).toBe(0)
     })
 })
