@@ -1,8 +1,9 @@
 import deepEqual from 'deep-equal'
-import { Subject, distinctUntilChanged, map } from 'rxjs'
+import { Subject, asyncScheduler, distinctUntilChanged, map, throttleTime } from 'rxjs'
 import { ipcRenderer } from 'electron'
 import { Injectable, NgZone } from '@angular/core'
 import { AppService, HostAppService, Platform } from 'tabby-core'
+import { touchBarLabel } from '../windowChrome'
 
 /** @hidden */
 @Injectable({ providedIn: 'root' })
@@ -32,7 +33,12 @@ export class TouchbarService {
             this.app.selectTab(this.app.tabs[index])
         }))
 
-        this.touchbarState$.pipe(distinctUntilChanged(deepEqual)).subscribe(state => {
+        // A tab title can change every 100 ms (an agent's spinner). Rebuilding
+        // the Touch Bar that often costs the main process for nothing.
+        this.touchbarState$.pipe(
+            throttleTime(1000, asyncScheduler, { leading: true, trailing: true }),
+            distinctUntilChanged(deepEqual),
+        ).subscribe(state => {
             ipcRenderer.send('window-set-touch-bar', ...state)
         })
     }
@@ -43,17 +49,10 @@ export class TouchbarService {
         }
 
         const tabSegments = this.app.tabs.map(tab => ({
-            label: this.shortenTitle(tab.title),
+            label: touchBarLabel(tab.title),
             hasActivity: this.app.activeTab !== tab && tab.hasActivity,
         }))
 
         this.touchbarState$.next([tabSegments, this.app.activeTab ? this.app.tabs.indexOf(this.app.activeTab) : undefined])
-    }
-
-    private shortenTitle (title: string): string {
-        if (title.length > 15) {
-            title = title.substring(0, 15) + '...'
-        }
-        return title
     }
 }

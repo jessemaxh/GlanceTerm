@@ -14,6 +14,7 @@ import { pluginManager } from './pluginManager'
 import { PTYManager } from './pty'
 import { RemoteController } from './remote/controller'
 import { SpinWatchdog } from './spinWatchdog'
+import { MainCpuWatchdog } from './mainCpuWatchdog'
 import { DockBadge } from './dockBadge'
 import { updaterState, waitUntilStaged } from './updaterState'
 
@@ -29,6 +30,7 @@ export class Application {
     /** Remote browser access. Inert (no server, no observer) until enabled in settings. */
     readonly remoteAccess: RemoteController
     private spinWatchdog = new SpinWatchdog()
+    private mainCpuWatchdog = new MainCpuWatchdog()
     private dockBadge = new DockBadge()
     private windows: Window[] = []
     private cachedPlasmaVersion?: [number, number] | null
@@ -42,6 +44,7 @@ export class Application {
         remote.initialize()
         this.useBuiltinGraphics()
         this.dockBadge.listen()
+        this.mainCpuWatchdog.start()
         this.ptyManager.init(this)
         this.remoteAccess = new RemoteController(this.ptyManager, (event, ...args) => this.broadcast(event, ...args))
 

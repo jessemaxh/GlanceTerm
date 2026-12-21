@@ -47,7 +47,11 @@ export class TerminalConfigProvider extends ConfigProvider {
                 wholeWord: false,
                 caseSensitive: false,
             },
-            detectProgress: true,
+            // GlanceTerm: off by default. The heuristic takes any "NN%" in the
+            // output as progress, and agent TUIs redraw lines such as
+            // "45% context left" all the time, so the tab and Dock progress
+            // bars flickered. Programs can report real progress with OSC 9;4.
+            detectProgress: false,
             scrollbackLines: 25000,
             drawBoldTextInBrightColors: true,
             sixel: true,

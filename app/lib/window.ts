@@ -13,6 +13,7 @@ import type { Application } from './app'
 import { parseArgs } from './cli'
 import { parseTabbyURL, isTabbyURL } from './urlHandler'
 import { updaterState } from './updaterState'
+import { ChromeThrottle } from './chromeThrottle'
 
 let DwmEnableBlurBehindWindow: any = null
 if (process.platform === 'win32') {
@@ -29,6 +30,20 @@ abstract class GlasstronWindow extends BrowserWindow {
 }
 
 const macOSVibrancyType: any = process.platform === 'darwin' ? compareVersions(macOSRelease().version || '0.0', '10.14', '>=') ? 'fullscreen-ui' : 'dark' : null
+
+/**
+ * Window chrome that terminal programs can drive is applied at most this
+ * often (see ChromeThrottle). Nobody reads a window title or a Touch Bar
+ * label faster than once a second; the Dock progress bar gets a bit more.
+ */
+const TITLE_UPDATE_INTERVAL_MS = 1000
+const TOUCH_BAR_UPDATE_INTERVAL_MS = 1000
+const PROGRESS_UPDATE_INTERVAL_MS = 500
+
+interface TouchBarState {
+    segments: { label: string, hasActivity: boolean }[]
+    selectedIndex?: number
+}
 
 const activityIcon = nativeImage.createFromPath(`${app.getAppPath()}/assets/activity.png`)
 
@@ -47,6 +62,9 @@ export class Window {
     private touchBarControl: any
     private isFluentVibrancy = false
     private dockHidden = false
+    private titleThrottle: ChromeThrottle<string>
+    private touchBarThrottle: ChromeThrottle<TouchBarState>
+    private progressThrottle: ChromeThrottle<number>
 
     get visible$ (): Observable<boolean> { return this.visible }
     get closed$ (): Observable<void> { return this.closed }
@@ -167,6 +185,7 @@ export class Window {
             this.window.setMenu(null)
         }
 
+        this.setupChromeThrottles()
         this.setupWindowManagement()
         this.setupUpdater()
 
@@ -420,7 +439,7 @@ export class Window {
         })
 
         this.on('window-set-title', (_, title) => {
-            this.window?.setTitle(title)
+            this.titleThrottle.set(String(title ?? ''))
         })
 
         this.on('window-bring-to-front', () => {
@@ -436,11 +455,13 @@ export class Window {
         })
 
         this.on('window-set-touch-bar', (_, segments, selectedIndex) => {
-            this.touchBarControl.segments = segments.map(s => ({
-                label: s.label,
-                icon: s.hasActivity ? activityIcon : undefined,
-            }))
-            this.touchBarControl.selectedIndex = selectedIndex
+            this.touchBarThrottle.set({
+                segments: (Array.isArray(segments) ? segments : []).map(s => ({
+                    label: String(s?.label ?? ''),
+                    hasActivity: !!s?.hasActivity,
+                })),
+                selectedIndex,
+            })
         })
 
         this.window.webContents.setWindowOpenHandler(() => {
@@ -476,7 +497,44 @@ export class Window {
         })
 
         this.on('window-set-progress-bar', (_, value) => {
-            this.window?.setProgressBar(value, { mode: value < 0 ? 'none' : 'normal' })
+            const n = typeof value === 'number' && Number.isFinite(value) ? value : -1
+            this.progressThrottle.set(n < 0 ? -1 : Math.min(n, 1))
+        })
+    }
+
+    /**
+     * Title, Touch Bar and Dock progress follow what runs in the tabs, which
+     * can change them many times a second (a spinner in the terminal title).
+     * Every change is a native call on this process's main thread, the same
+     * thread that delivers keystrokes, so they go through ChromeThrottle.
+     * It is done here rather than in the renderer so that every caller is
+     * covered, including plugins that talk to these IPC channels directly.
+     */
+    private setupChromeThrottles (): void {
+        this.titleThrottle = new ChromeThrottle<string>(TITLE_UPDATE_INTERVAL_MS, title => {
+            if (this.window && !this.window.isDestroyed()) {
+                this.window.setTitle(title)
+            }
+        })
+        this.touchBarThrottle = new ChromeThrottle<TouchBarState>(TOUCH_BAR_UPDATE_INTERVAL_MS, state => {
+            if (!this.touchBarControl) {
+                return
+            }
+            this.touchBarControl.segments = state.segments.map(s => ({
+                label: s.label,
+                icon: s.hasActivity ? activityIcon : undefined,
+            }))
+            this.touchBarControl.selectedIndex = state.selectedIndex
+        }, (a, b) => JSON.stringify(a) === JSON.stringify(b))
+        this.progressThrottle = new ChromeThrottle<number>(PROGRESS_UPDATE_INTERVAL_MS, value => {
+            if (this.window && !this.window.isDestroyed()) {
+                this.window.setProgressBar(value, { mode: value < 0 ? 'none' : 'normal' })
+            }
+        })
+        this.window.on('closed', () => {
+            this.titleThrottle.dispose()
+            this.touchBarThrottle.dispose()
+            this.progressThrottle.dispose()
         })
     }
 

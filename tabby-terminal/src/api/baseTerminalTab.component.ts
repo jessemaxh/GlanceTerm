@@ -539,14 +539,18 @@ export class BaseTerminalTabComponent<P extends BaseTerminalProfile> extends Bas
 
         if (this.config.store.terminal.detectProgress) {
             const percentageMatch = /(^|[^\d])(\d+(\.\d+)?)%([^\d]|$)/.exec(data)
-            if (!this.alternateScreenActive && percentageMatch) {
+            if (this.alternateScreenActive) {
+                this.setProgress(null)
+            } else if (percentageMatch) {
                 const percentage = percentageMatch[3] ? parseFloat(percentageMatch[2]) : parseInt(percentageMatch[2])
                 if (percentage > 0 && percentage <= 100) {
                     this.setProgress(percentage)
                 }
-            } else {
-                this.setProgress(null)
             }
+            // GlanceTerm: a chunk without a percentage no longer clears the
+            // progress. Programs that redraw several lines interleave chunks
+            // with and without one, which made the bar flap on every write;
+            // BaseTabComponent clears it 5 s after the last update instead.
         }
 
         await this.frontend.write(data)
@@ -885,6 +889,10 @@ export class BaseTerminalTabComponent<P extends BaseTerminalProfile> extends Bas
         this.attachSessionHandler(this.session.destroyed$, () => {
             this.onSessionDestroyed()
         })
+
+        this.attachSessionHandler(this.session.oscProcessor.progressReported$, progress => this.zone.run(() => {
+            this.setProgress(progress)
+        }))
 
         this.attachSessionHandler(this.session.oscProcessor.copyRequested$, content => {
             this.platform.setClipboard({ text: content })
