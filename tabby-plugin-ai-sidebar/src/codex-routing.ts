@@ -13,6 +13,22 @@
  * the tab's own environment again.
  */
 
+/** Shared log (in ~/.glanceterm/hooks) for codex hook lines whose `tab_id`
+ *  cannot be trusted: run by codex's shared background server, or with no tab
+ *  id at all. HookWatcher routes it line by line by session id. */
+export const SHARED_CODEX_LOG = 'codex-daemon.log'
+/** The hook handler renames the shared log to `<name>.1` (replacing the
+ *  previous one) once it is past this size, so it stays bounded on disk even
+ *  while GlanceTerm is closed. Readers never rename; they follow by inode. */
+export const SHARED_CODEX_LOG_MAX_BYTES = 4 * 1024 * 1024
+/** Dir (in ~/.glanceterm/hooks) of `<session_id>` files, each holding
+ *  "<tab id> <expiry epoch s>", for codex sessions bound to an open tab. The
+ *  handler auto-approves / relays a shared-server PermissionRequest only for a
+ *  session listed here. */
+export const CODEX_BOUND_DIR = 'codex-bound'
+/** Session ids usable as a file name in {@link CODEX_BOUND_DIR}. */
+export const CODEX_SESSION_FILE_RE = /^[A-Za-z0-9_-]{1,128}$/
+
 /** Codex root / session options that take a value as the NEXT argv word.
  *  Needed to find the subcommand word: in `codex -c k=v resume <id>` the
  *  `k=v` must not be read as the subcommand. Source: codex-rs `tui/src/cli.rs`

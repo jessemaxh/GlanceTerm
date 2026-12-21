@@ -126,33 +126,44 @@ tab never showed a status. Handling:
 - **Auto-resume adds `--no-daemon`** (`codex resume <id> --no-daemon`, also bare
   / `fork` replays), which hosts the session in the tab's own codex process, so
   its hooks carry the tab's id again. Only our replay does this — a `codex` the
-  user types is never altered. Gated on `codex --version` (probed once per app
-  run through the user's interactive login shell, `$SHELL -ilc`): added for
-  0.156.0 and later, the first release whose CLI has the flag; unknown version
-  → not added.
+  user types is never altered. Gated on `codex --version` ≥ 0.156.0 (the first
+  release whose CLI has the flag), probed through the user's interactive login
+  shell (`$SHELL -ilc`) in the tab's cwd, cached per cwd for the app run. The
+  probe runs in its own process group, answers when the shell exits, and is
+  killed after 8 s; a timed-out / failed probe is not cached (≤3 tries per cwd).
+  Unknown version → not added.
 - **The handler records where a codex hook ran** in `codex_host`: `daemon` when
   the nearest codex ancestor's first non-option argv word is `app-server`,
   `inproc` for any other codex (TUI with `--no-daemon`, `codex exec`, older
-  codex), empty when unknown. POSIX (`ps -o ppid= -o args=`) and PowerShell
-  (`Win32_Process`) handlers do the same walk, codex-only, at most 4 levels.
+  codex), empty when unknown. POSIX (`ps -o ppid= -o args=` per level, ≤4) and
+  PowerShell (one `Win32_Process` query walked in memory) do the same, codex-only.
 - **Lines that cannot be trusted go to `~/.glanceterm/hooks/codex-daemon.log`**:
   every `daemon` line, and every codex line with no tab id (previously dropped
-  silently). Auto-approve / relay never act on a line without a tab id. The
-  watcher rotates the file to `codex-daemon.log.1` once it has read past 2 MiB.
-- **Routing** (HookWatcher, structural evidence only — never cwd, timing or
-  "the only codex tab"): (1) open codex tabs whose TUI argv is
-  `codex resume <id>` for this session (from the process scan, argv words);
-  (2) else the tab whose in-process codex wrote a line for this session;
-  (3) else the line's own `tab_id`, if that tab is open, running codex, its argv
-  has no `--no-daemon` and names no other session. Otherwise the line is held
-  (≤10 min, ≤200 lines × ≤32 sessions) in case a binding appears, then dropped.
-- **Known limits.** A plain `codex` (no `resume <id>`) typed in a tab that did
-  NOT start the server gets no status (its lines name the starting tab); if the
-  starting tab is itself an open plain-codex tab it receives those lines (the
-  behaviour before this change). `codex fork <id>` binds nothing: a fork runs a
-  new session, so `<id>` names the original conversation. A `/new` or in-TUI
-  resume inside a `codex resume <id>` tab is not followed (argv still names the
-  old id). Not yet verified on Windows.
+  silently). The handler renames it to `.1` past 4 MiB (bounded while GlanceTerm
+  is closed); readers never rename — each window's watcher follows the file by
+  inode and finishes the old one from `.1`. A watcher's first read takes only the
+  last 256 KiB, and lines written before the app started are never delivered.
+- **Routing** (HookWatcher, structural evidence only — NO fallback to the line's
+  tab id, cwd, timing or "the only codex tab"): (1) open tabs whose codex TUI argv
+  is `codex resume <id>` for this session and that do not run it `--no-daemon`;
+  (2) else the tab whose in-process codex (same pid) wrote a line for this
+  session. Otherwise the line is held (≤10 min, ≤200 lines × ≤32 sessions) in
+  case a binding appears, then dropped.
+- **Permission prompts of shared-server hooks** are auto-approved / relayed only
+  for a bound session: the watcher keeps `hooks/codex-bound/<session_id>` =
+  `"<tab id> <expiry>"` (180 s, refreshed while bound, removed when the binding
+  ends or the window closes); the handler grants / relays under that tab id and
+  otherwise leaves the prompt to codex. Without it, any codex on the machine
+  attached to a server a GlanceTerm tab started (Terminal.app, an IDE) was
+  silently auto-approved.
+- **Known limits.** A plain `codex` (no `resume <id>`) attached to the shared
+  server gets no status in any tab, including the tab that started the server —
+  the tab id cannot tell it apart from another tab's codex. `codex fork <id>`
+  binds nothing: a fork runs a new session, so `<id>` names the original
+  conversation. A `/new` or in-TUI resume inside a `codex resume <id>` tab is not
+  followed (argv still names the old id). After a window reload (not an app
+  restart) a still-running shared-server session shows nothing until its next
+  hook. Not yet verified on Windows.
 
 **Subagent / monitor / bg side-channel is Claude-only (2026-06-11).** The
 `liveAgentIds` / `liveMonitorTaskIds` / `pendingBgArrivals` machinery in

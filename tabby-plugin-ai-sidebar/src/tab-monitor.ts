@@ -889,6 +889,7 @@ export class TabMonitor implements OnDestroy {
                         codexTabs.set(st.tabId, {
                             sessionId: codexArgvSessionId(st.aiCommandLine),
                             inProcess: codexArgvHasNoDaemon(st.aiCommandLine),
+                            pid: st.aiPid,
                         })
                     }
                 }

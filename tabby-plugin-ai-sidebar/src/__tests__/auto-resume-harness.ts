@@ -206,7 +206,7 @@ export class AutoResumeHarness {
         )
         // Never run the real `codex --version` through the developer's shell.
         // Unknown version → the flag is not added (today's commands).
-        this.service.codexVersionProbe = async () => this.codexVersionOutput
+        this.service.codexVersionProbe = async () => ({ output: this.codexVersionOutput, failed: false })
         this.service.shellForegroundProbe = async inner => {
             const tab = inner as unknown as FakeTab
             this.probed.push(tab)

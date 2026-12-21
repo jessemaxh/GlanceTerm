@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { spawn } from 'child_process'
 import * as fs from 'fs/promises'
+import * as fsSync from 'fs'
 import * as os from 'os'
 import * as path from 'path'
 
@@ -20,11 +21,14 @@ import {
     HELD_CODEX_SESSIONS_MAX,
     HookStatusFile,
     HookWatcherService,
+    CODEX_BOUND_TTL_S,
+    SHARED_CODEX_COLD_TAIL_BYTES,
     SHARED_CODEX_LOG,
     SHARED_CODEX_LOG_MAX_BYTES,
 } from '../hook-watcher.service'
 import { TabStatus } from '../tab-monitor'
 import { AutoResumeHarness, makeTabState } from './auto-resume-harness'
+import { probeCodexVersionOutput } from '../auto-resume.service'
 
 /**
  * codex-cli 0.156+ attaches every interactive `codex` to one shared background
@@ -57,14 +61,14 @@ const FIXTURE: Record<string, unknown>[] = [
 ]
 const FIX_START = FIXTURE[0].ts as number
 
-/** Fixture line `i` with `ts` rebased so the first line is `now - 300 s`
+/** Fixture line `i` with `ts` rebased so the first line is `now`
  *  (relative spacing kept), as the new handler writes it, plus overrides. */
 function fixtureLine (i: number, extra: Record<string, unknown> = {}): string {
     const now = Math.floor(Date.now() / 1000)
     const base = FIXTURE[i]
     return JSON.stringify({
         ...base,
-        ts: now - 300 + ((base.ts as number) - FIX_START),
+        ts: now + ((base.ts as number) - FIX_START),
         codex_host: 'daemon',
         ...extra,
     }) + '\n'
@@ -161,7 +165,7 @@ describe('auto-resume adds --no-daemon to its own codex replay, by version', () 
         const svc = h.start()
         let probes = 0
         const real = svc.codexVersionProbe
-        svc.codexVersionProbe = async () => { probes++; return real() }
+        svc.codexVersionProbe = async cwd => { probes++; return real(cwd) }
         h.emitTick([makeTabState(a, { cwd: '/repo' })])
         await h.advance(3000)
         return { sent: a.sentInputs, probes }
@@ -188,19 +192,110 @@ describe('auto-resume adds --no-daemon to its own codex replay, by version', () 
         expect(r.probes).toBe(0)
     })
 
-    it('probes once per app run', async () => {
+    it('probes once per cwd per app run, in that cwd', async () => {
         const h = new AutoResumeHarness()
-        h.codexVersionOutput = 'codex-cli 0.179.0\n'
         const a = h.addTab({ restored: 'preexisting', active: true, resumeCommand: `codex resume ${SESSION}` })
         const b = h.addTab({ restored: 'preexisting', resumeCommand: `codex resume ${OTHER_SESSION}` })
+        const c = h.addTab({ restored: 'preexisting', resumeCommand: 'codex' })
         const svc = h.start()
-        let probes = 0
-        svc.codexVersionProbe = async () => { probes++; return 'codex-cli 0.179.0\n' }
-        h.emitTick([makeTabState(a, { cwd: '/repo' }), makeTabState(b, { cwd: '/repo' })])
+        const cwds: (string | null)[] = []
+        svc.codexVersionProbe = async cwd => {
+            cwds.push(cwd)
+            return { output: cwd === '/old' ? 'codex-cli 0.150.0\n' : 'codex-cli 0.179.0\n', failed: false }
+        }
+        h.emitTick([makeTabState(a, { cwd: '/repo' }), makeTabState(b, { cwd: '/repo' }), makeTabState(c, { cwd: '/old' })])
         await h.advance(3000)
         expect(a.sentInputs).toEqual([`codex resume ${SESSION} --no-daemon\r`])
         expect(b.sentInputs).toEqual([`codex resume ${OTHER_SESSION} --no-daemon\r`])
-        expect(probes).toBe(1)
+        expect(c.sentInputs).toEqual(['codex\r'])
+        expect(cwds.sort()).toEqual(['/old', '/repo'])
+    })
+
+    it('a probe that timed out or failed is not cached: the next replay probes again (bounded)', async () => {
+        const h = new AutoResumeHarness()
+        const a = h.addTab({ restored: 'preexisting', active: true, resumeCommand: `codex resume ${SESSION}` })
+        const svc = h.start()
+        const results = [{ output: null, failed: true }, { output: 'codex-cli 0.179.0\n', failed: false }]
+        let probes = 0
+        svc.codexVersionProbe = async () => results[Math.min(probes++, 1)]
+        const p = svc as unknown as { codexSupportsNoDaemon (cwd: string | null): Promise<boolean> }
+        expect(await p.codexSupportsNoDaemon('/repo')).toBe(false)
+        expect(await p.codexSupportsNoDaemon('/repo')).toBe(true)
+        expect(await p.codexSupportsNoDaemon('/repo')).toBe(true)
+        expect(probes).toBe(2)
+        // Bounded: a cwd whose probe keeps failing stops being probed.
+        let fails = 0
+        svc.codexVersionProbe = async () => { fails++; return { output: null, failed: true } }
+        for (let i = 0; i < 6; i++) await p.codexSupportsNoDaemon('/broken')
+        expect(fails).toBe(3)
+        void a
+    })
+
+    it('a probe that never answers resolves as "no flag" after the hard timeout', async () => {
+        const h = new AutoResumeHarness()
+        const a = h.addTab({ restored: 'preexisting', active: true, resumeCommand: `codex resume ${SESSION}` })
+        const svc = h.start()
+        svc.codexVersionProbe = () => new Promise(() => { /* never */ })
+        h.emitTick([makeTabState(a, { cwd: '/repo' })])
+        await h.advance(20_000)
+        expect(a.sentInputs).toEqual([`codex resume ${SESSION}\r`])
+    })
+
+    it('a second schedule while the first waits on the probe types the command once', async () => {
+        const h = new AutoResumeHarness()
+        const a = h.addTab({ restored: 'preexisting', active: true, resumeCommand: `codex resume ${SESSION}` })
+        const svc = h.start()
+        let release: (r: { output: string | null, failed: boolean }) => void = () => {}
+        svc.codexVersionProbe = () => new Promise(r => { release = r })
+        const state = makeTabState(a, { cwd: '/repo' })
+        const sched = svc as unknown as { scheduleResume (s: unknown, c: string): void }
+        sched.scheduleResume(state, `codex resume ${SESSION}`)
+        await h.advance(2500)   // first timer fired; waiting on the probe
+        sched.scheduleResume(state, `codex resume ${SESSION}`)
+        await h.advance(2500)   // second timer fired too
+        release({ output: 'codex-cli 0.179.0\n', failed: false })
+        await h.advance(100)
+        expect(a.sentInputs).toEqual([`codex resume ${SESSION} --no-daemon\r`])
+    })
+})
+
+const describePosixProbe = process.platform === 'win32' ? describe.skip : describe
+
+describePosixProbe('probeCodexVersionOutput — never hangs', () => {
+    let dir: string
+    let oldShell: string | undefined
+    beforeEach(async () => {
+        dir = await fs.mkdtemp(path.join(os.tmpdir(), 'glanceterm-probe-'))
+        oldShell = process.env.SHELL
+    })
+    afterEach(async () => {
+        process.env.SHELL = oldShell
+        await fs.rm(dir, { recursive: true, force: true })
+    })
+
+    it('answers when the shell exits even if a background child still holds stdout', async () => {
+        const sh = path.join(dir, 'fake-shell')
+        await fs.writeFile(sh, '#!/bin/sh\necho "rc noise"\npwd\necho "codex-cli 0.179.0"\nsleep 3 &\nexit 0\n', { mode: 0o755 })
+        process.env.SHELL = sh
+        const started = Date.now()
+        const r = await probeCodexVersionOutput(dir, 5000)
+        expect(Date.now() - started).toBeLessThan(2500)
+        expect(r.failed).toBe(false)
+        expect(parseCodexVersion(r.output)).toMatchObject({ minor: 179 })
+        // Ran in the given cwd.
+        expect(r.output).toContain(await fs.realpath(dir))
+    })
+
+    it('times out, kills the process group and reports failure', async () => {
+        const sh = path.join(dir, 'fake-shell')
+        const marker = path.join(dir, 'child.pid')
+        await fs.writeFile(sh, `#!/bin/sh\nsleep 30 &\necho $! > ${marker}\nwait\n`, { mode: 0o755 })
+        process.env.SHELL = sh
+        const r = await probeCodexVersionOutput(dir, 3000)
+        expect(r).toEqual({ output: null, failed: true })
+        await new Promise(res => setTimeout(res, 100))
+        const pid = Number((await fs.readFile(marker, 'utf8')).trim())
+        expect(() => process.kill(pid, 0)).toThrow()
     })
 })
 
@@ -336,6 +431,51 @@ describePosix('real sh handler — codex_host and the shared codex log', () => {
         expect(await fs.readdir(runtime.stateDir)).toEqual([])
     })
 
+    it('a shared-server PermissionRequest is granted only for a session bound to a tab, under that tab', async () => {
+        const runtime = new HookRuntimeService()
+        await runtime.ensureReady()
+        await fs.writeFile(path.join(runtime.root, 'auto-approve.flag'), '1')
+        const perm = { ...payload, hook_event_name: 'PermissionRequest' }
+        // Unbound session (e.g. a codex in Terminal.app attached to the server
+        // a GlanceTerm tab started): no grant, logged as not auto-approved.
+        expect(await runHandlerUnder(runtime, ['app-server'], perm, { GLANCETERM_TAB_ID: TAB_A })).toBe('')
+        // Bound to TAB_B by the watcher.
+        const boundDir = path.join(runtime.stateDir, 'codex-bound')
+        await fs.mkdir(boundDir, { recursive: true })
+        const future = Math.floor(Date.now() / 1000) + 120
+        await fs.writeFile(path.join(boundDir, SESSION), `${TAB_B} ${future}`)
+        const out = await runHandlerUnder(runtime, ['app-server'], perm, { GLANCETERM_TAB_ID: TAB_A })
+        expect(out).toContain('"behavior":"allow"')
+        const audit = await fs.readFile(path.join(runtime.root, 'auto-approve.log'), 'utf8')
+        expect(audit.trim().split('\t')[1]).toBe(TAB_B)
+        // Also when the server has no tab id at all.
+        expect(await runHandlerUnder(runtime, ['app-server'], perm, { GLANCETERM_TAB_ID: undefined })).toContain('"behavior":"allow"')
+        const shared = await readLines(path.join(runtime.stateDir, SHARED_CODEX_LOG))
+        expect(shared.map(l => l.auto_approved)).toEqual([0, 1, 1])
+        // An expired file, a malformed file, or a session id that is not a
+        // plain word grants nothing.
+        await fs.writeFile(path.join(boundDir, SESSION), `${TAB_B} ${future - 3600}`)
+        expect(await runHandlerUnder(runtime, ['app-server'], perm, { GLANCETERM_TAB_ID: TAB_A })).toBe('')
+        await fs.writeFile(path.join(boundDir, SESSION), 'garbage')
+        expect(await runHandlerUnder(runtime, ['app-server'], perm, { GLANCETERM_TAB_ID: TAB_A })).toBe('')
+        await fs.writeFile(path.join(runtime.stateDir, 'x'), `${TAB_B} ${future}`)
+        expect(await runHandlerUnder(runtime, ['app-server'], { ...perm, session_id: '../x' }, { GLANCETERM_TAB_ID: TAB_A })).toBe('')
+        // An in-process codex hook is granted under its own tab as before.
+        expect(await runHandlerUnder(runtime, ['resume', SESSION, '--no-daemon'], perm, { GLANCETERM_TAB_ID: TAB_A })).toContain('"behavior":"allow"')
+    })
+
+    it('the handler rotates the shared log past its cap', async () => {
+        const runtime = new HookRuntimeService()
+        await runtime.ensureReady()
+        const shared = path.join(runtime.stateDir, SHARED_CODEX_LOG)
+        await fs.writeFile(shared, Buffer.alloc(SHARED_CODEX_LOG_MAX_BYTES + 10, 0x0a))
+        await runHandlerUnder(runtime, ['app-server'], payload, { GLANCETERM_TAB_ID: TAB_A })
+        expect((await fs.stat(`${shared}.1`)).size).toBeGreaterThan(SHARED_CODEX_LOG_MAX_BYTES)
+        await expect(fs.stat(shared)).rejects.toThrow()
+        await runHandlerUnder(runtime, ['app-server'], payload, { GLANCETERM_TAB_ID: TAB_A })
+        expect(await readLines(shared)).toHaveLength(1)
+    })
+
     it('the PowerShell handler writes the same field and shared-log routing', async () => {
         const runtime = new HookRuntimeService()
         await runtime.ensureReady()
@@ -346,6 +486,88 @@ describePosix('real sh handler — codex_host and the shared codex log', () => {
         expect(ps1).toContain('if (-not $tabId -and $Agent -ne "codex")')
         expect(ps1).toContain("-split '[\\\\/]'")
         expect(ps1).toContain(`'"[^"]*"|\\S+'`)
+        expect(ps1).toContain('if ($grantTab -and ($Agent -eq "claude" -or $Agent -eq "codex")')
+        expect(ps1).toContain("$sid -cmatch '^[A-Za-z0-9_-]{1,128}$'")
+        expect(ps1).toContain('$tabId = $grantTab')
+        // One process-table query, not one per level.
+        expect(ps1.match(/Get-CimInstance/g)).toHaveLength(1)
+    })
+})
+
+/**
+ * Bracket balance of the generated PowerShell handler, outside strings and
+ * comments. A stray ')' (as in the first version of this change) makes every
+ * Windows hook fail to parse, for every agent.
+ */
+function psBalance (src: string): string | null {
+    const pairs: Record<string, string> = { ')': '(', ']': '[', '}': '{' }
+    const stack: { c: string, line: number }[] = []
+    let line = 1
+    let i = 0
+    while (i < src.length) {
+        const c = src[i]
+        if (c === '\n') { line++; i++; continue }
+        if (c === '<' && src[i + 1] === '#') { const e = src.indexOf('#>', i + 2); i = e < 0 ? src.length : e + 2; continue }
+        if (c === '#') { while (i < src.length && src[i] !== '\n') i++; continue }
+        if (c === '`') { i += 2; continue }
+        if (c === "'") {
+            i++
+            while (i < src.length) {
+                if (src[i] === "'" && src[i + 1] === "'") { i += 2; continue }
+                if (src[i] === "'") break
+                if (src[i] === '\n') line++
+                i++
+            }
+            i++
+            continue
+        }
+        if (c === '"') {
+            // Double-quoted: skip text, but a $( … ) subexpression is code.
+            i++
+            while (i < src.length && src[i] !== '"') {
+                if (src[i] === '`') { i += 2; continue }
+                if (src[i] === '\n') line++
+                i++
+            }
+            i++
+            continue
+        }
+        if (c === '(' || c === '[' || c === '{') stack.push({ c, line })
+        else if (c === ')' || c === ']' || c === '}') {
+            const top = stack.pop()
+            if (!top || top.c !== pairs[c]) return `unbalanced '${c}' at line ${line}`
+        }
+        i++
+    }
+    return stack.length ? `unclosed '${stack[stack.length - 1].c}' from line ${stack[stack.length - 1].line}` : null
+}
+
+describe('generated PowerShell handler parses', () => {
+    it('has balanced brackets outside strings and comments', async () => {
+        const runtime = new HookRuntimeService()
+        await runtime.ensureReady()
+        const ps1 = await fs.readFile(runtime.ps1HandlerPath, 'utf8')
+        expect(psBalance(ps1)).toBeNull()
+        // The checker itself catches the bug that shipped in the first version.
+        expect(psBalance('if ($a -and ($b -or $c) -and $d)) { x }')).not.toBeNull()
+    })
+
+    const pwsh = ['/usr/local/bin/pwsh', '/opt/homebrew/bin/pwsh', '/usr/bin/pwsh', 'C:\\Program Files\\PowerShell\\7\\pwsh.exe']
+        .find(p => { try { return fsSync.statSync(p).isFile() } catch { return false } })
+    const itPwsh = pwsh ? it : it.skip
+    itPwsh('is accepted by the PowerShell parser', async () => {
+        const runtime = new HookRuntimeService()
+        await runtime.ensureReady()
+        const script = `$e = $null; $t = $null; [System.Management.Automation.Language.Parser]::ParseFile('${runtime.ps1HandlerPath}', [ref]$t, [ref]$e) | Out-Null; if ($e.Count) { $e | ForEach-Object { $_.ToString() }; exit 1 }`
+        const out = await new Promise<{ code: number | null, text: string }>(resolve => {
+            const ch = spawn(pwsh!, ['-NoProfile', '-NonInteractive', '-Command', script], { stdio: ['ignore', 'pipe', 'pipe'] })
+            let text = ''
+            ch.stdout.on('data', c => { text += c })
+            ch.stderr.on('data', c => { text += c })
+            ch.on('close', code => resolve({ code, text }))
+        })
+        expect(out.text).toBe('')
+        expect(out.code).toBe(0)
     })
 })
 
@@ -355,7 +577,9 @@ interface Internals {
     ingest (p: string): Promise<void>
     heldCodexLines: Map<string, HookStatusFile[]>
     sharedCodexOffset: number
-    rotatedCodexTail: { path: string, offset: number, until: number } | null
+    inprocCodexSession: Map<string, { tabId: string, pid: number | null }>
+    codexBoundSync: Promise<void>
+    startupTs: number
 }
 
 async function makeWatcher (): Promise<{ runtime: HookRuntimeService, watcher: HookWatcherService, shared: string, w: Internals }> {
@@ -364,20 +588,23 @@ async function makeWatcher (): Promise<{ runtime: HookRuntimeService, watcher: H
     const watcher = new HookWatcherService(new HookAdapterRegistry(), runtime)
     // Let start() finish (watcher attached, cold load done) before we drive it.
     await new Promise(r => setTimeout(r, 50))
-    // Drive every read by hand: no 1 s poll / 30 s rescan racing the test.
-    const timers = watcher as unknown as { pollTimer: NodeJS.Timeout | null, rescanTimer: NodeJS.Timeout | null }
+    // Drive every read by hand: no fs.watch / 1 s poll / 30 s rescan racing the test.
+    const timers = watcher as unknown as { pollTimer: NodeJS.Timeout | null, rescanTimer: NodeJS.Timeout | null, watcher: { close (): void } | null }
     if (timers.pollTimer) clearInterval(timers.pollTimer)
     if (timers.rescanTimer) clearInterval(timers.rescanTimer)
+    timers.watcher?.close()
     timers.pollTimer = null
     timers.rescanTimer = null
+    timers.watcher = null
     return { runtime, watcher, shared: path.join(runtime.stateDir, SHARED_CODEX_LOG), w: watcher as unknown as Internals }
 }
 
-/** One TabMonitor tick: the codex tabs (by argv) and the live tab set. */
-function tick (watcher: HookWatcherService, live: string[], codexArgv: Record<string, string>): void {
+/** One TabMonitor tick: the codex tabs (argv, pid) and the live tab set. */
+function tick (watcher: HookWatcherService, live: string[], codexArgv: Record<string, string | [string, number]>): void {
     const tabs = new Map<string, CodexTabInfo>()
-    for (const [tabId, argv] of Object.entries(codexArgv)) {
-        tabs.set(tabId, { sessionId: codexArgvSessionId(argv), inProcess: codexArgvHasNoDaemon(argv) })
+    for (const [tabId, v] of Object.entries(codexArgv)) {
+        const [argv, pid] = Array.isArray(v) ? v : [v, 1000]
+        tabs.set(tabId, { sessionId: codexArgvSessionId(argv), inProcess: codexArgvHasNoDaemon(argv), pid })
     }
     watcher.setCodexTabs(tabs)
     watcher.retainOnly(new Set(live))
@@ -389,6 +616,8 @@ async function settle (w: Internals, shared: string): Promise<void> {
     await w.ingest(shared)
 }
 
+const now = (): number => Math.floor(Date.now() / 1000)
+
 describe('HookWatcher — shared codex log routed by session id', () => {
     it('real case: a line naming a dead tab reaches the tab whose TUI argv is `codex resume <id>`', async () => {
         const { watcher, shared, w } = await makeWatcher()
@@ -399,7 +628,7 @@ describe('HookWatcher — shared codex log routed by session id', () => {
             const snap = watcher.getStatus(TAB_B)
             expect(snap).toMatchObject({ tool: 'codex', status: TabStatus.Idle, sessionId: SESSION, model: 'gpt-6.3-astra', cwd: '/Users/dev/work/proj' })
             expect(watcher.getStatus(DEAD_TAB)).toBeNull()
-            await fs.appendFile(shared, fixtureLine(2, { ts: Math.floor(Date.now() / 1000) }))
+            await fs.appendFile(shared, fixtureLine(2, { ts: now() + 400 }))
             await settle(w, shared)
             expect(watcher.getStatus(TAB_B)?.status).toBe(TabStatus.Working)
         } finally {
@@ -411,9 +640,21 @@ describe('HookWatcher — shared codex log routed by session id', () => {
         const { watcher, shared, w } = await makeWatcher()
         try {
             await fs.writeFile(shared, fixtureLines({ tab_id: '' }, [0, 1, 2]))
-            tick(watcher, [TAB_B], { [TAB_B]: `codex resume ${SESSION} --no-daemon` })
+            tick(watcher, [TAB_B], { [TAB_B]: `codex resume ${SESSION}` })
             await settle(w, shared)
             expect(watcher.getStatus(TAB_B)?.status).toBe(TabStatus.Working)
+        } finally {
+            watcher.ngOnDestroy()
+        }
+    })
+
+    it('a tab running its resumed codex in-process takes no shared lines (its own come through its own log)', async () => {
+        const { watcher, shared, w } = await makeWatcher()
+        try {
+            await fs.writeFile(shared, fixtureLines({}, [0, 2]))
+            tick(watcher, [TAB_B], { [TAB_B]: `codex resume ${SESSION} --no-daemon` })
+            await settle(w, shared)
+            expect(watcher.getStatus(TAB_B)).toBeNull()
         } finally {
             watcher.ngOnDestroy()
         }
@@ -423,7 +664,6 @@ describe('HookWatcher — shared codex log routed by session id', () => {
         const { watcher, shared, w } = await makeWatcher()
         try {
             await fs.writeFile(shared, fixtureLines())
-            // Same cwd, only codex tab open, freshly started — still not bound.
             tick(watcher, [TAB_A, TAB_B], { [TAB_A]: 'codex' })
             await settle(w, shared)
             expect(watcher.getStatus(TAB_A)).toBeNull()
@@ -434,19 +674,56 @@ describe('HookWatcher — shared codex log routed by session id', () => {
         }
     })
 
-    it('an in-process line binds its session to its tab; later daemon lines of that session follow it', async () => {
+    it('no guessing: two plain codex tabs — B\'s lines carry A\'s tab id (A started the server) and reach neither', async () => {
+        const { watcher, shared, w } = await makeWatcher()
+        try {
+            tick(watcher, [TAB_A, TAB_B], { [TAB_A]: ['codex', 1001], [TAB_B]: ['codex', 1002] })
+            await fs.writeFile(shared,
+                fixtureLine(2, { tab_id: TAB_A, session_id: OTHER_SESSION }) +
+                fixtureLine(2, { tab_id: TAB_A }))
+            await settle(w, shared)
+            expect(watcher.getStatus(TAB_A)).toBeNull()
+            expect(watcher.getStatus(TAB_B)).toBeNull()
+        } finally {
+            watcher.ngOnDestroy()
+        }
+    })
+
+    it('an in-process line binds its session to its tab; later shared lines of that session follow it', async () => {
         const { runtime, watcher, shared, w } = await makeWatcher()
         try {
-            tick(watcher, [TAB_A], { [TAB_A]: 'codex' })
+            tick(watcher, [TAB_A], { [TAB_A]: ['codex', 4242] })
             const own = path.join(runtime.stateDir, `${TAB_A}.log`)
             await fs.writeFile(own, fixtureLine(0, { tab_id: TAB_A, codex_host: 'inproc' }))
             await w.ingest(own)
             expect(watcher.getStatus(TAB_A)?.sessionId).toBe(SESSION)
-            // The same session now hosted by the shared server (started by a
-            // closed tab): bound by the in-process line, so it reaches TAB_A.
+            expect(w.inprocCodexSession.get(SESSION)).toEqual({ tabId: TAB_A, pid: 4242 })
             await fs.writeFile(shared, fixtureLines({}, [1, 2]))
             await settle(w, shared)
             expect(watcher.getStatus(TAB_A)?.status).toBe(TabStatus.Working)
+        } finally {
+            watcher.ngOnDestroy()
+        }
+    })
+
+    it('the in-process binding ends when the tab\'s codex pid changes or codex is gone', async () => {
+        const { runtime, watcher, shared, w } = await makeWatcher()
+        try {
+            tick(watcher, [TAB_A], { [TAB_A]: ['codex', 4242] })
+            const own = path.join(runtime.stateDir, `${TAB_A}.log`)
+            await fs.writeFile(own, fixtureLine(0, { tab_id: TAB_A, codex_host: 'inproc' }))
+            await w.ingest(own)
+            tick(watcher, [TAB_A], { [TAB_A]: ['codex', 5555] })   // a new codex in the tab
+            expect(w.inprocCodexSession.has(SESSION)).toBe(false)
+            await fs.writeFile(shared, fixtureLine(2))
+            await settle(w, shared)
+            expect(watcher.getStatus(TAB_A)?.status).toBe(TabStatus.Idle)   // still the SessionStart
+            // …and when codex is gone from the tab.
+            await fs.appendFile(own, fixtureLine(1, { tab_id: TAB_A, codex_host: 'inproc' }))
+            await w.ingest(own)
+            expect(w.inprocCodexSession.get(SESSION)?.pid).toBe(5555)
+            tick(watcher, [TAB_A], {})
+            expect(w.inprocCodexSession.has(SESSION)).toBe(false)
         } finally {
             watcher.ngOnDestroy()
         }
@@ -459,7 +736,6 @@ describe('HookWatcher — shared codex log routed by session id', () => {
                 [TAB_A]: `codex resume ${SESSION}`,
                 [TAB_B]: `codex resume ${OTHER_SESSION}`,
             })
-            // Both carry TAB_A's id: TAB_A started the shared server.
             await fs.writeFile(shared,
                 fixtureLine(2, { tab_id: TAB_A }) +
                 fixtureLine(4, { tab_id: TAB_A, session_id: OTHER_SESSION }))
@@ -484,33 +760,24 @@ describe('HookWatcher — shared codex log routed by session id', () => {
         }
     })
 
-    it('an unbound line keeps going to its own open tab when that tab runs a plain codex (behaviour before)', async () => {
+    it('restart: lines from before the app started are never delivered — auto-resumed or not', async () => {
         const { watcher, shared, w } = await makeWatcher()
         try {
-            tick(watcher, [TAB_C], { [TAB_C]: 'codex' })
-            await fs.writeFile(shared, fixtureLines({ tab_id: TAB_C }, [0, 2]))
-            await settle(w, shared)
-            expect(watcher.getStatus(TAB_C)?.status).toBe(TabStatus.Working)
-        } finally {
-            watcher.ngOnDestroy()
-        }
-    })
-
-    it('…but not when its argv rules the session out, or the tab is not running codex', async () => {
-        const { watcher, shared, w } = await makeWatcher()
-        try {
-            tick(watcher, [TAB_A, TAB_B, TAB_C], {
-                [TAB_A]: `codex resume ${OTHER_SESSION}`, // a different session
-                [TAB_B]: 'codex --no-daemon', // hosts its own sessions in-process
-            }) // TAB_C: no codex at all
+            const before = Math.floor(w.startupTs / 1000) - 60
             await fs.writeFile(shared,
-                fixtureLine(2, { tab_id: TAB_A }) +
-                fixtureLine(2, { tab_id: TAB_B }) +
-                fixtureLine(2, { tab_id: TAB_C }))
+                fixtureLine(2, { ts: before }) +
+                fixtureLine(2, { ts: before, session_id: OTHER_SESSION }))
+            tick(watcher, [TAB_A, TAB_B], {
+                [TAB_A]: `codex resume ${SESSION}`, // user-typed, shared server
+                [TAB_B]: `codex resume ${OTHER_SESSION} --no-daemon`, // our auto-resume
+            })
             await settle(w, shared)
             expect(watcher.getStatus(TAB_A)).toBeNull()
             expect(watcher.getStatus(TAB_B)).toBeNull()
-            expect(watcher.getStatus(TAB_C)).toBeNull()
+            expect(w.heldCodexLines.size).toBe(0)
+            await fs.appendFile(shared, fixtureLine(2))
+            await settle(w, shared)
+            expect(watcher.getStatus(TAB_A)?.status).toBe(TabStatus.Working)
         } finally {
             watcher.ngOnDestroy()
         }
@@ -539,47 +806,95 @@ describe('HookWatcher — shared codex log routed by session id', () => {
             const many = Array.from({ length: HELD_CODEX_LINES_PER_SESSION + 50 }, () => fixtureLine(2)).join('')
             const sessions = Array.from({ length: HELD_CODEX_SESSIONS_MAX + 8 }, (_, i) =>
                 fixtureLine(2, { session_id: `01a29256-674e-7262-b5b6-${String(i).padStart(12, '0')}` })).join('')
-            const stale = fixtureLine(2, { session_id: OTHER_SESSION, ts: Math.floor(Date.now() / 1000) - 3600 })
-            await fs.writeFile(shared, many + sessions + stale)
+            await fs.writeFile(shared, many + sessions)
             await settle(w, shared)
             expect(w.heldCodexLines.size).toBeLessThanOrEqual(HELD_CODEX_SESSIONS_MAX)
             for (const list of w.heldCodexLines.values()) {
                 expect(list.length).toBeLessThanOrEqual(HELD_CODEX_LINES_PER_SESSION)
             }
-            expect(w.heldCodexLines.has(OTHER_SESSION)).toBe(false)
+            // Age: a held line past HELD_CODEX_LINE_MS is dropped on the next flush.
+            const anyList = [...w.heldCodexLines.values()][0]
+            for (const l of anyList) l.ts = now() - 3600
+            tick(watcher, [TAB_B], {})
+            expect([...w.heldCodexLines.values()]).not.toContain(anyList)
         } finally {
             watcher.ngOnDestroy()
         }
     })
 
-    it('the shared log is rotated past its size cap; lines appended around the rotation are still read', async () => {
+    it('follows the handler\'s rotation by inode: the rest of the old file is read from .1, then the new file', async () => {
         const { watcher, shared, w } = await makeWatcher()
         try {
             tick(watcher, [TAB_B], { [TAB_B]: `codex resume ${SESSION}` })
-            const one = fixtureLine(2)
-            const n = Math.ceil(SHARED_CODEX_LOG_MAX_BYTES / one.length) + 1
-            await fs.writeFile(shared, one.repeat(n))
+            await fs.writeFile(shared, fixtureLine(0))
             await w.ingest(shared)
-            expect(w.rotatedCodexTail).not.toBeNull()
-            expect(w.sharedCodexOffset).toBe(0)
-            await expect(fs.stat(shared)).rejects.toThrow()
-            // A handler that opened the old file just before the rename…
-            await fs.appendFile(`${shared}.1`, fixtureLine(4, { ts: Math.floor(Date.now() / 1000) }))
+            // A handler appends, then another handler rotates, then writes anew.
+            await fs.appendFile(shared, fixtureLine(2, { ts: now() + 1 }))
+            await fs.rename(shared, `${shared}.1`)
+            await fs.writeFile(shared, fixtureLine(4, { ts: now() + 2 }))
+            const seen: string[] = []
+            const orig = (watcher as unknown as { processEvent (p: HookStatusFile, a: unknown): boolean })
+            const pe = orig.processEvent.bind(watcher)
+            orig.processEvent = (p, a) => { seen.push(p.event); return pe(p, a) }
             await w.ingest(shared)
+            expect(seen).toEqual(['PreToolUse', 'Stop'])
             expect(watcher.getStatus(TAB_B)?.status).toBe(TabStatus.Idle)
-            // Followed only for a few seconds after the rename.
-            w.rotatedCodexTail!.until = 0
-            await w.ingest(shared)
-            expect(w.rotatedCodexTail).toBeNull()
-            // …and the new file is read from its start.
-            await fs.writeFile(shared, fixtureLine(2, { ts: Math.floor(Date.now() / 1000) + 1 }))
-            await w.ingest(shared)
-            expect(watcher.getStatus(TAB_B)?.status).toBe(TabStatus.Working)
-            const rotatedSize = (await fs.stat(`${shared}.1`)).size
-            expect(rotatedSize).toBeLessThan(SHARED_CODEX_LOG_MAX_BYTES + 4 * one.length)
         } finally {
             watcher.ngOnDestroy()
         }
+    })
+
+    it('a watcher\'s first read takes only the tail of a large shared log', async () => {
+        const { watcher, shared, w } = await makeWatcher()
+        try {
+            tick(watcher, [TAB_B, TAB_C], { [TAB_B]: `codex resume ${SESSION}`, [TAB_C]: `codex resume ${OTHER_SESSION}` })
+            const filler = fixtureLine(2, { session_id: '01a29256-674e-7262-b5b6-000000000000' })
+            const n = Math.ceil(SHARED_CODEX_COLD_TAIL_BYTES / filler.length) + 10
+            await fs.writeFile(shared, fixtureLine(2, { session_id: OTHER_SESSION }) + filler.repeat(n) + fixtureLine(2))
+            await w.ingest(shared)
+            expect(watcher.getStatus(TAB_C)).toBeNull()   // beyond the tail
+            expect(watcher.getStatus(TAB_B)?.status).toBe(TabStatus.Working)
+            expect(w.sharedCodexOffset).toBe((await fs.stat(shared)).size)
+        } finally {
+            watcher.ngOnDestroy()
+        }
+    })
+
+    it('keeps codex-bound grant files for bound sessions only, and removes them when the binding ends', async () => {
+        const { runtime, watcher, w } = await makeWatcher()
+        const dir = path.join(runtime.stateDir, 'codex-bound')
+        try {
+            tick(watcher, [TAB_A, TAB_B, TAB_C], {
+                [TAB_A]: `codex resume ${SESSION}`,
+                [TAB_B]: `codex resume ${OTHER_SESSION} --no-daemon`, // in-process: never shared-server hosted
+                [TAB_C]: 'codex',
+            })
+            await w.codexBoundSync
+            const files = await fs.readdir(dir)
+            expect(files).toEqual([SESSION])
+            const [tab, exp] = (await fs.readFile(path.join(dir, SESSION), 'utf8')).split(' ')
+            expect(tab).toBe(TAB_A)
+            expect(Number(exp)).toBeGreaterThan(now())
+            expect(Number(exp)).toBeLessThanOrEqual(now() + CODEX_BOUND_TTL_S)
+            // The tab quits codex: the binding and its file go.
+            tick(watcher, [TAB_A, TAB_B, TAB_C], { [TAB_C]: 'codex' })
+            await w.codexBoundSync
+            expect(await fs.readdir(dir)).toEqual([])
+            // Another window's expired leftover is swept; a live one is not.
+            await fs.writeFile(path.join(dir, OTHER_SESSION), `${TAB_C} ${now() - 10}`)
+            await fs.writeFile(path.join(dir, '01a29256-674e-7262-b5b6-000000000001'), `${TAB_C} ${now() + 100}`)
+            ;(watcher as unknown as { codexBoundSweptAt: number }).codexBoundSweptAt = 0
+            tick(watcher, [TAB_A], {})
+            await w.codexBoundSync
+            expect(await fs.readdir(dir)).toEqual(['01a29256-674e-7262-b5b6-000000000001'])
+            // Closing the window removes this watcher's own files.
+            tick(watcher, [TAB_A], { [TAB_A]: `codex resume ${SESSION}` })
+            await w.codexBoundSync
+            expect((await fs.readdir(dir)).sort()).toContain(SESSION)
+        } finally {
+            watcher.ngOnDestroy()
+        }
+        expect(await fs.readdir(dir)).toEqual(['01a29256-674e-7262-b5b6-000000000001'])
     })
 
     it('per-tab codex logs from an older handler (no codex_host) still work as before', async () => {

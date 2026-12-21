@@ -1,6 +1,6 @@
 import { Injectable, OnDestroy } from '@angular/core'
 import { Subscription } from 'rxjs'
-import { execFile } from 'child_process'
+import { execFile, spawn } from 'child_process'
 import * as fsSync from 'fs'
 import * as os from 'os'
 import * as path from 'path'
@@ -232,26 +232,50 @@ export class AutoResumeService implements OnDestroy {
      *  in a fake; production uses {@link probeShellForeground}. */
     shellForegroundProbe: (inner: BaseTabComponent) => Promise<ForegroundCheck> = probeShellForeground
 
-    /** Runs `codex --version` the way the user's shell would resolve it; the
-     *  raw output, or null. Replaced in tests. */
-    codexVersionProbe: () => Promise<string | null> = probeCodexVersionOutput
+    /** Runs `codex --version` the way the user's shell would resolve it, in
+     *  `cwd` (version managers can pick a different codex per directory).
+     *  Replaced in tests. */
+    codexVersionProbe: (cwd: string | null) => Promise<CodexProbeResult> = cwd => probeCodexVersionOutput(cwd)
 
-    /** Cached for the app run: whether the installed codex accepts
-     *  `--no-daemon`. Unknown version (probe failed) → false. */
-    private codexNoDaemon: Promise<boolean> | null = null
+    /** Per cwd for this app run: whether the installed codex accepts
+     *  `--no-daemon`. A probe that completed is cached (an unparseable answer,
+     *  e.g. "command not found", counts as "no"); one that timed out or failed
+     *  to start is not, so a later replay retries — at most
+     *  CODEX_PROBE_MAX_ATTEMPTS per cwd. */
+    private readonly codexNoDaemon = new Map<string, Promise<boolean>>()
+    private readonly codexProbeAttempts = new Map<string, number>()
+    private static readonly CODEX_PROBE_MAX_ATTEMPTS = 3
+    private static readonly CODEX_PROBE_CWDS_MAX = 32
 
-    private codexSupportsNoDaemon (): Promise<boolean> {
-        if (!this.codexNoDaemon) {
-            this.codexNoDaemon = this.codexVersionProbe()
-                .catch(() => null)
-                .then(out => {
-                    const v = parseCodexVersion(out)
-                    const ok = codexSupportsNoDaemon(v)
-                    diag(`codex version ${v ? `${v.major}.${v.minor}.${v.patch}${v.prerelease ? `-${v.prerelease}` : ''}` : 'unknown'} → ${ok ? 'adds' : 'no'} --no-daemon on auto-resume`)
-                    return ok
-                })
+    private codexSupportsNoDaemon (cwd: string | null): Promise<boolean> {
+        const key = cwd ?? ''
+        const cached = this.codexNoDaemon.get(key)
+        if (cached) {
+            return cached
         }
-        return this.codexNoDaemon
+        const attempts = (this.codexProbeAttempts.get(key) ?? 0) + 1
+        if (attempts > AutoResumeService.CODEX_PROBE_MAX_ATTEMPTS) {
+            return Promise.resolve(false)
+        }
+        this.codexProbeAttempts.set(key, attempts)
+        const failed: CodexProbeResult = { output: null, failed: true }
+        const p = withTimeout(this.codexVersionProbe(cwd).catch(() => failed), CODEX_PROBE_TIMEOUT_MS + 2000, failed)
+            .then(r => {
+                if (r.failed) {
+                    this.codexNoDaemon.delete(key)   // not cached: retry next time
+                    diag(`codex version probe in ${JSON.stringify(key)} failed (attempt ${attempts}) → no --no-daemon this time`)
+                    return false
+                }
+                const v = parseCodexVersion(r.output)
+                const ok = codexSupportsNoDaemon(v)
+                diag(`codex version in ${JSON.stringify(key)}: ${v ? `${v.major}.${v.minor}.${v.patch}${v.prerelease ? `-${v.prerelease}` : ''}` : 'unknown'} → ${ok ? 'adds' : 'no'} --no-daemon on auto-resume`)
+                return ok
+            })
+        this.codexNoDaemon.set(key, p)
+        while (this.codexNoDaemon.size > AutoResumeService.CODEX_PROBE_CWDS_MAX) {
+            this.codexNoDaemon.delete(this.codexNoDaemon.keys().next().value!)
+        }
+        return p
     }
 
     /**
@@ -262,12 +286,16 @@ export class AutoResumeService implements OnDestroy {
      * started that server). Only this replay path does it — a codex the user
      * types is never altered.
      */
-    private async finalizeReplayCommand (command: string): Promise<string> {
+    private async finalizeReplayCommand (command: string, cwd: string | null): Promise<string> {
         if (!canAddNoDaemon(command)) {
             return command
         }
-        return withCodexNoDaemon(command, await this.codexSupportsNoDaemon())
+        return withCodexNoDaemon(command, await this.codexSupportsNoDaemon(cwd))
     }
+
+    /** Per inner tab: bumped by every scheduleResume, so a send still waiting
+     *  on the codex probe when a newer schedule replaced it does not type too. */
+    private readonly resumeGen = new Map<BaseTabComponent, number>()
 
     /** DIAG-only: short human label for a tab in the trace. */
     private label (tab: BaseTabComponent | null | undefined): string {
@@ -573,12 +601,14 @@ export class AutoResumeService implements OnDestroy {
         diag(`scheduleResume ${label}: will type ${JSON.stringify(command)} in ${AutoResumeService.RESUME_DELAY_MS}ms`)
         // Start the (cached) codex version probe now so it has usually
         // finished by the time the delay is up.
-        const finalCommand = this.finalizeReplayCommand(command)
+        const finalCommand = this.finalizeReplayCommand(command, s.cwd ?? null)
+        const gen = (this.resumeGen.get(s.innerTab) ?? 0) + 1
+        this.resumeGen.set(s.innerTab, gen)
         const t = setTimeout(() => {
             this.pendingTimers.delete(s.innerTab)
             this.sendTimers.delete(t)
             void finalCommand.then(cmd => {
-                if (this.destroyed) {
+                if (this.destroyed || this.resumeGen.get(s.innerTab) !== gen) {
                     return
                 }
                 if (cmd !== command) {
@@ -1069,29 +1099,74 @@ export function demoteStaleClaudeResume (command: string, home: string): { comma
     return { command: out.join(' '), demoted: true }
 }
 
+/** Result of one `codex --version` probe. `failed` = timed out or could not
+ *  start (not cached); otherwise `output` is whatever it printed. */
+export interface CodexProbeResult { output: string | null, failed: boolean }
+
+export const CODEX_PROBE_TIMEOUT_MS = 8000
+
 /**
  * `codex --version` as the user's own shell resolves `codex` — the replay
  * types the command into that shell, and the app's own PATH (a Finder launch
  * gets only the system dirs) often cannot find codex or its node at all. An
- * interactive login shell reads the same rc files a terminal does. Output is
- * returned raw (the version line is picked out by parseCodexVersion, so rc
- * noise is ignored); null on any failure, which means "don't add the flag".
- * Exported for tests.
+ * interactive login shell reads the same rc files a terminal does; it runs in
+ * the tab's cwd (per-directory version managers). Output is returned raw (the
+ * version line is picked out by parseCodexVersion, so rc noise is ignored).
+ *
+ * Can't hang: the shell runs in its own process group, the result is taken
+ * when the shell EXITS (an rc file may leave a background grandchild holding
+ * stdout open, so 'close' might never come), and on timeout the whole group
+ * is killed. Exported for tests.
  */
-export function probeCodexVersionOutput (): Promise<string | null> {
+export function probeCodexVersionOutput (cwd: string | null, timeoutMs = CODEX_PROBE_TIMEOUT_MS): Promise<CodexProbeResult> {
     return new Promise(resolve => {
         const isWin = process.platform === 'win32'
         const file = isWin ? (process.env.ComSpec || 'cmd.exe') : (process.env.SHELL || '/bin/sh')
         const args = isWin ? ['/d', '/s', '/c', 'codex --version'] : ['-ilc', 'codex --version']
         const env: NodeJS.ProcessEnv = { ...process.env, TERM: 'dumb' }
         delete env.GLANCETERM_TAB_ID
+        let useCwd: string | undefined
         try {
-            const child = execFile(file, args, { encoding: 'utf8', timeout: 8000, windowsHide: true, env }, (_err, stdout) => {
-                resolve(typeof stdout === 'string' && stdout ? stdout : null)
-            })
-            child.stdin?.end()
-        } catch {
-            resolve(null)
+            if (cwd && fsSync.statSync(cwd).isDirectory()) useCwd = cwd
+        } catch { /* gone — run in the app's cwd */ }
+        let out = ''
+        let settled = false
+        let timer: NodeJS.Timeout | null = null
+        let child: ReturnType<typeof spawn>
+        const finish = (r: CodexProbeResult): void => {
+            if (settled) return
+            settled = true
+            if (timer) clearTimeout(timer)
+            child?.stdout?.destroy()
+            resolve(r)
         }
+        try {
+            child = spawn(file, args, {
+                cwd: useCwd,
+                env,
+                detached: !isWin,
+                stdio: ['ignore', 'pipe', 'ignore'],
+                windowsHide: true,
+            })
+        } catch {
+            resolve({ output: null, failed: true })
+            return
+        }
+        child.stdout?.setEncoding('utf8')
+        child.stdout?.on('data', (c: string) => {
+            if (out.length < 64 * 1024) out += c
+        })
+        child.on('error', () => finish({ output: null, failed: true }))
+        child.on('close', () => finish({ output: out || null, failed: false }))
+        // The shell exited but something it started may still hold stdout:
+        // give the pipe a moment to drain, then answer anyway.
+        child.on('exit', () => { setTimeout(() => finish({ output: out || null, failed: false }), 300) })
+        timer = setTimeout(() => {
+            try {
+                if (!isWin && child.pid) process.kill(-child.pid, 'SIGKILL')
+                else child.kill()
+            } catch { /* already gone */ }
+            finish({ output: null, failed: true })
+        }, timeoutMs)
     })
 }
