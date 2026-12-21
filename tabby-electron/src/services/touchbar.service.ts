@@ -1,14 +1,17 @@
-import deepEqual from 'deep-equal'
-import { Subject, asyncScheduler, distinctUntilChanged, map, throttleTime } from 'rxjs'
+import { distinctUntilChanged, map } from 'rxjs'
 import { ipcRenderer } from 'electron'
 import { Injectable, NgZone } from '@angular/core'
 import { AppService, HostAppService, Platform } from 'tabby-core'
-import { touchBarLabel } from '../windowChrome'
+import { TouchBarSender, touchBarLabel, touchBarTabIndex } from '../windowChrome'
 
 /** @hidden */
 @Injectable({ providedIn: 'root' })
 export class TouchbarService {
-    private touchbarState$ = new Subject<any>()
+    // A tab title can change every 100 ms (an agent's spinner); see
+    // TouchBarSender for what is sent when.
+    private sender = new TouchBarSender((state, urgent) => {
+        ipcRenderer.send('window-set-touch-bar', state.segments, state.selectedIndex, urgent)
+    })
 
     private constructor (
         private app: AppService,
@@ -18,8 +21,9 @@ export class TouchbarService {
         if (this.hostApp.platform !== Platform.macOS) {
             return
         }
-        app.tabsChanged$.subscribe(() => this.update())
-        app.activeTabChange$.subscribe(() => this.update())
+        // Tabs opened, closed, moved or selected: show at once.
+        app.tabsChanged$.subscribe(() => this.update(true))
+        app.activeTabChange$.subscribe(() => this.update(true))
 
         app.tabOpened$.subscribe(tab => {
             tab.titleChange$.subscribe(() => this.update())
@@ -30,20 +34,16 @@ export class TouchbarService {
         })
 
         ipcRenderer.on('touchbar-selection', (_event, index) => this.zone.run(() => {
-            this.app.selectTab(this.app.tabs[index])
+            // Labels can lag the tab list; ignore a tap on a segment that
+            // no longer names a tab.
+            const i = touchBarTabIndex(index, this.app.tabs.length)
+            if (i !== null) {
+                this.app.selectTab(this.app.tabs[i])
+            }
         }))
-
-        // A tab title can change every 100 ms (an agent's spinner). Rebuilding
-        // the Touch Bar that often costs the main process for nothing.
-        this.touchbarState$.pipe(
-            throttleTime(1000, asyncScheduler, { leading: true, trailing: true }),
-            distinctUntilChanged(deepEqual),
-        ).subscribe(state => {
-            ipcRenderer.send('window-set-touch-bar', ...state)
-        })
     }
 
-    update (): void {
+    update (layoutChanged = false): void {
         if (this.hostApp.platform !== Platform.macOS) {
             return
         }
@@ -53,6 +53,9 @@ export class TouchbarService {
             hasActivity: this.app.activeTab !== tab && tab.hasActivity,
         }))
 
-        this.touchbarState$.next([tabSegments, this.app.activeTab ? this.app.tabs.indexOf(this.app.activeTab) : undefined])
+        this.sender.push({
+            segments: tabSegments,
+            selectedIndex: this.app.activeTab ? this.app.tabs.indexOf(this.app.activeTab) : undefined,
+        }, layoutChanged)
     }
 }

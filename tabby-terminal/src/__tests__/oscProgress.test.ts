@@ -21,8 +21,13 @@ describe('parseOSC9Progress', () => {
         expect(parseOSC9Progress(['4', '1', '250'])).toBe(100)
     })
 
-    it('ignores indeterminate, unknown states and non-progress OSC 9', () => {
+    it('keeps the current value for indeterminate and for paused without a value', () => {
         expect(parseOSC9Progress(['4', '3'])).toBeUndefined()
+        expect(parseOSC9Progress(['4', '3', '50'])).toBeUndefined()
+        expect(parseOSC9Progress(['4', '4'])).toBeUndefined()
+    })
+
+    it('ignores unknown states and non-progress OSC 9', () => {
         expect(parseOSC9Progress(['4', '9', '10'])).toBeUndefined()
         expect(parseOSC9Progress(['4', '1'])).toBeUndefined()
         expect(parseOSC9Progress(['Build finished'])).toBeUndefined()

@@ -1,4 +1,4 @@
-import { Observable, Subject, BehaviorSubject, distinctUntilChanged, filter, debounceTime } from 'rxjs'
+import { Observable, Subject, BehaviorSubject, distinctUntilChanged, debounceTime } from 'rxjs'
 import { EmbeddedViewRef, Injector, ViewContainerRef, ViewRef } from '@angular/core'
 import { RecoveryToken } from '../api/tabRecovery'
 import { BaseComponent } from './base.component'
@@ -77,6 +77,7 @@ export abstract class BaseTabComponent extends BaseComponent {
     private blurred = new Subject<void>()
     protected visibility = new BehaviorSubject<boolean>(false)
     protected progress = new BehaviorSubject<number|null>(null)
+    private progressAutoClear = true
     protected activity = new BehaviorSubject<boolean>(false)
     private destroyed = new Subject<void>()
 
@@ -103,11 +104,15 @@ export abstract class BaseTabComponent extends BaseComponent {
         this.blurred$.subscribe(() => {
             this.hasFocus = false
         })
+        // Progress that nobody updates for 5 s is cleared, unless the setter
+        // said it stays until cleared (GlanceTerm: OSC 9;4 progress, and a
+        // split tab mirroring its panes, which clear themselves).
         this.subscribeUntilDestroyed(this.progress.pipe(
-            filter(x => x !== null),
             debounceTime(5000),
         ), () => {
-            this.setProgress(null)
+            if (this.progress.value !== null && this.progressAutoClear) {
+                this.setProgress(null)
+            }
         })
     }
 
@@ -122,8 +127,10 @@ export abstract class BaseTabComponent extends BaseComponent {
      * Sets visual progressbar on the tab
      *
      * @param  {type} progress: value between 0 and 1, or `null` to remove
+     * @param  options.autoClear: clear it after 5 s without updates (default true)
      */
-    setProgress (progress: number|null): void {
+    setProgress (progress: number|null, options?: { autoClear?: boolean }): void {
+        this.progressAutoClear = options?.autoClear ?? true
         this.progress.next(progress)
     }
 

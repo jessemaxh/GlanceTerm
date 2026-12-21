@@ -15,7 +15,8 @@
  * Values are applied at most once per interval: the first change right away,
  * then whatever value is latest when the interval ends. A value equal to the
  * one already applied is never re-applied. The last value always lands, so
- * the chrome ends up correct, only less often updated.
+ * the chrome ends up correct, only less often updated. A change the caller
+ * marks urgent (a tab opened, closed or selected) is applied at once.
  */
 export class ChromeThrottle<T> {
     private applied: { value: T } | null = null
@@ -28,11 +29,28 @@ export class ChromeThrottle<T> {
         private readonly intervalMs: number,
         private readonly apply: (value: T) => void,
         private readonly equals: (a: T, b: T) => boolean = (a, b) => a === b,
-        private readonly now: () => number = Date.now,
+        // Monotonic, so a wall-clock change can't hold an update back.
+        private readonly now: () => number = () => performance.now(),
     ) { }
 
-    set (value: T): void {
+    /** The value most recently applied or waiting to be, if any. */
+    get latest (): T | undefined {
+        return (this.pending ?? this.applied)?.value
+    }
+
+    set (value: T, urgent = false): void {
         if (this.disposed) {
+            return
+        }
+        if (urgent) {
+            if (this.timer) {
+                clearTimeout(this.timer)
+                this.timer = null
+            }
+            this.pending = null
+            if (!(this.applied && this.equals(this.applied.value, value))) {
+                this.applyNow(value)
+            }
             return
         }
         if (this.timer) {
@@ -43,7 +61,8 @@ export class ChromeThrottle<T> {
         if (this.applied && this.equals(this.applied.value, value)) {
             return
         }
-        const wait = this.lastApplyAt + this.intervalMs - this.now()
+        // Clamped: even if the clock misbehaves, never wait past one interval.
+        const wait = Math.min(this.lastApplyAt + this.intervalMs - this.now(), this.intervalMs)
         if (wait <= 0) {
             this.applyNow(value)
             return

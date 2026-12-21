@@ -37,6 +37,7 @@ export class MainCpuWatchdog {
     private busy: number[] = []
     private warned = false
     private lastWarnAt = -Infinity
+    private suspended = false
 
     constructor (deps: Partial<MainCpuWatchdogDeps> = {}) {
         this.deps = {
@@ -65,8 +66,25 @@ export class MainCpuWatchdog {
         this.timer = null
     }
 
+    /** powerMonitor 'suspend': the machine is going to sleep. */
+    onSuspend (): void {
+        this.suspended = true
+        this.last = null
+        this.busy = []
+    }
+
+    /** powerMonitor 'resume': measure afresh from here. */
+    onResume (): void {
+        this.suspended = false
+        this.last = null
+        this.busy = []
+    }
+
     /** @internal exported for tests */
     tick (): void {
+        if (this.suspended) {
+            return
+        }
         const now = this.deps.now()
         const sec = this.deps.cpuSec()
         const prev = this.last
@@ -74,19 +92,22 @@ export class MainCpuWatchdog {
         if (!prev || now <= prev.t) {
             return
         }
-        // A late tick (machine asleep) is not a measurement of busy-ness.
-        if (now - prev.t > MAIN_CPU_INTERVAL_MS * 3) {
-            this.busy = []
-            return
-        }
-        const pct = (sec - prev.sec) / ((now - prev.t) / 1000) * 100
+        // A tick that comes late is still a measurement: a main thread too
+        // busy to run its timers is exactly what this looks for. Real sleep
+        // is excluded through onSuspend/onResume, and CPU time doesn't
+        // advance while asleep anyway, so a gap spanning sleep reads low.
+        const gapMs = now - prev.t
+        const pct = (sec - prev.sec) / (gapMs / 1000) * 100
         if (pct < MAIN_CPU_THRESHOLD_PCT) {
             this.busy = []
             this.warned = false
             return
         }
-        this.busy.push(pct)
-        if (this.busy.length > MAIN_CPU_BUSY_INTERVALS) {
+        const intervals = Math.max(1, Math.round(gapMs / MAIN_CPU_INTERVAL_MS))
+        for (let i = 0; i < Math.min(intervals, MAIN_CPU_BUSY_INTERVALS); i++) {
+            this.busy.push(pct)
+        }
+        while (this.busy.length > MAIN_CPU_BUSY_INTERVALS) {
             this.busy.shift()
         }
         if (this.busy.length < MAIN_CPU_BUSY_INTERVALS || this.warned || now - this.lastWarnAt < MAIN_CPU_WARN_EVERY_MS) {

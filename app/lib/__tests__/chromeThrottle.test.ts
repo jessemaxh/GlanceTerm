@@ -82,4 +82,49 @@ describe('ChromeThrottle', () => {
         expect(calls).toBe(2)
         err.mockRestore()
     })
+
+    it('applies an urgent change at once and drops what was pending', () => {
+        t.set('a')
+        t.set('b')
+        t.set('c', true)
+        expect(applied).toEqual(['a', 'c'])
+        vi.advanceTimersByTime(5000)
+        expect(applied).toEqual(['a', 'c'])
+    })
+
+    it('does not re-apply an urgent value already shown', () => {
+        t.set('a')
+        t.set('a', true)
+        expect(applied).toEqual(['a'])
+    })
+
+    it('never waits longer than one interval when the clock steps backwards', () => {
+        let clock = 1_000_000
+        const seen: string[] = []
+        const s = new ChromeThrottle<string>(1000, v => seen.push(v), undefined, () => clock)
+        s.set('a')
+        vi.advanceTimersByTime(1000)
+        clock -= 3_600_000 // an hour back
+        s.set('b')
+        vi.advanceTimersByTime(1000)
+        expect(seen).toEqual(['a', 'b'])
+    })
+
+    it('uses a monotonic clock by default', () => {
+        const seen: string[] = []
+        const s = new ChromeThrottle<string>(1000, v => seen.push(v))
+        s.set('a')
+        vi.setSystemTime(new Date(2000, 0, 1))
+        vi.advanceTimersByTime(1000)
+        s.set('b')
+        vi.advanceTimersByTime(1000)
+        expect(seen).toEqual(['a', 'b'])
+    })
+
+    it('reports the latest value, pending or applied', () => {
+        expect(t.latest).toBeUndefined()
+        t.set('a')
+        t.set('b')
+        expect(t.latest).toBe('b')
+    })
 })

@@ -857,7 +857,8 @@ export class SplitTabComponent extends BaseTabComponent implements AfterViewInit
         )
         tab.subscribeUntilDestroyed(
             this.observeUntilChildDetached(tab, tab.progress$),
-            p => this.setProgress(p),
+            // The pane clears its own progress; don't time it out twice.
+            p => this.setProgress(p, { autoClear: false }),
         )
         if (tab.title) {
             this.updateTitle()

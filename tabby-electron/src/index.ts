@@ -4,7 +4,7 @@ import { TerminalColorSchemeProvider, TerminalContextMenuItemProvider, TerminalD
 import { SFTPContextMenuItemProvider, SSHProfileImporter, AutoPrivateKeyLocator } from 'tabby-ssh'
 import { PTYInterface, ShellProvider, UACService } from 'tabby-local'
 import { auditTime } from 'rxjs'
-import { WindowProgress } from './windowChrome'
+import { WindowProgressBar } from './windowChrome'
 
 import { HyperColorSchemes } from './colorSchemes'
 import { ElectronPlatformService } from './services/platform.service'
@@ -125,26 +125,15 @@ export default class ElectronModule {
         // One Dock progress bar per window, fed by every tab in it. Each tab's
         // value is kept separately (the active tab wins), and the bar is only
         // sent when its value changes; the main process rate-limits it too.
-        const progress = new WindowProgress<BaseTabComponent>()
-        let shownProgress: number|null = null
-        const showProgress = () => {
-            const value = progress.value(app.activeTab, app.tabs)
-            if (value !== shownProgress) {
-                shownProgress = value
-                hostWindow.setProgressBar(value)
-            }
-        }
+        const progressBar = new WindowProgressBar<BaseTabComponent>(
+            () => ({ activeTab: app.activeTab, tabs: app.tabs }),
+            value => hostWindow.setProgressBar(value),
+        )
         app.tabOpened$.subscribe(tab => {
-            tab.progress$.pipe(auditTime(250)).subscribe(value => {
-                progress.set(tab, value)
-                showProgress()
-            })
-            tab.destroyed$.subscribe(() => {
-                progress.remove(tab)
-                showProgress()
-            })
+            tab.progress$.pipe(auditTime(250)).subscribe(value => progressBar.tabProgress(tab, value))
+            tab.destroyed$.subscribe(() => progressBar.tabClosed(tab))
         })
-        app.activeTabChange$.subscribe(() => showProgress())
+        app.activeTabChange$.subscribe(() => progressBar.refresh())
 
         config.changed$.subscribe(() => {
             this.updateVibrancy()

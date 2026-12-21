@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 
 vi.mock('electron', () => ({ app: {}, ipcMain: { on: vi.fn() } }))
 
-import { DockBadge, DOCK_BADGE_SETTLE_MS } from '../dockBadge'
+import { DockBadge, DOCK_BADGE_MAX_WAIT_MS, DOCK_BADGE_SETTLE_MS } from '../dockBadge'
 
 class FakeWindow {
     private handlers: (() => void)[] = []
@@ -72,5 +72,19 @@ describe('DockBadge', () => {
         settle()
         expect(written).toEqual([])
         expect(badge.total).toBe(0)
+    })
+
+    it('still writes a count that keeps changing, at most every max wait', () => {
+        const b = new DockBadge(text => written.push(text), () => Date.now())
+        const a = new FakeWindow(1)
+        // A report every 500 ms never lets the 800 ms settle time pass.
+        for (let i = 1; i <= 12; i++) {
+            b.report(a, i)
+            vi.advanceTimersByTime(500)
+        }
+        expect(written.length).toBeGreaterThanOrEqual(1)
+        expect(written.length).toBeLessThanOrEqual(Math.ceil(6000 / DOCK_BADGE_MAX_WAIT_MS))
+        settle()
+        expect(written[written.length - 1]).toBe('12')
     })
 })

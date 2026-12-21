@@ -14,7 +14,7 @@ function harness () {
         sec += pct / 100 * ms / 1000
         w.tick()
     }
-    return { step, logs }
+    return { step, logs, w }
 }
 
 describe('MainCpuWatchdog', () => {
@@ -49,20 +49,37 @@ describe('MainCpuWatchdog', () => {
         step(5)
         for (let i = 0; i < 6; i++) { step(90) }
         expect(logs).toHaveLength(1)
-        step(5, MAIN_CPU_WARN_EVERY_MS / 3) // too late a tick: ignored as a measurement
-        step(5)
-        for (let i = 0; i < 6; i++) { step(90, MAIN_CPU_WARN_EVERY_MS / 6) }
-        // intervals that long are not measurements either
-        expect(logs).toHaveLength(1)
+        step(5, MAIN_CPU_WARN_EVERY_MS)
         for (let i = 0; i < 6; i++) { step(90) }
         expect(logs).toHaveLength(2)
     })
 
-    it('ignores a gap such as sleep', () => {
+    it('counts a late tick as busy when the CPU over the gap was high', () => {
+        // A main thread too busy to run its timers on time: one tick 60 s late.
+        const { step, logs } = harness()
+        step(95, MAIN_CPU_INTERVAL_MS * 6)
+        expect(logs).toHaveLength(1)
+    })
+
+    it('reads a gap with little CPU as quiet', () => {
         const { step, logs } = harness()
         for (let i = 0; i < 5; i++) { step(90) }
-        step(90, MAIN_CPU_INTERVAL_MS * 10)
+        step(2, MAIN_CPU_INTERVAL_MS * 30)
         step(90)
         expect(logs).toEqual([])
+    })
+
+    it('does not measure across sleep', () => {
+        const { step, logs, w } = harness()
+        for (let i = 0; i < 5; i++) { step(90) }
+        w.onSuspend()
+        step(90) // ignored while suspended
+        w.onResume()
+        step(90) // new baseline only
+        expect(logs).toEqual([])
+        for (let i = 0; i < 5; i++) { step(90) }
+        expect(logs).toEqual([])
+        step(90)
+        expect(logs).toHaveLength(1)
     })
 })

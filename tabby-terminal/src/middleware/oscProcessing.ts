@@ -20,9 +20,15 @@ function sanitizeCwd (raw: string): string {
 /**
  * OSC 9;4 progress report (ConEmu / Windows Terminal, also used by systemd,
  * winget, cargo and others): `ESC ] 9 ; 4 ; <state> [; <percent>] BEL`.
- * Returns the progress as 0–100, null to clear it, or undefined to ignore
- * (indeterminate, or not a 9;4 sequence at all).
- *   state 0: remove; 1: normal; 2: error; 3: indeterminate; 4: paused.
+ * Returns the progress as 0–100, null to clear it, or undefined to leave the
+ * current progress as it is.
+ *   0 remove                     → null
+ *   1 normal, 2 error, 4 paused  → the percentage (the tab bar draws only a
+ *                                  fraction, no error/paused colour); without
+ *                                  a percentage the current value stays
+ *   3 indeterminate              → the current value stays (the tab bar has no
+ *                                  indeterminate state)
+ * The value stays until the program clears it; it doesn't time out.
  */
 export function parseOSC9Progress (oscParams: string[]): number | null | undefined {
     if (oscParams[0] !== '4') {

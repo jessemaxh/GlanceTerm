@@ -2,7 +2,7 @@ import type { BrowserWindow, TouchBar } from 'electron'
 import { Injectable, Inject, NgZone } from '@angular/core'
 import { BootstrapData, BOOTSTRAP_DATA, HostWindowService } from 'tabby-core'
 import { ElectronService } from '../services/electron.service'
-import { stripTitleSpinner } from '../windowChrome'
+import { nextWindowTitle } from '../windowChrome'
 
 export interface Bounds {
     x: number
@@ -75,16 +75,13 @@ export class ElectronHostWindow extends HostWindowService {
     }
 
     setTitle (title?: string): void {
-        // The window title follows the active tab's title. Leave out a
-        // leading spinner so it does not change ten times a second while an
-        // agent works: each change is a native window call on the main
-        // process's main thread. The main process also rate-limits the rest.
-        const next = stripTitleSpinner(title ?? '') || 'GlanceTerm'
-        if (next === this.lastTitle) {
-            return
+        // Spinner left out, repeats dropped (see nextWindowTitle); the main
+        // process also rate-limits what remains.
+        const next = nextWindowTitle(title, this.lastTitle)
+        if (next !== null) {
+            this.lastTitle = next
+            this.electron.ipcRenderer.send('window-set-title', next)
         }
-        this.lastTitle = next
-        this.electron.ipcRenderer.send('window-set-title', next)
     }
 
     toggleFullscreen (): void {

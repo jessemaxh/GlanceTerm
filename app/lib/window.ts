@@ -13,7 +13,7 @@ import type { Application } from './app'
 import { parseArgs } from './cli'
 import { parseTabbyURL, isTabbyURL } from './urlHandler'
 import { updaterState } from './updaterState'
-import { ChromeThrottle } from './chromeThrottle'
+import { TouchBarState, WindowChromeUpdates } from './chromeUpdates'
 
 let DwmEnableBlurBehindWindow: any = null
 if (process.platform === 'win32') {
@@ -31,20 +31,6 @@ abstract class GlasstronWindow extends BrowserWindow {
 
 const macOSVibrancyType: any = process.platform === 'darwin' ? compareVersions(macOSRelease().version || '0.0', '10.14', '>=') ? 'fullscreen-ui' : 'dark' : null
 
-/**
- * Window chrome that terminal programs can drive is applied at most this
- * often (see ChromeThrottle). Nobody reads a window title or a Touch Bar
- * label faster than once a second; the Dock progress bar gets a bit more.
- */
-const TITLE_UPDATE_INTERVAL_MS = 1000
-const TOUCH_BAR_UPDATE_INTERVAL_MS = 1000
-const PROGRESS_UPDATE_INTERVAL_MS = 500
-
-interface TouchBarState {
-    segments: { label: string, hasActivity: boolean }[]
-    selectedIndex?: number
-}
-
 const activityIcon = nativeImage.createFromPath(`${app.getAppPath()}/assets/activity.png`)
 
 export class Window {
@@ -59,12 +45,9 @@ export class Window {
     private closing = false
     private lastVibrancy: { enabled: boolean, type?: string } | null = null
     private disableVibrancyWhileDragging = false
-    private touchBarControl: any
     private isFluentVibrancy = false
     private dockHidden = false
-    private titleThrottle: ChromeThrottle<string>
-    private touchBarThrottle: ChromeThrottle<TouchBarState>
-    private progressThrottle: ChromeThrottle<number>
+    private chrome: WindowChromeUpdates
 
     get visible$ (): Observable<boolean> { return this.visible }
     get closed$ (): Observable<void> { return this.closed }
@@ -174,18 +157,12 @@ export class Window {
         this.window.webContents.session.setSpellCheckerEnabled(false)
 
         if (process.platform === 'darwin') {
-            this.touchBarControl = new TouchBar.TouchBarSegmentedControl({
-                segments: [],
-                change: index => this.send('touchbar-selection', index),
-            })
-            this.window.setTouchBar(new TouchBar({
-                items: [this.touchBarControl],
-            }))
+            this.applyTouchBar({ segments: [] })
         } else {
             this.window.setMenu(null)
         }
 
-        this.setupChromeThrottles()
+        this.setupChromeUpdates()
         this.setupWindowManagement()
         this.setupUpdater()
 
@@ -439,7 +416,7 @@ export class Window {
         })
 
         this.on('window-set-title', (_, title) => {
-            this.titleThrottle.set(String(title ?? ''))
+            this.chrome.setTitle(title)
         })
 
         this.on('window-bring-to-front', () => {
@@ -454,14 +431,8 @@ export class Window {
             this.window.close()
         })
 
-        this.on('window-set-touch-bar', (_, segments, selectedIndex) => {
-            this.touchBarThrottle.set({
-                segments: (Array.isArray(segments) ? segments : []).map(s => ({
-                    label: String(s?.label ?? ''),
-                    hasActivity: !!s?.hasActivity,
-                })),
-                selectedIndex,
-            })
+        this.on('window-set-touch-bar', (_, segments, selectedIndex, urgent) => {
+            this.chrome.setTouchBar(segments, selectedIndex, urgent)
         })
 
         this.window.webContents.setWindowOpenHandler(() => {
@@ -497,8 +468,7 @@ export class Window {
         })
 
         this.on('window-set-progress-bar', (_, value) => {
-            const n = typeof value === 'number' && Number.isFinite(value) ? value : -1
-            this.progressThrottle.set(n < 0 ? -1 : Math.min(n, 1))
+            this.chrome.setProgressBar(value)
         })
     }
 
@@ -506,36 +476,49 @@ export class Window {
      * Title, Touch Bar and Dock progress follow what runs in the tabs, which
      * can change them many times a second (a spinner in the terminal title).
      * Every change is a native call on this process's main thread, the same
-     * thread that delivers keystrokes, so they go through ChromeThrottle.
-     * It is done here rather than in the renderer so that every caller is
-     * covered, including plugins that talk to these IPC channels directly.
+     * thread that delivers keystrokes, so they are rate-limited here (see
+     * WindowChromeUpdates). It is done in the main process so that every
+     * caller is covered, including plugins that use these IPC channels.
      */
-    private setupChromeThrottles (): void {
-        this.titleThrottle = new ChromeThrottle<string>(TITLE_UPDATE_INTERVAL_MS, title => {
-            if (this.window && !this.window.isDestroyed()) {
-                this.window.setTitle(title)
-            }
+    private setupChromeUpdates (): void {
+        this.chrome = new WindowChromeUpdates({
+            setTitle: title => {
+                if (!this.window.isDestroyed()) {
+                    this.window.setTitle(title)
+                }
+            },
+            setTouchBar: state => this.applyTouchBar(state),
+            setProgressBar: value => {
+                if (!this.window.isDestroyed()) {
+                    this.window.setProgressBar(value, { mode: value < 0 ? 'none' : 'normal' })
+                }
+            },
         })
-        this.touchBarThrottle = new ChromeThrottle<TouchBarState>(TOUCH_BAR_UPDATE_INTERVAL_MS, state => {
-            if (!this.touchBarControl) {
-                return
-            }
-            this.touchBarControl.segments = state.segments.map(s => ({
+        this.window.on('closed', () => this.chrome.dispose())
+    }
+
+    /**
+     * Installs a new Touch Bar for each change instead of changing the
+     * segmented control in place. On macOS 26, setting `segments` or
+     * `selectedIndex` on an existing control re-renders SwiftUI-backed chrome
+     * whose cost grows with every change (measured: 1.7 ms per change at the
+     * start, 22 ms after 6,700 label changes; 2.1 ms to 9.4 ms after 10,900
+     * selection changes), while a fresh Touch Bar per change stayed flat at
+     * about 0.35 ms over 9,000 changes.
+     */
+    private applyTouchBar (state: TouchBarState): void {
+        if (process.platform !== 'darwin' || this.window.isDestroyed()) {
+            return
+        }
+        const control = new TouchBar.TouchBarSegmentedControl({
+            segments: state.segments.map(s => ({
                 label: s.label,
                 icon: s.hasActivity ? activityIcon : undefined,
-            }))
-            this.touchBarControl.selectedIndex = state.selectedIndex
-        }, (a, b) => JSON.stringify(a) === JSON.stringify(b))
-        this.progressThrottle = new ChromeThrottle<number>(PROGRESS_UPDATE_INTERVAL_MS, value => {
-            if (this.window && !this.window.isDestroyed()) {
-                this.window.setProgressBar(value, { mode: value < 0 ? 'none' : 'normal' })
-            }
+            })),
+            selectedIndex: state.selectedIndex,
+            change: index => this.send('touchbar-selection', index),
         })
-        this.window.on('closed', () => {
-            this.titleThrottle.dispose()
-            this.touchBarThrottle.dispose()
-            this.progressThrottle.dispose()
-        })
+        this.window.setTouchBar(new TouchBar({ items: [control] }))
     }
 
     on (event: string, listener: (...args: any[]) => void): void {

@@ -64,6 +64,15 @@ div.mt-4
             (ngModelChange)='config.save()',
         )
 
+    .form-line
+        .header
+            .title(translate) Detect progress from output
+            .description(translate) Show a progress bar when output contains a percentage. Programs can always report progress with OSC 9;4.
+        toggle(
+            [(ngModel)]='config.store.terminal.detectProgress',
+            (ngModelChange)='config.save()',
+        )
+
 div.mt-4
     h3(translate) Mouse
 
