@@ -47,7 +47,7 @@ const EXPECTED_KEYS = [
     'spawn_agent_id', 'resumed_agent_id', 'monitor_task_id', 'monitor_timeout_ms',
     'stop_task_id', 'model', 'auto_approved', 'source', 'sm_result', 'claude_pid',
     'bg_task_id', 'notice_task_id', 'notice_status', 'tasks_reported', 'live_task_ids',
-    'fg_done_agent_id',
+    'fg_done_agent_id', 'codex_host',
 ].sort()
 
 const TAB_ID = '33333333-3333-4333-8333-333333333333'

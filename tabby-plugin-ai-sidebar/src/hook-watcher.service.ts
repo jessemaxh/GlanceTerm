@@ -16,7 +16,7 @@ import { DriftDetector } from './drift-detector'
  * One on-disk status file written by the handler script, after JSON decode.
  * Field shape is contractual with hook-runtime.service.ts's embedded sh.
  */
-interface HookStatusFile {
+export interface HookStatusFile {
     tab_id: string
     agent: string
     event: string
@@ -171,6 +171,22 @@ interface HookStatusFile {
      *  reads it, to recognise that agent's tool calls, which all came before
      *  this line, as a foreground agent's rather than "never spawned". */
     fg_done_agent_id?: string
+    /** Codex only: where the hook ran. `daemon` = inside codex's shared
+     *  background server (`codex app-server`), whose `tab_id` is that of the
+     *  tab — if any — that started the server, so it says nothing about which
+     *  tab shows this session; `inproc` = inside the tab's own codex process
+     *  (`--no-daemon`, `codex exec`, older codex), whose `tab_id` is
+     *  trustworthy; empty = unknown / not codex. Daemon lines and codex lines
+     *  without a tab id are written to {@link SHARED_CODEX_LOG}. */
+    codex_host?: string
+}
+
+/** What TabMonitor's process scan says about an open codex tab. */
+export interface CodexTabInfo {
+    /** Session id named by the TUI argv (`codex resume <id>`). */
+    sessionId: string | null
+    /** The TUI argv has `--no-daemon`: its hooks run in-process with the tab's env. */
+    inProcess: boolean
 }
 
 /** Per-tab snapshot the rest of the plugin consumes. */
@@ -200,6 +216,26 @@ export interface HookSnapshot {
  * (issue M3 in the v0.2 review).
  */
 const TAB_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+/** Shared log for codex hook lines whose `tab_id` cannot be trusted (daemon-
+ *  hosted, or no tab id at all). Read by {@link HookWatcherService} and routed
+ *  line by line by session id — see routeSharedCodexLine. */
+export const SHARED_CODEX_LOG = 'codex-daemon.log'
+/** The shared log is rotated (renamed to `<name>.1`, replacing the previous
+ *  one) once it has been read past this size, so it never holds more than
+ *  about twice this on disk. */
+export const SHARED_CODEX_LOG_MAX_BYTES = 2 * 1024 * 1024
+/** How long the rotated shared log is still followed after the rename. */
+const ROTATED_CODEX_TAIL_MS = 5_000
+/** A shared codex line that no tab can take yet (its session is not bound and
+ *  its tab id is not an open codex tab) is held this long, in case a binding
+ *  appears — e.g. the process scan that sees `codex resume <id>` runs a moment
+ *  after the session's first hooks. Then it is dropped: no guessing. */
+export const HELD_CODEX_LINE_MS = 10 * 60_000
+export const HELD_CODEX_LINES_PER_SESSION = 200
+export const HELD_CODEX_SESSIONS_MAX = 32
+/** Most sessions remembered as hosted in-process by a tab. */
+const INPROC_CODEX_SESSIONS_MAX = 64
 
 /** Periodic safety rescan — covers fs.watch reliability holes on NFS/SMB
  *  homes and other edge cases where rename-into-dir events get dropped
@@ -1215,6 +1251,23 @@ export class HookWatcherService implements OnDestroy {
      * caller skips zero-tab scans), so it can't skip every tab.
      */
     private lastKnownLiveTabIds: ReadonlySet<string> | null = null
+
+    /** Open tabs whose agent (by process scan) is codex → what their TUI argv
+     *  says (see {@link CodexTabInfo}). Set by TabMonitor each tick via
+     *  {@link setCodexTabs}; `null` until the first tick. */
+    private codexTabs: ReadonlyMap<string, CodexTabInfo> | null = null
+    /** session id → tab whose IN-PROCESS codex wrote a line for it (that line's
+     *  tab id is the tab's own environment, so the binding is structural).
+     *  Insertion-ordered, oldest evicted past INPROC_CODEX_SESSIONS_MAX. */
+    private readonly inprocCodexSession = new Map<string, string>()
+    /** Shared codex lines no tab could take yet, by session id (bounded; see
+     *  HELD_CODEX_LINE_MS). */
+    private readonly heldCodexLines = new Map<string, HookStatusFile[]>()
+    /** Bytes of {@link SHARED_CODEX_LOG} already read. */
+    private sharedCodexOffset = 0
+    /** After a rotation: the rotated file and how far it was read, so lines a
+     *  handler appended between our last read and the rename are still read. */
+    private rotatedCodexTail: { path: string, offset: number, until: number } | null = null
 
     /** Per-file in-flight guard for {@link ingest}: filePath → "a concurrent
      *  call arrived while this one ran, so re-run once after". Serializes
@@ -2377,6 +2430,12 @@ export class HookWatcherService implements OnDestroy {
         try {
             this.watcher = fsSync.watch(this.runtime.stateDir, { persistent: false }, (_event, filename) => {
                 if (!filename || !filename.endsWith('.log')) return
+                if (filename === SHARED_CODEX_LOG) {
+                    // Routed by session; needs the live tab set, so not before
+                    // the first TabMonitor tick (retainOnly then polls it).
+                    if (this.lastKnownLiveTabIds) this.scheduleFlush(path.join(this.runtime.stateDir, filename))
+                    return
+                }
                 if (this.isKnownNotLive(filename.replace(/\.log$/, ''))) {
                     return
                 }
@@ -2425,6 +2484,15 @@ export class HookWatcherService implements OnDestroy {
                         await this.ingest(filePath)
                     }
                 } catch { /* no log yet (plain shell) or a racy read — next poll retries */ }
+            }
+            const shared = path.join(this.runtime.stateDir, SHARED_CODEX_LOG)
+            try {
+                const { size } = await fs.stat(shared)
+                if (size !== this.sharedCodexOffset || this.rotatedCodexTail) {
+                    await this.ingest(shared)
+                }
+            } catch {
+                if (this.rotatedCodexTail) await this.ingest(shared)
             }
         } finally {
             this.pollRunning = false
@@ -2477,13 +2545,17 @@ export class HookWatcherService implements OnDestroy {
         let anyChanged = false
         for (const e of entries) {
             if (!e.endsWith('.log')) continue
+            // The shared codex log is routed by session id against the live
+            // tab set: skipped until TabMonitor's first tick has reported it
+            // (retainOnly then polls it, from offset 0).
+            if (e === SHARED_CODEX_LOG && !this.lastKnownLiveTabIds) continue
             // Skip periodic re-reads of CLOSED tabs. Once TabMonitor has told us
             // the live set, a log whose tab is gone must not be re-ingested:
             // retainOnly drops its map/offset every tick, so re-reading it from
             // offset 0 here just to have it re-dropped is pure 30 s thrash that
             // scales with on-disk log volume. The initial cold load (live set
             // still unknown) reads everything to discover state.
-            if (this.isKnownNotLive(e.replace(/\.log$/, ''))) {
+            if (e !== SHARED_CODEX_LOG && this.isKnownNotLive(e.replace(/\.log$/, ''))) {
                 continue
             }
             const before = this.map.size + (this.lastTsOf(e) ?? 0)
@@ -2576,6 +2648,10 @@ export class HookWatcherService implements OnDestroy {
     }
 
     private async ingestImpl (filePath: string, opts: { skipEmit?: boolean } = {}): Promise<void> {
+        if (path.basename(filePath) === SHARED_CODEX_LOG) {
+            await this.ingestSharedCodex(filePath, opts)
+            return
+        }
         const baseName = path.basename(filePath, '.log')
 
         // Reject malformed/sentinel tab IDs at the file-name layer so we
@@ -2636,6 +2712,11 @@ export class HookWatcherService implements OnDestroy {
             if (!parsed.tab_id || parsed.tab_id !== baseName || !TAB_ID_RE.test(parsed.tab_id)) continue
             const adapter = this.registry.forTool(parsed.agent as AiTool)
             if (!adapter) continue
+            // A codex hook that ran inside the tab's own codex process carries
+            // the tab's own environment: its session belongs to this tab.
+            if (parsed.agent === 'codex' && parsed.codex_host === 'inproc' && parsed.session_id) {
+                this.bindInprocCodexSession(parsed.session_id, parsed.tab_id)
+            }
             try {
                 if (this.processEvent(parsed, adapter)) anyChanged = true
             } catch (err) {
@@ -2647,6 +2728,211 @@ export class HookWatcherService implements OnDestroy {
         }
 
         if (anyChanged && !opts.skipEmit) this.scheduleEmit()
+    }
+
+    /**
+     * TabMonitor's per-tick report of the open tabs whose agent is codex, keyed
+     * by tab id: the session id the TUI's argv names (`codex resume <id>`,
+     * else null — a fork runs a new session, see codexArgvSessionId) and
+     * whether that argv has `--no-daemon` (its sessions are then hosted in the
+     * tab's own process, never by the shared server). Used to route {@link SHARED_CODEX_LOG} lines.
+     */
+    setCodexTabs (tabs: ReadonlyMap<string, CodexTabInfo>): void {
+        this.codexTabs = tabs
+        if (this.flushHeldCodexLines()) this.scheduleEmit()
+    }
+
+    private bindInprocCodexSession (sessionId: string, tabId: string): void {
+        if (this.inprocCodexSession.get(sessionId) === tabId) return
+        this.inprocCodexSession.delete(sessionId)
+        this.inprocCodexSession.set(sessionId, tabId)
+        while (this.inprocCodexSession.size > INPROC_CODEX_SESSIONS_MAX) {
+            this.inprocCodexSession.delete(this.inprocCodexSession.keys().next().value!)
+        }
+    }
+
+    /**
+     * Which open tab(s) a shared codex line belongs to — structural evidence
+     * only, never a guess by cwd, timing or "the only codex tab":
+     *
+     *   1. Tabs whose codex TUI argv names this session (`resume <id>`).
+     *      Regardless of the line's own tab_id.
+     *   2. Else the tab whose in-process codex last wrote a line for this
+     *      session, if it is still open and running codex.
+     *   3. Else the line's own tab_id, if that tab is open and running a codex
+     *      that could be attached to the shared server — no `--no-daemon` in
+     *      its argv and no other session named there. This is the behaviour
+     *      before shared routing (the server's tab_id is the tab that started
+     *      it), narrowed by what the argv rules out.
+     *
+     * Empty = no tab can take it now (it is held for a while, then dropped).
+     */
+    private codexTargetsFor (parsed: HookStatusFile): string[] {
+        const live = this.lastKnownLiveTabIds
+        const codexTabs = this.codexTabs
+        if (!live || !codexTabs) return []
+        const sid = parsed.session_id || ''
+        if (sid) {
+            const bound: string[] = []
+            for (const [tabId, info] of codexTabs) {
+                if (info.sessionId === sid && live.has(tabId)) bound.push(tabId)
+            }
+            if (bound.length) return bound
+            const inproc = this.inprocCodexSession.get(sid)
+            if (inproc && live.has(inproc) && codexTabs.has(inproc)) return [inproc]
+        }
+        const own = parsed.tab_id
+        const info = own ? codexTabs.get(own) : undefined
+        if (own && info && live.has(own) && !info.inProcess && !info.sessionId) return [own]
+        return []
+    }
+
+    /** Deliver one shared codex line to `tabId`. A line older than what the
+     *  tab already shows (a held line replayed late) is skipped. */
+    private deliverSharedCodexLine (parsed: HookStatusFile, tabId: string, adapter: HookAdapter): boolean {
+        const prev = this.map.get(tabId)
+        if (prev && (parsed.ts || 0) * 1000 < prev.eventAt) return false
+        return this.processEvent({ ...parsed, tab_id: tabId }, adapter)
+    }
+
+    /** Route one shared codex line, or hold it. Returns true if a tab changed. */
+    private routeSharedCodexLine (parsed: HookStatusFile): boolean {
+        if (parsed.agent !== 'codex') return false
+        const adapter = this.registry.forTool('codex')
+        if (!adapter) return false
+        const targets = this.codexTargetsFor(parsed)
+        if (!targets.length) {
+            this.holdCodexLine(parsed)
+            return false
+        }
+        let changed = false
+        for (const tabId of targets) {
+            if (this.deliverSharedCodexLine(parsed, tabId, adapter)) changed = true
+        }
+        return changed
+    }
+
+    private holdCodexLine (parsed: HookStatusFile): void {
+        if (Date.now() - (parsed.ts || 0) * 1000 > HELD_CODEX_LINE_MS) return
+        const key = parsed.session_id || ''
+        const list = this.heldCodexLines.get(key) ?? []
+        list.push(parsed)
+        if (list.length > HELD_CODEX_LINES_PER_SESSION) list.splice(0, list.length - HELD_CODEX_LINES_PER_SESSION)
+        this.heldCodexLines.delete(key)
+        this.heldCodexLines.set(key, list)
+        while (this.heldCodexLines.size > HELD_CODEX_SESSIONS_MAX) {
+            this.heldCodexLines.delete(this.heldCodexLines.keys().next().value!)
+        }
+    }
+
+    /** Re-route held shared codex lines (a binding or an open tab may have
+     *  appeared); drop expired ones. Returns true if a tab changed. */
+    private flushHeldCodexLines (): boolean {
+        if (!this.heldCodexLines.size) return false
+        const adapter = this.registry.forTool('codex')
+        const now = Date.now()
+        let changed = false
+        for (const [key, lines] of [...this.heldCodexLines]) {
+            const keep: HookStatusFile[] = []
+            for (const parsed of lines) {
+                if (now - (parsed.ts || 0) * 1000 > HELD_CODEX_LINE_MS) continue
+                const targets = adapter ? this.codexTargetsFor(parsed) : []
+                if (!targets.length) {
+                    keep.push(parsed)
+                    continue
+                }
+                for (const tabId of targets) {
+                    if (this.deliverSharedCodexLine(parsed, tabId, adapter!)) changed = true
+                }
+            }
+            if (keep.length) this.heldCodexLines.set(key, keep)
+            else this.heldCodexLines.delete(key)
+        }
+        return changed
+    }
+
+    /** Complete NDJSON lines of `filePath` from byte `from`, and the offset
+     *  just past them. Null when the file is missing or unreadable. */
+    private async readCompleteLines (filePath: string, from: number): Promise<{ lines: string[], size: number, next: number } | null> {
+        let size: number
+        try {
+            size = (await fs.stat(filePath)).size
+        } catch {
+            return null
+        }
+        const start = size < from ? 0 : from
+        if (size === start) return { lines: [], size, next: start }
+        let buf: Buffer
+        try {
+            const fd = await fs.open(filePath, 'r')
+            try {
+                buf = Buffer.alloc(size - start)
+                await fd.read(buf, 0, buf.length, start)
+            } finally {
+                await fd.close()
+            }
+        } catch {
+            return null
+        }
+        const text = buf.toString('utf8')
+        const lastNewline = text.lastIndexOf('\n')
+        if (lastNewline < 0) return { lines: [], size, next: start }
+        return { lines: text.slice(0, lastNewline).split('\n'), size, next: start + lastNewline + 1 }
+    }
+
+    /**
+     * Read new lines of {@link SHARED_CODEX_LOG} and route each one. Bounded:
+     * once read past SHARED_CODEX_LOG_MAX_BYTES the file is renamed to `.1`
+     * (replacing the previous one) and the handler starts a new one; the next
+     * pass reads whatever reached the renamed file after our last read.
+     */
+    private async ingestSharedCodex (filePath: string, opts: { skipEmit?: boolean }): Promise<void> {
+        if (!this.lastKnownLiveTabIds) return
+        let changed = false
+        const routeAll = (lines: string[]): void => {
+            for (const line of lines) {
+                if (!line) continue
+                let parsed: HookStatusFile
+                try {
+                    parsed = JSON.parse(line)
+                } catch {
+                    continue
+                }
+                try {
+                    if (this.routeSharedCodexLine(parsed)) changed = true
+                } catch (err) {
+                    // eslint-disable-next-line no-console
+                    console.error('[glanceterm] shared codex line failed', err)
+                }
+            }
+        }
+        const rotated = this.rotatedCodexTail
+        if (rotated) {
+            const tail = await this.readCompleteLines(rotated.path, rotated.offset)
+            if (tail) {
+                rotated.offset = tail.next
+                routeAll(tail.lines)
+            }
+            // Followed for a few seconds after the rename: a handler that
+            // opened the old file just before it appends there.
+            if (!tail || Date.now() >= rotated.until) this.rotatedCodexTail = null
+        }
+        const read = await this.readCompleteLines(filePath, this.sharedCodexOffset)
+        if (!read) {
+            this.sharedCodexOffset = 0
+        } else {
+            this.sharedCodexOffset = read.next
+            routeAll(read.lines)
+            if (this.sharedCodexOffset >= SHARED_CODEX_LOG_MAX_BYTES) {
+                const rotatedPath = `${filePath}.1`
+                try {
+                    await fs.rename(filePath, rotatedPath)
+                    this.rotatedCodexTail = { path: rotatedPath, offset: this.sharedCodexOffset, until: Date.now() + ROTATED_CODEX_TAIL_MS }
+                    this.sharedCodexOffset = 0
+                } catch { /* retried on the next pass */ }
+            }
+        }
+        if (changed && !opts.skipEmit) this.scheduleEmit()
     }
 
     /** Drop every per-tab map keyed by tab_id. Returns true if any held state. */
@@ -2745,6 +3031,8 @@ export class HookWatcherService implements OnDestroy {
         for (const k of keys) {
             if (!liveTabIds.has(k)) this.dropTabState(k)
         }
+        // Held shared codex lines may now name an open tab.
+        if (this.flushHeldCodexLines()) this.scheduleEmit()
         // No emit(): dropped entries belong to tabs TabMonitor no longer
         // renders, and direct reads (getStatus / getSubagentInFlight) hit the
         // live maps we just pruned. Emitting here would only bounce an extra

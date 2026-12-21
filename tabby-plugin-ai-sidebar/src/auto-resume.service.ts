@@ -9,6 +9,7 @@ import { AppService, ConfigService, BaseTabComponent } from 'tabby-core'
 
 import { TabMonitor, TabState, AiTool, withTimeout } from './tab-monitor'
 import { debugLog } from './debug-log.service'
+import { canAddNoDaemon, codexSupportsNoDaemon, parseCodexVersion, withCodexNoDaemon } from './codex-routing'
 
 /**
  * Auto-resume diagnostic trace. Routed through the unified, always-on,
@@ -230,6 +231,43 @@ export class AutoResumeService implements OnDestroy {
     /** Secondary gate, run right before typing. A field so tests can swap
      *  in a fake; production uses {@link probeShellForeground}. */
     shellForegroundProbe: (inner: BaseTabComponent) => Promise<ForegroundCheck> = probeShellForeground
+
+    /** Runs `codex --version` the way the user's shell would resolve it; the
+     *  raw output, or null. Replaced in tests. */
+    codexVersionProbe: () => Promise<string | null> = probeCodexVersionOutput
+
+    /** Cached for the app run: whether the installed codex accepts
+     *  `--no-daemon`. Unknown version (probe failed) → false. */
+    private codexNoDaemon: Promise<boolean> | null = null
+
+    private codexSupportsNoDaemon (): Promise<boolean> {
+        if (!this.codexNoDaemon) {
+            this.codexNoDaemon = this.codexVersionProbe()
+                .catch(() => null)
+                .then(out => {
+                    const v = parseCodexVersion(out)
+                    const ok = codexSupportsNoDaemon(v)
+                    diag(`codex version ${v ? `${v.major}.${v.minor}.${v.patch}${v.prerelease ? `-${v.prerelease}` : ''}` : 'unknown'} → ${ok ? 'adds' : 'no'} --no-daemon on auto-resume`)
+                    return ok
+                })
+        }
+        return this.codexNoDaemon
+    }
+
+    /**
+     * Our own auto-resume of codex runs it with `--no-daemon` when the
+     * installed codex knows the flag, so the session is hosted in this tab's
+     * codex process and its hooks carry this tab's GLANCETERM_TAB_ID (a codex
+     * attached to the shared background server reports the tab id of whoever
+     * started that server). Only this replay path does it — a codex the user
+     * types is never altered.
+     */
+    private async finalizeReplayCommand (command: string): Promise<string> {
+        if (!canAddNoDaemon(command)) {
+            return command
+        }
+        return withCodexNoDaemon(command, await this.codexSupportsNoDaemon())
+    }
 
     /** DIAG-only: short human label for a tab in the trace. */
     private label (tab: BaseTabComponent | null | undefined): string {
@@ -533,10 +571,21 @@ export class AutoResumeService implements OnDestroy {
 
         const label = this.label(s.outerTab)
         diag(`scheduleResume ${label}: will type ${JSON.stringify(command)} in ${AutoResumeService.RESUME_DELAY_MS}ms`)
+        // Start the (cached) codex version probe now so it has usually
+        // finished by the time the delay is up.
+        const finalCommand = this.finalizeReplayCommand(command)
         const t = setTimeout(() => {
             this.pendingTimers.delete(s.innerTab)
             this.sendTimers.delete(t)
-            void this.sendWhenShellForeground(s.innerTab, command, label, 1)
+            void finalCommand.then(cmd => {
+                if (this.destroyed) {
+                    return
+                }
+                if (cmd !== command) {
+                    diag(`scheduleResume ${label}: codex supports it → ${JSON.stringify(cmd)}`)
+                }
+                return this.sendWhenShellForeground(s.innerTab, cmd, label, 1)
+            })
         }, AutoResumeService.RESUME_DELAY_MS)
         this.pendingTimers.set(s.innerTab, t)
         this.sendTimers.add(t)
@@ -1018,4 +1067,31 @@ export function demoteStaleClaudeResume (command: string, home: string): { comma
         out.push(toks[i])
     }
     return { command: out.join(' '), demoted: true }
+}
+
+/**
+ * `codex --version` as the user's own shell resolves `codex` — the replay
+ * types the command into that shell, and the app's own PATH (a Finder launch
+ * gets only the system dirs) often cannot find codex or its node at all. An
+ * interactive login shell reads the same rc files a terminal does. Output is
+ * returned raw (the version line is picked out by parseCodexVersion, so rc
+ * noise is ignored); null on any failure, which means "don't add the flag".
+ * Exported for tests.
+ */
+export function probeCodexVersionOutput (): Promise<string | null> {
+    return new Promise(resolve => {
+        const isWin = process.platform === 'win32'
+        const file = isWin ? (process.env.ComSpec || 'cmd.exe') : (process.env.SHELL || '/bin/sh')
+        const args = isWin ? ['/d', '/s', '/c', 'codex --version'] : ['-ilc', 'codex --version']
+        const env: NodeJS.ProcessEnv = { ...process.env, TERM: 'dumb' }
+        delete env.GLANCETERM_TAB_ID
+        try {
+            const child = execFile(file, args, { encoding: 'utf8', timeout: 8000, windowsHide: true, env }, (_err, stdout) => {
+                resolve(typeof stdout === 'string' && stdout ? stdout : null)
+            })
+            child.stdin?.end()
+        } catch {
+            resolve(null)
+        }
+    })
 }

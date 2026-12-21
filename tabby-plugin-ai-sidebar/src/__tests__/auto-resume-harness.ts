@@ -164,6 +164,8 @@ export class AutoResumeHarness {
     /** What the secondary foreground probe reports, unless overridden for a
      *  tab in `foregroundByTab`. */
     foreground: ForegroundCheck = { ok: true, reason: 'test: shell in foreground' }
+    /** What the codex version probe returns (raw `codex --version` output). */
+    codexVersionOutput: string | null = null
     readonly foregroundByTab = new Map<FakeTab, ForegroundCheck>()
     /** Tabs the probe was asked about, in call order. */
     readonly probed: FakeTab[] = []
@@ -202,6 +204,9 @@ export class AutoResumeHarness {
             this.app as any,
             this.monitor as any,
         )
+        // Never run the real `codex --version` through the developer's shell.
+        // Unknown version → the flag is not added (today's commands).
+        this.service.codexVersionProbe = async () => this.codexVersionOutput
         this.service.shellForegroundProbe = async inner => {
             const tab = inner as unknown as FakeTab
             this.probed.push(tab)
