@@ -41,6 +41,8 @@ Adding a new agent means editing that file **and** adding a column here.
 | `working` state | ✅ | ✅ (UserPromptSubmit/Pre/PostToolUse — verified e2e) | 🧪 (`BeforeAgent`) | 🧪 (debounced `message.updated`/`message.part.updated`) |
 | `idle` / "ready" state | ✅ | ✅ (Stop — verified e2e) | 🧪 (`AfterAgent`) | 🧪 (`session.idle`) |
 | `needs_permission` state | ✅ | 🧪 (PermissionRequest — fires only in interactive codex, not `exec`; untested e2e) | ❌ deferred (`Notification`/`ToolPermission` — matcher filtering unverified) | 🧪 (`permission.asked`) |
+| Agent asked the user a question — badge `? N` on the row | — (Claude's `AskUserQuestion` blocks → `needs_permission` via PermissionRequest instead) | 🧪 (`request_user_input_async`: codex keeps working, so the status is NOT changed and nothing is re-sorted or notified; a `? N` badge appears on PostToolUse — only fired once the questions are on screen — with N = `tool_input.questions` length and the question texts as hover text; cleared by the next UserPromptSubmit (the answer is sent as a user message). If the turn ends (Stop, or ESC) first, codex's TUI drops the questions and the badge turns into a dim "unanswered" marker until the next prompt. Verified against real hook logs and rollout payloads (codex 0.179); see note) | ❌ | ❌ |
+| Blocking question → `needs_permission` | ✅ (`AskUserQuestion` PermissionRequest; never auto-approved) | 🧪 (`request_user_input`: its PreToolUse → `needs_permission` until codex's next event — PostToolUse on answer, or the next tool / Stop if the call failed. Codex fires no PermissionRequest for it, so auto-approve and the relay never touch it. Source-confirmed; codex exposes the tool only behind its experimental request-user-input setting) | ❌ | ❌ |
 | `done` (working → idle → unfocused) | ✅ | ✅ (derives from Stop — verified e2e) | 🧪 (depends on `AfterAgent`) | 🧪 (depends on `session.idle`) |
 | Subagent in-flight `· N agents` badge | ✅ (Task/Agent subagents only — Workflow-tool agents get their own chip, see note) | ❌ (side-channel is Claude-only by construction; Codex's hook payload carries no subagent id — see note) | ❌ adapter (not subscribed) | ❌ adapter (not surfaced) |
 | **Auto-approve** |||||
@@ -92,6 +94,26 @@ PostToolUse(Bash) → Stop`, the handler wrote a well-formed per-tab log
 working→idle lifecycle. Note: codex's hooks require persisted TRUST
 (`[hooks.state]` in config.toml — GlanceTerm's were already trusted);
 `--dangerously-bypass-hook-trust` bypasses it.
+
+**Questions to the user (added 2026-12-22, codex 0.179 source + real logs).**
+Codex has two question tools, both reported to hooks under their plain names.
+`request_user_input_async` returns `{"accepted":true}` at once and codex keeps
+working; the questions wait in the TUI's bottom pane. An answer is sent as a
+normal user message — steered into the running turn or starting a new one —
+and both paths run UserPromptSubmit. At turn end (completed / interrupted /
+failed) the TUI drops unanswered questions. The handler reads the count and up
+to three question texts (cut at 120 bytes) from `tool_input.questions` on these
+two tools only (`q_count` / `q_titles` in the log line); the watcher keys on
+the event and tool name alone. Main-agent lines only: codex does not give
+subagents the async tool and rejects the blocking one for them. The state is
+rebuilt from the per-tab log on a window reload like the status; lines routed
+through the shared daemon log from before the reload are not replayed (the
+same as for the status). Known gap: a user message unrelated to the question
+also clears the badge, and answering only some of several questions clears it
+all. `request_user_input` blocks the tool call (exclusively — codex runs no
+other tool meanwhile) until answered, so its PreToolUse means `needs_permission`;
+if codex rejects the call (wrong collaboration mode) the row reads
+`needs_permission` until codex's next event.
 
 **needs_permission / auto-approve are NOT e2e-tested** and can't be via
 `codex exec`: exec forces `approval: never` (it never asks), so PermissionRequest

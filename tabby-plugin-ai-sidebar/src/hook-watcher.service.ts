@@ -180,6 +180,76 @@ export interface HookStatusFile {
      *  trustworthy; empty = unknown / not codex. Daemon lines and codex lines
      *  without a tab id are written to {@link SHARED_CODEX_LOG}. */
     codex_host?: string
+    /** Codex only, on Pre/PostToolUse of `request_user_input_async` /
+     *  `request_user_input`: how many entries `tool_input.questions` has
+     *  (capped at 99). 0 on every other line; absent on older lines. */
+    q_count?: number
+    /** Companion to {@link q_count}: the first few question texts
+     *  (`title` for the async tool, `question` for the sync one), each cut to
+     *  a short length by the handler. Hover text only — never matched on. */
+    q_titles?: string[]
+}
+
+/** Codex's non-blocking question tool: it returns at once and codex keeps
+ *  working while the question waits in the TUI until answered (by a message,
+ *  i.e. a UserPromptSubmit) or the turn ends (the TUI then drops it). */
+export const CODEX_ASYNC_QUESTION_TOOL = 'request_user_input_async'
+/** Codex's blocking question tool: the tool call itself waits for the answer,
+ *  so between its PreToolUse and the next event the agent is held on the user. */
+export const CODEX_SYNC_QUESTION_TOOL = 'request_user_input'
+/** Most question texts kept per tab for the badge's hover text. */
+const QUESTION_TITLES_MAX = 5
+/** Longest question text kept (characters) — the handler already cuts. */
+const QUESTION_TITLE_MAX_CHARS = 160
+
+/** Questions an agent asked that are waiting on the user. */
+export interface QuestionGroup {
+    count: number
+    titles: string[]
+}
+
+/** What the sidebar shows for a tab's codex questions. `pending`: asked during
+ *  the current turn and not answered yet (the agent may keep working).
+ *  `unanswered`: the turn ended with them still open — codex has dropped them
+ *  from its UI — until the user's next prompt. */
+export interface QuestionBadge {
+    state: 'pending' | 'unanswered'
+    count: number
+    titles: string[]
+}
+
+interface CodexQuestionState {
+    sessionId: string
+    /** Async questions asked in the current turn. */
+    pending: QuestionGroup | null
+    /** A blocking `request_user_input` call in flight. */
+    blocking: QuestionGroup | null
+    /** Async questions still open when the last turn ended. */
+    unanswered: QuestionGroup | null
+}
+
+/** Read a line's question count/texts. `count` is at least 1: the line is a
+ *  call of a question tool, whose schema requires one question or more (an
+ *  older handler line carries no count at all). Pure for unit testing. */
+export function questionGroupOf (parsed: { q_count?: unknown, q_titles?: unknown }): QuestionGroup {
+    const raw = typeof parsed.q_count === 'number' && Number.isFinite(parsed.q_count) ? Math.floor(parsed.q_count) : 0
+    const titles: string[] = []
+    const list = Array.isArray(parsed.q_titles) ? parsed.q_titles : typeof parsed.q_titles === 'string' ? [parsed.q_titles] : []
+    for (const t of list) {
+        if (typeof t !== 'string') continue
+        // The POSIX handler cuts by bytes, which can split a multi-byte
+        // character; the decoder turns the stub into U+FFFD.
+        const clean = t.replace(/\uFFFD+$/, '').replace(/\s+/g, ' ').trim().slice(0, QUESTION_TITLE_MAX_CHARS)
+        if (clean) titles.push(clean)
+        if (titles.length >= QUESTION_TITLES_MAX) break
+    }
+    return { count: Math.min(99, Math.max(1, raw, titles.length)), titles }
+}
+
+function mergeQuestionGroups (a: QuestionGroup | null, b: QuestionGroup | null): QuestionGroup | null {
+    if (!a) return b
+    if (!b) return a
+    return { count: Math.min(99, a.count + b.count), titles: [...a.titles, ...b.titles].slice(0, QUESTION_TITLES_MAX) }
 }
 
 /** What TabMonitor's process scan says about an open codex tab. */
@@ -1290,6 +1360,11 @@ export class HookWatcherService implements OnDestroy {
      *  before it that arrive after it must not set the row back to working. */
     private readonly lastEscAt = new Map<string, number>()
 
+    /** Per-tab codex questions waiting on the user — see
+     *  {@link trackCodexQuestions}. Main-agent lines only. Rebuilt from the
+     *  per-tab log on a cold load like the status itself. */
+    private readonly codexQuestions = new Map<string, CodexQuestionState>()
+
     /**
      * Stamp of when this HookWatcher instance was constructed. Used to
      * distinguish "fresh" events written during this run from "stale" events
@@ -1386,7 +1461,102 @@ export class HookWatcherService implements OnDestroy {
      */
     noteEsc (tabId: string, reason: string, at = Date.now()): void {
         this.lastEscAt.set(tabId, at)
-        this.forceIdle(tabId, reason)
+        // An interrupted codex turn fires no Stop, and its TUI drops the open
+        // questions just as at a normal turn end — so the same rule applies.
+        const questionsChanged = this.endCodexQuestionTurn(tabId)
+        if (!this.forceIdle(tabId, reason) && questionsChanged) this.emit()
+    }
+
+    /**
+     * Codex questions waiting on the user, for the row's badge — or null.
+     * Status is untouched by the async kind: codex keeps working while it
+     * waits, so the badge is the only sign. See {@link trackCodexQuestions}.
+     */
+    getQuestionBadge (tabId: string): QuestionBadge | null {
+        const st = this.codexQuestions.get(tabId)
+        if (!st) return null
+        const open = mergeQuestionGroups(st.blocking, st.pending)
+        if (open) return { state: 'pending', count: open.count, titles: [...open.titles] }
+        if (st.unanswered) return { state: 'unanswered', count: st.unanswered.count, titles: [...st.unanswered.titles] }
+        return null
+    }
+
+    /** The turn ended (Stop, or the user's ESC): open async questions become
+     *  `unanswered`, a blocking call is over. Returns true if anything changed. */
+    private endCodexQuestionTurn (tabId: string): boolean {
+        const st = this.codexQuestions.get(tabId)
+        if (!st || (!st.pending && !st.blocking)) return false
+        st.unanswered = mergeQuestionGroups(st.unanswered, st.pending)
+        st.pending = null
+        st.blocking = null
+        if (!st.unanswered) this.codexQuestions.delete(tabId)
+        return true
+    }
+
+    /**
+     * Fold one codex main-agent line into the tab's question state. Keyed on
+     * structured fields only — the event name and the tool name; the question
+     * count/texts the handler read from `tool_input.questions` are display
+     * data, never matched on.
+     *
+     *   PostToolUse(request_user_input_async) → pending += its questions. The
+     *     PostToolUse, not the PreToolUse: codex validates the questions in the
+     *     tool itself (after PreToolUse) and fires PostToolUse only on success,
+     *     i.e. only once the questions are actually on screen. Both land in
+     *     the same second in real logs.
+     *   PreToolUse(request_user_input)        → blocking (status is set to
+     *     needs_permission in processEvent). Any later line of the session
+     *     ends it: codex runs that tool exclusively, so the next event comes
+     *     after it returned — PostToolUse on success, or nothing at all when it
+     *     failed (no PostToolUse on failure), then the next tool or Stop.
+     *   UserPromptSubmit                      → everything cleared. The answer
+     *     to an async question is sent as a user message, which runs this hook
+     *     both mid-turn (steered input) and at the prompt.
+     *   Stop                                  → pending → unanswered.
+     *   SessionStart (not compaction) / a new session id → everything cleared.
+     *
+     * Subagent lines (`agent_id`) are ignored: codex does not give subagents
+     * the async tool, and its handler rejects the blocking one for them.
+     */
+    private trackCodexQuestions (parsed: HookStatusFile, adapter: HookAdapter): boolean {
+        if (adapter.id !== 'codex' || parsed.agent_id) return false
+        const tabId = parsed.tab_id
+        let changed = false
+        let st = this.codexQuestions.get(tabId)
+        const sid = parsed.session_id || ''
+        if (st && sid && st.sessionId && sid !== st.sessionId) {
+            this.codexQuestions.delete(tabId)
+            st = undefined
+            changed = true
+        }
+        const ev = parsed.event
+        const tool = parsed.tool_name || ''
+        if (ev === 'UserPromptSubmit' || (ev === 'SessionStart' && parsed.source !== 'compact')) {
+            return this.codexQuestions.delete(tabId) || changed
+        }
+        if (ev === 'Stop') {
+            return this.endCodexQuestionTurn(tabId) || changed
+        }
+        if (ev === 'PreToolUse' && tool === CODEX_SYNC_QUESTION_TOOL) {
+            st = st ?? { sessionId: sid, pending: null, blocking: null, unanswered: null }
+            st.sessionId = st.sessionId || sid
+            st.blocking = questionGroupOf(parsed)
+            this.codexQuestions.set(tabId, st)
+            return true
+        }
+        if (st?.blocking) {
+            st.blocking = null
+            changed = true
+        }
+        if (ev === 'PostToolUse' && tool === CODEX_ASYNC_QUESTION_TOOL) {
+            st = st ?? { sessionId: sid, pending: null, blocking: null, unanswered: null }
+            st.sessionId = st.sessionId || sid
+            st.pending = mergeQuestionGroups(st.pending, questionGroupOf(parsed))
+            this.codexQuestions.set(tabId, st)
+            return true
+        }
+        if (st && !st.pending && !st.blocking && !st.unanswered) this.codexQuestions.delete(tabId)
+        return changed
     }
 
     /**
@@ -3101,7 +3271,8 @@ export class HookWatcherService implements OnDestroy {
         this.monitorsSeenInTaskLists.delete(tabId)
         this.drift.forgetTab(tabId)
         this.lastEscAt.delete(tabId)
-        return snapshotDropped || liveDropped || offsetDropped || bgDropped || monDropped || tombDropped
+        const questionsDropped = this.codexQuestions.delete(tabId)
+        return questionsDropped || snapshotDropped || liveDropped || offsetDropped || bgDropped || monDropped || tombDropped
             || wfDropped || wfStartDropped || wokenDropped || bgTasksDropped
     }
 
@@ -3157,6 +3328,7 @@ export class HookWatcherService implements OnDestroy {
             keys.add(k)
         }
         for (const k of this.lastEscAt.keys()) keys.add(k)
+        for (const k of this.codexQuestions.keys()) keys.add(k)
         for (const k of keys) {
             if (!liveTabIds.has(k)) this.dropTabState(k)
         }
@@ -3189,6 +3361,8 @@ export class HookWatcherService implements OnDestroy {
         // The drift detector's per-tab memory too (stops, held findings): a
         // dead agent's state must not explain away a new one's.
         this.drift.forgetTab(tabId)
+        // Codex exited (the tab went no_ai): its questions went with it.
+        const questionsCleared = this.codexQuestions.delete(tabId)
         // Cheap guard so the per-tick call from every plain (never-AI) shell
         // tab is a set of has-checks, not four Map.delete misses.
         if (
@@ -3200,7 +3374,7 @@ export class HookWatcherService implements OnDestroy {
             && !this.wokenAgents.has(tabId)
             && !this.stoppedAgents.has(tabId)
             && !this.bgTasks.has(tabId)
-        ) return false
+        ) return questionsCleared
         this.liveAgentIds.delete(tabId)
         this.liveAgentSeen.delete(tabId)
         this.liveMonitorTaskIds.delete(tabId)
@@ -3648,6 +3822,13 @@ export class HookWatcherService implements OnDestroy {
         // status mapping here loses nothing. The side-channels above (spawn/stop
         // set tracking, which key off agent_id) already ran, so we still return
         // `changed` to surface any set mutation.
+        // Codex questions (badge state). Before the subagent guard below only
+        // because it does its own agent_id check; not gated on startupTs, so a
+        // cold load of the tab's log rebuilds it exactly like the status.
+        if (this.trackCodexQuestions(parsed, adapter)) {
+            changed = true
+        }
+
         if (parsed.agent_id) {
             return changed
         }
@@ -3655,6 +3836,15 @@ export class HookWatcherService implements OnDestroy {
         let status = adapter.mapEventToStatus(parsed.event, parsed.matcher)
         if (parsed.event === 'PostToolUse' && parsed.interrupted === 1) {
             status = TabStatus.Idle
+        }
+        // Codex's blocking question tool: from its PreToolUse until codex's
+        // next event the agent waits on the user's answer — the same "needs
+        // you" as a permission prompt. Structured tool-name match only. It is
+        // no permission request (codex fires no PermissionRequest for it), so
+        // auto-approve and the relay never see it. Any later event of the
+        // session maps normally and ends it (the tool runs exclusively).
+        if (adapter.id === 'codex' && parsed.event === 'PreToolUse' && parsed.tool_name === CODEX_SYNC_QUESTION_TOOL) {
+            status = TabStatus.NeedsPermission
         }
         // Auto-approved PermissionRequest → working, not needs_permission.
         // The handler grants the permission instantly (auto-approve toggle on),

@@ -47,7 +47,7 @@ const EXPECTED_KEYS = [
     'spawn_agent_id', 'resumed_agent_id', 'monitor_task_id', 'monitor_timeout_ms',
     'stop_task_id', 'model', 'auto_approved', 'source', 'sm_result', 'claude_pid',
     'bg_task_id', 'notice_task_id', 'notice_status', 'tasks_reported', 'live_task_ids',
-    'fg_done_agent_id', 'codex_host',
+    'fg_done_agent_id', 'codex_host', 'q_count', 'q_titles',
 ].sort()
 
 const TAB_ID = '33333333-3333-4333-8333-333333333333'
@@ -333,6 +333,12 @@ const CASES: Case[] = [
         agent: 'claude',
         payload: { hook_event_name: 'SessionStart', session_id: 's', cwd: '/p', source: 'compact', model: 'claude-opus-4-8' },
         expects: { event: 'SessionStart', source: 'compact', model: 'claude-opus-4-8' },
+    },
+    {
+        name: 'codex PostToolUse(request_user_input_async) w/ questions',
+        agent: 'codex',
+        payload: { hook_event_name: 'PostToolUse', session_id: 's', cwd: '/p', tool_name: 'request_user_input_async', tool_input: { questions: [{ title: 'Which one?', options: ['a', 'b'] }] }, tool_response: '{"accepted":true}' },
+        expects: { event: 'PostToolUse', tool_name: 'request_user_input_async', q_count: 1, q_titles: ['Which one?'] },
     },
 ]
 

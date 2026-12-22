@@ -589,6 +589,19 @@ export interface TabState {
      */
     monitorCount: number
     /**
+     * Codex questions waiting on the user (see HookWatcher.getQuestionBadge):
+     * `pending` = asked in the current turn and not answered yet — codex may
+     * keep working, so the status is NOT changed for it; `unanswered` = the
+     * turn ended with them open and codex dropped them, shown until the next
+     * prompt. Null when there are none (always for non-codex tabs). A badge
+     * only: it changes neither status, sort order nor notifications.
+     */
+    questionState: 'pending' | 'unanswered' | null
+    /** How many questions {@link questionState} is about (0 when null). */
+    questionCount: number
+    /** First few question texts, cut short — hover text for the badge. */
+    questionTitles: string[]
+    /**
      * Active model id for this tab's agent, if known (e.g. `claude-opus-4-8`,
      * `gpt-5.5`). Sidebar renders it next to the agent tag. Null when unknown
      * (no event yet / source unavailable).
@@ -1259,6 +1272,8 @@ export class TabMonitor implements OnDestroy {
         // Current agent session id (for --resume on restart). Populated from
         // the hook snapshot in the adapter-supported branch below.
         let sessionId: string | null = null
+        // True once a usable hook snapshot backs this row (codex question badge gate).
+        let questionSnapUsable = false
 
         const codexSince = this.codexGen.observe(t.inner, aiTool === 'codex' ? aiPid : null, Date.now())
         if (!aiTool) {
@@ -1312,6 +1327,7 @@ export class TabMonitor implements OnDestroy {
                 ? null
                 : rawSnap
             if (snap) {
+                questionSnapUsable = true
                 model = snap.model
                 // Session id for auto-resume. Prefer the explicit hook field;
                 // for Claude, fall back to the transcript filename
@@ -1438,6 +1454,11 @@ export class TabMonitor implements OnDestroy {
             this.bgConfirmedPids.delete(t.inner)
         }
 
+        // Codex questions badge — only with a usable codex snapshot (the same
+        // gate the status went through), so a previous codex process's state
+        // never shows on a new one.
+        const question = tabId && aiTool === 'codex' && questionSnapUsable ? this.hooks.getQuestionBadge(tabId) : null
+
         // Stamp the workflow clock once per emission — see workflowElapsedMs.
         const workflowStartedAt = tabId ? this.hooks.getWorkflowStartedAt(tabId) : null
 
@@ -1464,6 +1485,9 @@ export class TabMonitor implements OnDestroy {
             workflowElapsedMs: workflowStartedAt === null ? 0 : Math.max(0, Date.now() - workflowStartedAt),
             backgroundJobCount,
             monitorCount: tabId ? this.hooks.getMonitorInFlight(tabId) : 0,
+            questionState: question?.state ?? null,
+            questionCount: question?.count ?? 0,
+            questionTitles: question?.titles ?? [],
             model,
             tokensIn,
             tokensCacheRead,
@@ -1815,6 +1839,9 @@ export class TabMonitor implements OnDestroy {
             workflowElapsedMs: 0,
             backgroundJobCount: 0,
             monitorCount: 0,
+            questionState: null,
+            questionCount: 0,
+            questionTitles: [],
             model: null,
             tokensIn: null,
             tokensCacheRead: null,
