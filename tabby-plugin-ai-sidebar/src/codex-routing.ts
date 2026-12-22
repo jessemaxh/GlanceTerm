@@ -49,7 +49,7 @@ export const CODEX_VALUE_OPTIONS: ReadonlySet<string> = new Set([
     '--remote-auth-token-env',
 ])
 
-const CODEX_SESSION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+export const CODEX_SESSION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 /** Executable names that are codex itself (native binary, npm launcher, Windows shims). */
 function isCodexExecutable (word: string): boolean {

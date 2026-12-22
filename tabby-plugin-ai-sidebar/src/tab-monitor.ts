@@ -529,8 +529,10 @@ export interface TabState {
      * source for the agents that write no model to their transcript.
      * Freshness is per-agent:
      *   - Codex stamps `.model` on every hook event (including SessionStart) →
-     *     snap.model is always present and tracks a mid-session switch; no
-     *     transcript fallback (it would be dead code — see computeCodex).
+     *     snap.model is always present and tracks a mid-session switch. Before
+     *     the first hook of a resumed session (codex's SessionStart is lazy)
+     *     there is no snapshot; then the model comes from the rollout of the
+     *     session named by the TUI argv (UsageTracker.computeCodexResumed).
      *   - Claude emits the slug only at `SessionStart` and sends an EMPTY model
      *     on a `resume` SessionStart, and HookWatcher makes it sticky so the chip
      *     survives that. Sticky means frozen, so the transcript (which stamps
@@ -1306,6 +1308,21 @@ export class TabMonitor implements OnDestroy {
                 // mark awaitingFirstEvent so UI can hint that to the user.
                 status = TabStatus.Idle
                 awaitingFirstEvent = true
+                // A resumed codex sends its first hook only with its first
+                // turn, so until then the row would have no model or tokens.
+                // Its TUI argv names the session (`codex resume <id>`), and the
+                // session's rollout records both — show those meanwhile. Hook
+                // data takes over (branch above) as soon as a snapshot exists.
+                if (aiTool === 'codex') {
+                    const resumedId = codexArgvSessionId(aiCommandLine)
+                    if (resumedId) {
+                        const fb = await this.usage.computeCodexResumed(t.inner, resumedId)
+                        if (fb) {
+                            model = fb.model
+                            tokensIn = fb.inTok; tokensOut = fb.outTok; tokensCacheRead = fb.cacheReadTok
+                        }
+                    }
+                }
             }
         }
 

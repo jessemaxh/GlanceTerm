@@ -166,6 +166,10 @@ export class AutoResumeHarness {
     foreground: ForegroundCheck = { ok: true, reason: 'test: shell in foreground' }
     /** What the codex version probe returns (raw `codex --version` output). */
     codexVersionOutput: string | null = null
+    /** What the codex writer-lock probe answers (never the real ~/.codex). */
+    codexWriterLock: 'held' | 'free' | 'unknown' = 'free'
+    /** Session ids the writer-lock probe was asked about. */
+    readonly lockProbed: string[] = []
     readonly foregroundByTab = new Map<FakeTab, ForegroundCheck>()
     /** Tabs the probe was asked about, in call order. */
     readonly probed: FakeTab[] = []
@@ -207,6 +211,10 @@ export class AutoResumeHarness {
         // Never run the real `codex --version` through the developer's shell.
         // Unknown version → the flag is not added (today's commands).
         this.service.codexVersionProbe = async () => ({ output: this.codexVersionOutput, failed: false })
+        this.service.codexWriterLockProbe = async id => {
+            this.lockProbed.push(id)
+            return { state: this.codexWriterLock, detail: 'test' }
+        }
         this.service.shellForegroundProbe = async inner => {
             const tab = inner as unknown as FakeTab
             this.probed.push(tab)
