@@ -277,6 +277,76 @@ export function resolveModel (
     return null
 }
 
+/**
+ * Whether a codex tab's hook snapshot may describe the codex running in it
+ * now. Two ways it can be someone else's:
+ *   - it names a different session than the TUI argv (`codex resume <id>`)
+ *     while the TUI is attached to codex's shared server — that tab only ever
+ *     receives lines of the argv session (routing by session id), so another
+ *     session's snapshot is left over from an earlier codex in the tab;
+ *   - it was written before the current codex process appeared in the tab
+ *     (`since`, from {@link CodexProcessGen}) and its session is not the argv
+ *     one: an earlier codex's, e.g. after the user quit and ran `codex` again.
+ * A NEW session written by the tab's in-process TUI after `/new` or
+ * `/resume` is kept (`inProcess`: the argv has `--no-daemon`, or HookWatcher
+ * bound that session's in-process lines to this tab's current codex pid).
+ * Unusable → treated as no snapshot: "awaiting first event", with model and
+ * tokens from the argv session's rollout when there is one.
+ */
+export function codexSnapshotUsable (
+    snap: { sessionId: string | null, eventAt: number },
+    argvSessionId: string | null,
+    /** The snapshot's session is hosted by the tab's own codex process. */
+    inProcess: boolean,
+    since: number,
+): boolean {
+    const stale = snap.eventAt < since
+    const mismatch = !!argvSessionId && !!snap.sessionId && snap.sessionId !== argvSessionId
+    if (mismatch && (!inProcess || stale)) {
+        return false
+    }
+    if (!argvSessionId && stale) {
+        return false
+    }
+    return true
+}
+
+/**
+ * Per tab: since when the codex process now running in it has been there.
+ * The first codex seen in a tab after app start counts from 0 (its snapshot is
+ * trusted, as before). When that codex goes away — a different pid, or no
+ * codex at all — the next one counts from the moment the previous one was last
+ * seen alive (or seen gone), floored to the second because hook event times
+ * have second resolution. Any hook line written after that is not the old
+ * process's.
+ */
+export class CodexProcessGen {
+    /** pid: the codex there now (null: none); codexPid: the last one seen. */
+    private readonly gen = new WeakMap<object, { pid: number | null, codexPid: number, lastSeenAt: number, since: number }>()
+
+    observe (key: object, codexPid: number | null, now: number): number {
+        const g = this.gen.get(key)
+        if (!g) {
+            if (codexPid === null) {
+                return 0
+            }
+            this.gen.set(key, { pid: codexPid, codexPid, lastSeenAt: now, since: 0 })
+            return 0
+        }
+        if (codexPid !== g.pid) {
+            // The same pid back after a tick without it is a detection blip,
+            // not a new process: keep its generation.
+            if (codexPid !== null && codexPid !== g.codexPid) {
+                g.since = Math.floor(g.lastSeenAt / 1000) * 1000
+                g.codexPid = codexPid
+            }
+            g.pid = codexPid
+        }
+        g.lastSeenAt = now
+        return g.since
+    }
+}
+
 export function resolveRawStatus (
     snapStatus: TabStatus,
     subagentCount: number,
@@ -736,6 +806,8 @@ export class TabMonitor implements OnDestroy {
      * makeState.
      */
     private agentGen = new WeakMap<BaseTabComponent, { pid: number; seenAt: number }>()
+    /** See CodexProcessGen / codexSnapshotUsable. */
+    private codexGen = new CodexProcessGen()
     /**
      * Per-tab map of `child pid → first-seen wall-clock ms` for the immediate
      * descendants of the tab's `aiPid`. Entries age in by being observed on
@@ -1188,6 +1260,7 @@ export class TabMonitor implements OnDestroy {
         // the hook snapshot in the adapter-supported branch below.
         let sessionId: string | null = null
 
+        const codexSince = this.codexGen.observe(t.inner, aiTool === 'codex' ? aiPid : null, Date.now())
         if (!aiTool) {
             status = TabStatus.NoAi
             // Agent process died (or never existed): clear any side-channel
@@ -1227,7 +1300,17 @@ export class TabMonitor implements OnDestroy {
             if (tabId) {
                 this.hooks.setTabOwnerPid(tabId, aiTool === 'claude' ? aiPid : null)
             }
-            const snap = tabId ? this.hooks.getStatus(tabId) : null
+            const codexArgvId = aiTool === 'codex' ? codexArgvSessionId(aiCommandLine) : null
+            const rawSnap = tabId ? this.hooks.getStatus(tabId) : null
+            const snap = rawSnap && aiTool === 'codex'
+                && !codexSnapshotUsable(
+                    rawSnap,
+                    codexArgvId,
+                    codexArgvHasNoDaemon(aiCommandLine) || this.hooks.isCodexSessionInProcess(tabId!, rawSnap.sessionId),
+                    codexSince,
+                )
+                ? null
+                : rawSnap
             if (snap) {
                 model = snap.model
                 // Session id for auto-resume. Prefer the explicit hook field;
@@ -1312,15 +1395,13 @@ export class TabMonitor implements OnDestroy {
                 // turn, so until then the row would have no model or tokens.
                 // Its TUI argv names the session (`codex resume <id>`), and the
                 // session's rollout records both — show those meanwhile. Hook
-                // data takes over (branch above) as soon as a snapshot exists.
-                if (aiTool === 'codex') {
-                    const resumedId = codexArgvSessionId(aiCommandLine)
-                    if (resumedId) {
-                        const fb = await this.usage.computeCodexResumed(t.inner, resumedId)
-                        if (fb) {
-                            model = fb.model
-                            tokensIn = fb.inTok; tokensOut = fb.outTok; tokensCacheRead = fb.cacheReadTok
-                        }
+                // data takes over (branch above) as soon as a usable snapshot
+                // exists (see codexSnapshotUsable for one that is not).
+                if (codexArgvId) {
+                    const fb = await this.usage.computeCodexResumed(codexArgvId)
+                    if (fb) {
+                        model = fb.model
+                        tokensIn = fb.inTok; tokensOut = fb.outTok; tokensCacheRead = fb.cacheReadTok
                     }
                 }
             }

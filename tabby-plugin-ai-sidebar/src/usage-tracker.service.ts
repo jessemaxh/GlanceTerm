@@ -116,11 +116,13 @@ interface CodexUsageState {
     lastReadAt: number
 }
 
-/** A resumed codex tab with no hook snapshot yet: figures read from the
- *  rollout its TUI argv names (see computeCodexResumed). */
+/** Rollout figures for one codex session, shared by every tab resumed on it
+ *  (see computeCodexResumed). */
 interface CodexResumedState {
-    sessionId: string
+    /** Rollout path; re-looked-up every CODEX_ROLLOUT_PATH_TTL_MS so a newer
+     *  segment (revert) is picked up. */
     path: string | null
+    pathAt: number
     size: number
     mtimeMs: number
     summary: CodexRolloutSummary | null
@@ -171,9 +173,10 @@ export interface UsageSource {
  *  per turn (seconds-to-minutes apart); 6 s keeps the sidebar fresh without
  *  re-statting (and, for Gemini, re-parsing) the transcript every poll. */
 const USAGE_READ_INTERVAL_MS = 6_000
-/** How long "no rollout found for this session id" is remembered before the
- *  (three-directory) lookup is tried again. */
-const CODEX_ROLLOUT_MISS_TTL_MS = 30_000
+/** How long a rollout lookup (hit or miss) for a codex session id is trusted
+ *  before the (≤5-directory) lookup runs again. */
+const CODEX_ROLLOUT_PATH_TTL_MS = 30_000
+const CODEX_RESUMED_SESSIONS_MAX = 64
 
 
 @Injectable({ providedIn: 'root' })
@@ -182,10 +185,9 @@ export class UsageTrackerService {
     private codex = new WeakMap<object, CodexUsageState>()
     private gemini = new WeakMap<object, GeminiUsageState>()
     private opencode = new WeakMap<object, LogUsageState>()
-    private codexResumed = new WeakMap<object, CodexResumedState>()
-    /** Rollout path per codex session id (null = not found, retried after
-     *  CODEX_ROLLOUT_MISS_TTL_MS). Bounded. */
-    private codexRolloutPaths = new Map<string, { path: string | null, at: number }>()
+    /** Per codex SESSION id (not per tab): N tabs resumed on one session
+     *  share one lookup and one scan. Bounded, oldest first. */
+    private codexResumed = new Map<string, CodexResumedState>()
 
     /**
      * Cumulative {inTok, outTok} for this tab, or null if unavailable
@@ -220,7 +222,6 @@ export class UsageTrackerService {
         this.codex.delete(key)
         this.gemini.delete(key)
         this.opencode.delete(key)
-        this.codexResumed.delete(key)
     }
 
     /**
@@ -236,14 +237,17 @@ export class UsageTrackerService {
      * (compute) instead and this is no longer called.
      */
     async computeCodexResumed (
-        key: object,
         sessionId: string,
+        budget?: ReadBudget,
     ): Promise<{ inTok: number | null; cacheReadTok: number | null; outTok: number | null; model: string | null } | null> {
-        let st = this.codexResumed.get(key)
         const now = Date.now()
-        if (!st || st.sessionId !== sessionId) {
-            st = { sessionId, path: null, size: -1, mtimeMs: -1, summary: null, lastReadAt: 0 }
-            this.codexResumed.set(key, st)
+        let st = this.codexResumed.get(sessionId)
+        if (!st) {
+            st = { path: null, pathAt: 0, size: -1, mtimeMs: -1, summary: null, lastReadAt: 0 }
+            this.codexResumed.set(sessionId, st)
+            while (this.codexResumed.size > CODEX_RESUMED_SESSIONS_MAX) {
+                this.codexResumed.delete(this.codexResumed.keys().next().value!)
+            }
         }
         const result = (s: CodexResumedState) => {
             const sum = s.summary
@@ -262,41 +266,36 @@ export class UsageTrackerService {
         }
         st.lastReadAt = now
 
-        if (!st.path) {
-            st.path = await this.lookupCodexRollout(sessionId, now)
-            if (!st.path) {
-                return result(st)
+        if (!st.pathAt || now - st.pathAt >= CODEX_ROLLOUT_PATH_TTL_MS) {
+            st.pathAt = now
+            const found = await findCodexRolloutPath(sessionId, codexHomeDir(), now)
+            if (found !== st.path) {
+                st.path = found
+                st.size = -1
+                st.mtimeMs = -1
+                st.summary = null
             }
+        }
+        if (!st.path) {
+            return result(st)
         }
         let stat
         try {
             stat = await fs.stat(st.path)
         } catch {
-            // Moved (compressed, archived) or deleted: forget the cached path.
-            this.codexRolloutPaths.delete(sessionId)
+            // Moved (compressed, archived) or deleted: look it up again next time.
             st.path = null
+            st.pathAt = 0
+            st.summary = null
             return result(st)
         }
         if (stat.size === st.size && stat.mtimeMs === st.mtimeMs) {
             return result(st)
         }
-        st.summary = await readCodexRolloutSummary(st.path, stat.size)
+        st.summary = await readCodexRolloutSummary(st.path, stat.size, budget)
         st.size = stat.size
         st.mtimeMs = stat.mtimeMs
         return result(st)
-    }
-
-    private async lookupCodexRollout (sessionId: string, now: number): Promise<string | null> {
-        const hit = this.codexRolloutPaths.get(sessionId)
-        if (hit && (hit.path || now - hit.at < CODEX_ROLLOUT_MISS_TTL_MS)) {
-            return hit.path
-        }
-        const found = await findCodexRolloutPath(sessionId, codexHomeDir())
-        this.codexRolloutPaths.set(sessionId, { path: found, at: now })
-        while (this.codexRolloutPaths.size > 256) {
-            this.codexRolloutPaths.delete(this.codexRolloutPaths.keys().next().value!)
-        }
-        return found
     }
 
     private async computeClaude (
@@ -702,9 +701,9 @@ export function latestCodexTokenUsage (text: string): { inTok: number; cacheRead
     return latest
 }
 
-/** Most bytes one rollout tail read may consume. A single long turn can push
- *  the newest `turn_context` several MB from the end (6 MB observed in a real
- *  126 MB rollout); a quarter of the per-poll budget leaves room for that. */
+/** Most bytes one rollout tail read may consume, on top of whatever budget
+ *  the caller passes. A single long turn can push the newest `turn_context`
+ *  several MB from the end (6 MB observed in a real 126 MB rollout). */
 export const ROLLOUT_TAIL_BUDGET_BYTES = 32 * 1024 * 1024
 
 export interface CodexRolloutSummary {
@@ -723,23 +722,33 @@ export interface CodexRolloutSummary {
 export async function readCodexRolloutSummary (
     filePath: string,
     size: number,
-    budget: ReadBudget = makeReadBudget(ROLLOUT_TAIL_BUDGET_BYTES),
+    /** The caller's allowance; drawn from, never exceeded, and capped at
+     *  ROLLOUT_TAIL_BUDGET_BYTES for this one read. */
+    budget?: ReadBudget,
     chunkBytes?: number,
 ): Promise<CodexRolloutSummary> {
     const out: CodexRolloutSummary = { model: null, usage: null }
-    await scanFileLinesBackward(filePath, size, line => {
-        if (out.model === null && line.includes('"turn_context"')) {
-            let rec: any
-            try { rec = JSON.parse(line) } catch { rec = null }
-            if (rec?.type === 'turn_context' && typeof rec?.payload?.model === 'string' && rec.payload.model) {
-                out.model = rec.payload.model
+    const local = makeReadBudget(Math.max(0, Math.min(ROLLOUT_TAIL_BUDGET_BYTES, budget ? budget.left : ROLLOUT_TAIL_BUDGET_BYTES)))
+    const granted = local.left
+    try {
+        await scanFileLinesBackward(filePath, size, line => {
+            if (out.model === null && line.includes('"turn_context"')) {
+                let rec: any
+                try { rec = JSON.parse(line) } catch { rec = null }
+                if (rec?.type === 'turn_context' && typeof rec?.payload?.model === 'string' && rec.payload.model) {
+                    out.model = rec.payload.model
+                }
             }
+            if (out.usage === null && line.includes('"token_count"')) {
+                out.usage = latestCodexTokenUsage(line)
+            }
+            return out.model !== null && out.usage !== null
+        }, local, chunkBytes)
+    } finally {
+        if (budget) {
+            budget.left -= granted - local.left
         }
-        if (out.usage === null && line.includes('"token_count"')) {
-            out.usage = latestCodexTokenUsage(line)
-        }
-        return out.model !== null && out.usage !== null
-    }, budget, chunkBytes)
+    }
     return out
 }
 

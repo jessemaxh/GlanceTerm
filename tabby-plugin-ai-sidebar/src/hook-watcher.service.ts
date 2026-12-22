@@ -2764,6 +2764,13 @@ export class HookWatcherService implements OnDestroy {
         this.syncCodexBoundFiles()
     }
 
+    /** Whether `sessionId`'s hook lines came from the in-process codex
+     *  (`codex_host` inproc) now running in `tabId` — bound by tab and pid,
+     *  dropped when that tab's codex pid changes or codex leaves it. */
+    isCodexSessionInProcess (tabId: string, sessionId: string | null): boolean {
+        return !!sessionId && this.inprocCodexSession.get(sessionId)?.tabId === tabId
+    }
+
     private bindInprocCodexSession (sessionId: string, tabId: string): void {
         const pid = this.codexTabs?.get(tabId)?.pid ?? null
         const cur = this.inprocCodexSession.get(sessionId)

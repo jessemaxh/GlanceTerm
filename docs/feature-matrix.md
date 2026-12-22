@@ -139,10 +139,15 @@ tab never showed a status. Handling:
   `codex` lives in the shared server, which outlives the TUI and the app
   restart. So before adding the flag to `codex resume <id>` the replay asks
   `lsof` whether any process has that lock file open (read-only — never takes
-  the lock): open → the flag is left off and the TUI attaches to the server
-  that hosts it (routed by rule 1 below, auto-approve via the bound file);
-  no file / not open → flag added; anything unclear (Windows, lsof missing,
-  error, timeout) → left off.
+  the lock). Open → the flag is left off; the holder's argv is logged as
+  `daemon` (the managed shared server: the TUI attaches to it, routed by rule 1
+  below, auto-approve via the bound file), `app-server` (e.g. the ChatGPT app),
+  `tui` (another terminal) or `exec` — for the non-server kinds codex's
+  read-only view tells the user where it is open. No lock file / not open →
+  flag added, but only if this `CODEX_HOME` also has the session's rollout
+  (GlanceTerm reads its own env; the tab's shell may set another home).
+  Anything unclear (lsof missing, a warning or error, a timeout, an existing
+  lock file on Windows) → left off.
 - **The handler records where a codex hook ran** in `codex_host`: `daemon` when
   the nearest codex ancestor's first non-option argv word is `app-server`,
   `inproc` for any other codex (TUI with `--no-daemon`, `codex exec`, older
@@ -167,7 +172,12 @@ tab never showed a status. Handling:
   otherwise leaves the prompt to codex. Without it, any codex on the machine
   attached to a server a GlanceTerm tab started (Terminal.app, an IDE) was
   silently auto-approved.
-- **Known limits.** A plain `codex` (no `resume <id>`) attached to the shared
+- **Known limits.** A TUI attached to the shared server that switches session
+  inside (`/new`, `/resume`) is not followed: the hook payload has no client
+  field and the hook runs with the server's environment (checked in codex-rs
+  `hooks/src/schema.rs` at rust-v0.179.0), so the new session's lines stay
+  unrouted. Auto-resume now attaches more tabs this way (when the session's
+  lock is held). A plain `codex` (no `resume <id>`) attached to the shared
   server gets no status in any tab, including the tab that started the server —
   the tab id cannot tell it apart from another tab's codex. `codex fork <id>`
   binds nothing: a fork runs a new session, so `<id>` names the original

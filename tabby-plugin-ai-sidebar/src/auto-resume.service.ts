@@ -10,7 +10,7 @@ import { AppService, ConfigService, BaseTabComponent } from 'tabby-core'
 import { TabMonitor, TabState, AiTool, withTimeout } from './tab-monitor'
 import { debugLog } from './debug-log.service'
 import { canAddNoDaemon, codexArgvSessionId, codexSupportsNoDaemon, parseCodexVersion, withCodexNoDaemon } from './codex-routing'
-import { CodexWriterLockState, LSOF_TIMEOUT_MS, probeCodexWriterLock } from './codex-files'
+import { CodexWriterLockProbe, LSOF_TIMEOUT_MS, probeCodexWriterLock } from './codex-files'
 
 /**
  * Auto-resume diagnostic trace. Routed through the unified, always-on,
@@ -240,7 +240,7 @@ export class AutoResumeService implements OnDestroy {
 
     /** Whether some process holds codex's writer lock for a session right
      *  now (see probeCodexWriterLock). Replaced in tests. */
-    codexWriterLockProbe: (sessionId: string) => Promise<{ state: CodexWriterLockState, detail: string }> = id => probeCodexWriterLock(id)
+    codexWriterLockProbe: (sessionId: string) => Promise<CodexWriterLockProbe> = id => probeCodexWriterLock(id)
 
     /** Per cwd for this app run: whether the installed codex accepts
      *  `--no-daemon`. A probe that completed is cached (an unparseable answer,
@@ -301,6 +301,19 @@ export class AutoResumeService implements OnDestroy {
      * a thread it already hosts in place. Its hooks then reach this tab through
      * the shared-log routing by the session id in the TUI argv, and the
      * codex-bound grant file keeps auto-approve working for it.
+     *
+     * A holder that is NOT the shared server (the ChatGPT app's app-server, a
+     * TUI in another terminal, `codex exec`) cannot be attached to: the resume
+     * opens read-only either way. We still type it — codex's read-only view
+     * tells the user where the session is open and lets them retry — and log
+     * which kind of process holds it.
+     *
+     * Known gap (from #171, now reached by more tabs): a TUI attached to the
+     * shared server that switches session (`/new`, `/resume`) is not
+     * followed. Codex's hook payload has no client field (codex-rs
+     * hooks/src/schema.rs at rust-v0.179.0: session, turn, cwd, model, tool …)
+     * and the hook process gets the SERVER's environment, so nothing ties the
+     * new session's lines to this tab; they stay unrouted rather than guessed.
      */
     private async finalizeReplayCommand (command: string, cwd: string | null): Promise<string> {
         if (!canAddNoDaemon(command)) {
@@ -311,14 +324,23 @@ export class AutoResumeService implements OnDestroy {
         }
         const sessionId = codexArgvSessionId(command)
         if (sessionId) {
-            const unknown = { state: 'unknown' as const, detail: 'probe failed' }
+            const unknown: CodexWriterLockProbe = { state: 'unknown', detail: 'probe failed' }
             const lock = await withTimeout(
                 this.codexWriterLockProbe(sessionId).catch(() => unknown),
-                LSOF_TIMEOUT_MS + 2000,
-                { state: 'unknown' as const, detail: 'probe timed out' },
+                // lsof, then ps for the holders' argv, then a rollout lookup.
+                LSOF_TIMEOUT_MS + 5000,
+                { state: 'unknown', detail: 'probe timed out' },
             )
+            if (lock.state === 'held') {
+                const kinds = new Set((lock.holders ?? []).map(h => h.kind))
+                const note = kinds.size === 1 && kinds.has('daemon')
+                    ? 'the shared server hosts it: the resume attaches to it'
+                    : 'not (only) the shared server: the resume will likely open read-only until the user closes it there and presses R'
+                diag(`codex session ${sessionId} writer lock ${lock.detail} → no --no-daemon; ${note}`)
+                return command
+            }
             if (lock.state !== 'free') {
-                diag(`codex session ${sessionId} writer lock ${lock.state} (${lock.detail}) → no --no-daemon: attach to the server that hosts it`)
+                diag(`codex session ${sessionId} writer lock unknown (${lock.detail}) → no --no-daemon`)
                 return command
             }
             diag(`codex session ${sessionId} writer lock free (${lock.detail}) → --no-daemon`)

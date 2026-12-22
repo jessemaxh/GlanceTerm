@@ -698,6 +698,9 @@ describe('HookWatcher — shared codex log routed by session id', () => {
             await w.ingest(own)
             expect(watcher.getStatus(TAB_A)?.sessionId).toBe(SESSION)
             expect(w.inprocCodexSession.get(SESSION)).toEqual({ tabId: TAB_A, pid: 4242 })
+            expect(watcher.isCodexSessionInProcess(TAB_A, SESSION)).toBe(true)
+            expect(watcher.isCodexSessionInProcess(TAB_B, SESSION)).toBe(false)
+            expect(watcher.isCodexSessionInProcess(TAB_A, OTHER_SESSION)).toBe(false)
             await fs.writeFile(shared, fixtureLines({}, [1, 2]))
             await settle(w, shared)
             expect(watcher.getStatus(TAB_A)?.status).toBe(TabStatus.Working)
@@ -715,6 +718,7 @@ describe('HookWatcher — shared codex log routed by session id', () => {
             await w.ingest(own)
             tick(watcher, [TAB_A], { [TAB_A]: ['codex', 5555] })   // a new codex in the tab
             expect(w.inprocCodexSession.has(SESSION)).toBe(false)
+            expect(watcher.isCodexSessionInProcess(TAB_A, SESSION)).toBe(false)
             await fs.writeFile(shared, fixtureLine(2))
             await settle(w, shared)
             expect(watcher.getStatus(TAB_A)?.status).toBe(TabStatus.Idle)   // still the SessionStart

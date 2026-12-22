@@ -102,6 +102,13 @@ function firstPositional (args: string[], from = 0): number {
     return -1
 }
 
+/** The subcommand word of codex argv words (after the executable), or null
+ *  for a bare `codex` / unparsable line. Skips root options and their values. */
+export function codexSubcommand (args: string[]): string | null {
+    const i = firstPositional(args)
+    return i < 0 ? null : args[i]
+}
+
 /**
  * The session id a codex TUI was started on, from its argv: `codex resume <id>`
  * (options may sit before or after the subcommand). Null for a fresh `codex`,
