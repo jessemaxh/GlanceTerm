@@ -3,7 +3,8 @@ import * as fs from 'fs/promises'
 import * as os from 'os'
 import * as path from 'path'
 
-import { makeReadBudget, MAX_WHOLE_FILE_BYTES, scanFileLines, type ReadBudget } from './chunked-reader'
+import { makeReadBudget, MAX_WHOLE_FILE_BYTES, scanFileLines, scanFileLinesBackward, type ReadBudget } from './chunked-reader'
+import { codexHomeDir, findCodexRolloutPath } from './codex-files'
 import type { AiTool } from './tab-monitor'
 
 /**
@@ -115,6 +116,19 @@ interface CodexUsageState {
     lastReadAt: number
 }
 
+/** Rollout figures for one codex session, shared by every tab resumed on it
+ *  (see computeCodexResumed). */
+interface CodexResumedState {
+    /** Rollout path; re-looked-up every CODEX_ROLLOUT_PATH_TTL_MS so a newer
+     *  segment (revert) is picked up. */
+    path: string | null
+    pathAt: number
+    size: number
+    mtimeMs: number
+    summary: CodexRolloutSummary | null
+    lastReadAt: number
+}
+
 interface JsonUsageState {
     path: string
     inTok: number
@@ -159,6 +173,10 @@ export interface UsageSource {
  *  per turn (seconds-to-minutes apart); 6 s keeps the sidebar fresh without
  *  re-statting (and, for Gemini, re-parsing) the transcript every poll. */
 const USAGE_READ_INTERVAL_MS = 6_000
+/** How long a rollout lookup (hit or miss) for a codex session id is trusted
+ *  before the (≤5-directory) lookup runs again. */
+const CODEX_ROLLOUT_PATH_TTL_MS = 30_000
+const CODEX_RESUMED_SESSIONS_MAX = 64
 
 
 @Injectable({ providedIn: 'root' })
@@ -167,6 +185,9 @@ export class UsageTrackerService {
     private codex = new WeakMap<object, CodexUsageState>()
     private gemini = new WeakMap<object, GeminiUsageState>()
     private opencode = new WeakMap<object, LogUsageState>()
+    /** Per codex SESSION id (not per tab): N tabs resumed on one session
+     *  share one lookup and one scan. Bounded, oldest first. */
+    private codexResumed = new Map<string, CodexResumedState>()
 
     /**
      * Cumulative {inTok, outTok} for this tab, or null if unavailable
@@ -201,6 +222,80 @@ export class UsageTrackerService {
         this.codex.delete(key)
         this.gemini.delete(key)
         this.opencode.delete(key)
+    }
+
+    /**
+     * Model and token totals for a codex tab that has NO hook snapshot yet but
+     * whose TUI argv names the session (`codex resume <id>`). Codex sends its
+     * first hook only with the first turn, so without this a resumed tab shows
+     * neither until the user types something. Read from the session's rollout:
+     * the newest `turn_context` model and the newest `token_count` total, tail
+     * first (see readCodexRolloutSummary). The path is looked up once per
+     * session id (findCodexRolloutPath lists at most three day dirs), and the
+     * file is re-read only when its size or mtime changes, at most every
+     * USAGE_READ_INTERVAL_MS. Once hooks arrive, TabMonitor uses the snapshot
+     * (compute) instead and this is no longer called.
+     */
+    async computeCodexResumed (
+        sessionId: string,
+        budget?: ReadBudget,
+    ): Promise<{ inTok: number | null; cacheReadTok: number | null; outTok: number | null; model: string | null } | null> {
+        const now = Date.now()
+        let st = this.codexResumed.get(sessionId)
+        if (!st) {
+            st = { path: null, pathAt: 0, size: -1, mtimeMs: -1, summary: null, lastReadAt: 0 }
+            this.codexResumed.set(sessionId, st)
+            while (this.codexResumed.size > CODEX_RESUMED_SESSIONS_MAX) {
+                this.codexResumed.delete(this.codexResumed.keys().next().value!)
+            }
+        }
+        const result = (s: CodexResumedState) => {
+            const sum = s.summary
+            if (!sum || (!sum.model && !sum.usage)) {
+                return null
+            }
+            return {
+                inTok: sum.usage?.inTok ?? null,
+                cacheReadTok: sum.usage?.cacheReadTok ?? null,
+                outTok: sum.usage?.outTok ?? null,
+                model: sum.model,
+            }
+        }
+        if (now - st.lastReadAt < USAGE_READ_INTERVAL_MS) {
+            return result(st)
+        }
+        st.lastReadAt = now
+
+        if (!st.pathAt || now - st.pathAt >= CODEX_ROLLOUT_PATH_TTL_MS) {
+            st.pathAt = now
+            const found = await findCodexRolloutPath(sessionId, codexHomeDir(), now)
+            if (found !== st.path) {
+                st.path = found
+                st.size = -1
+                st.mtimeMs = -1
+                st.summary = null
+            }
+        }
+        if (!st.path) {
+            return result(st)
+        }
+        let stat
+        try {
+            stat = await fs.stat(st.path)
+        } catch {
+            // Moved (compressed, archived) or deleted: look it up again next time.
+            st.path = null
+            st.pathAt = 0
+            st.summary = null
+            return result(st)
+        }
+        if (stat.size === st.size && stat.mtimeMs === st.mtimeMs) {
+            return result(st)
+        }
+        st.summary = await readCodexRolloutSummary(st.path, stat.size, budget)
+        st.size = stat.size
+        st.mtimeMs = stat.mtimeMs
+        return result(st)
     }
 
     private async computeClaude (
@@ -358,14 +453,13 @@ export class UsageTrackerService {
         key: object,
         path: string,
     ): Promise<{ inTok: number; cacheReadTok: number; outTok: number } | null> {
-        // NOTE: no transcript model fallback here, unlike Claude/Gemini. Codex
-        // stamps `.model` on every hook event (including its own SessionStart),
-        // so the hook snapshot always carries it whenever a snapshot exists — and
-        // tab-monitor only calls compute() WHEN a snapshot exists. A rollout
-        // fallback would be dead code (it could only fire if a Codex snapshot had
-        // an empty model, which never happens). The only blank-model case — a
-        // resumed Codex tab with zero hook events yet — has no snapshot, so
-        // compute() isn't called and there's no transcript path to read anyway.
+        // NOTE: no transcript model here, unlike Claude/Gemini. Codex stamps
+        // `.model` on every hook event, so whenever a snapshot exists (the only
+        // time compute() runs) snap.model already has it. The one blank case —
+        // a resumed codex tab before its first hook (codex's SessionStart is
+        // lazy: it fires with the first turn) — has no snapshot and so no
+        // transcript path; TabMonitor covers it with computeCodexResumed, which
+        // finds the rollout from the session id in the TUI argv.
         let st = this.codex.get(key)
         const now = Date.now()
 
@@ -580,7 +674,7 @@ export function sumClaudeAssistantUsage (text: string): { inTok: number; cacheRe
  * Return the newest Codex `token_count` running total in a chunk of rollout
  * JSONL, or null if none. Pure; exported for tests. Malformed lines and
  * partial/non-token records are skipped. (No model is read here — see
- * computeCodex for why the rollout model would be dead code.)
+ * computeCodex; readCodexRolloutSummary reads it for a tab with no hooks yet.)
  */
 export function latestCodexTokenUsage (text: string): { inTok: number; cacheReadTok: number; outTok: number } | null {
     let latest: { inTok: number; cacheReadTok: number; outTok: number } | null = null
@@ -605,6 +699,57 @@ export function latestCodexTokenUsage (text: string): { inTok: number; cacheRead
         }
     }
     return latest
+}
+
+/** Most bytes one rollout tail read may consume, on top of whatever budget
+ *  the caller passes. A single long turn can push the newest `turn_context`
+ *  several MB from the end (6 MB observed in a real 126 MB rollout). */
+export const ROLLOUT_TAIL_BUDGET_BYTES = 32 * 1024 * 1024
+
+export interface CodexRolloutSummary {
+    /** `payload.model` of the newest `turn_context` record. */
+    model: string | null
+    /** Newest `token_count` running total (see latestCodexTokenUsage). */
+    usage: { inTok: number, cacheReadTok: number, outTok: number } | null
+}
+
+/**
+ * Newest model and token totals in a codex rollout, read backwards from
+ * `size` and stopping as soon as both are found. Structured fields only:
+ * `{"type":"turn_context","payload":{"model":…}}` and the `event_msg` /
+ * `token_count` records the live usage reader already parses.
+ */
+export async function readCodexRolloutSummary (
+    filePath: string,
+    size: number,
+    /** The caller's allowance; drawn from, never exceeded, and capped at
+     *  ROLLOUT_TAIL_BUDGET_BYTES for this one read. */
+    budget?: ReadBudget,
+    chunkBytes?: number,
+): Promise<CodexRolloutSummary> {
+    const out: CodexRolloutSummary = { model: null, usage: null }
+    const local = makeReadBudget(Math.max(0, Math.min(ROLLOUT_TAIL_BUDGET_BYTES, budget ? budget.left : ROLLOUT_TAIL_BUDGET_BYTES)))
+    const granted = local.left
+    try {
+        await scanFileLinesBackward(filePath, size, line => {
+            if (out.model === null && line.includes('"turn_context"')) {
+                let rec: any
+                try { rec = JSON.parse(line) } catch { rec = null }
+                if (rec?.type === 'turn_context' && typeof rec?.payload?.model === 'string' && rec.payload.model) {
+                    out.model = rec.payload.model
+                }
+            }
+            if (out.usage === null && line.includes('"token_count"')) {
+                out.usage = latestCodexTokenUsage(line)
+            }
+            return out.model !== null && out.usage !== null
+        }, local, chunkBytes)
+    } finally {
+        if (budget) {
+            budget.left -= granted - local.left
+        }
+    }
+    return out
 }
 
 /**

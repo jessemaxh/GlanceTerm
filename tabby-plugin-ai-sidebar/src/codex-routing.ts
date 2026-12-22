@@ -49,7 +49,7 @@ export const CODEX_VALUE_OPTIONS: ReadonlySet<string> = new Set([
     '--remote-auth-token-env',
 ])
 
-const CODEX_SESSION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+export const CODEX_SESSION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 /** Executable names that are codex itself (native binary, npm launcher, Windows shims). */
 function isCodexExecutable (word: string): boolean {
@@ -100,6 +100,13 @@ function firstPositional (args: string[], from = 0): number {
         return i
     }
     return -1
+}
+
+/** The subcommand word of codex argv words (after the executable), or null
+ *  for a bare `codex` / unparsable line. Skips root options and their values. */
+export function codexSubcommand (args: string[]): string | null {
+    const i = firstPositional(args)
+    return i < 0 ? null : args[i]
 }
 
 /**

@@ -149,3 +149,90 @@ export async function scanFileLines (
     }
     return cur
 }
+
+/** Longest line {@link scanFileLinesBackward} will reassemble across chunks.
+ *  A longer one is skipped (its bytes still count against the budget). */
+export const MAX_BACKWARD_LINE_BYTES = 16 * 1024 * 1024
+
+/**
+ * Feed `onLine` the COMPLETE lines that end at or before `end`, NEWEST FIRST,
+ * reading backwards in chunks of at most `chunkBytes`, until `onLine` returns
+ * true, the start of the file is reached, or `budget` runs out. For readers
+ * that want only the latest records of a large append-only log (the newest
+ * `turn_context` of a 100 MB rollout) without reading it from the top.
+ *
+ * Bytes after the last newline before `end` are a record still being written
+ * and are never emitted. A line that straddles a chunk boundary is carried
+ * (as raw bytes, so a multi-byte character split by the boundary decodes
+ * whole) and emitted once its start is found; one longer than `maxLineBytes`
+ * is skipped. Lines are cut on the byte 0x0A, which never occurs inside a
+ * UTF-8 multi-byte sequence, so each decodes on its own. Never throws: an
+ * unreadable file just ends the scan.
+ */
+export async function scanFileLinesBackward (
+    filePath: string,
+    end: number,
+    onLine: (line: string) => boolean,
+    budget: ReadBudget = makeReadBudget(),
+    chunkBytes: number = READ_CHUNK_BYTES,
+    maxLineBytes: number = MAX_BACKWARD_LINE_BYTES,
+): Promise<void> {
+    let pos = end
+    /** Leading bytes of the chunk after `pos`: the tail of a line whose start
+     *  lies before `pos` (no newline in it). */
+    let carry: Buffer = Buffer.alloc(0)
+    /** No newline seen yet: the bytes so far are the unfinished last record. */
+    let atTail = true
+    /** The carried line outgrew maxLineBytes: skip the rest of it. */
+    let dropping = false
+    let fh: fs.FileHandle | undefined = undefined
+    try {
+        fh = await fs.open(filePath, 'r')
+        while (pos > 0 && budget.left > 0) {
+            const len = Math.min(chunkBytes, pos, budget.left)
+            const start = pos - len
+            const buf = Buffer.alloc(len)
+            const { bytesRead } = await fh.read(buf, 0, len, start)
+            if (bytesRead < len) {
+                return   // the file shrank under us — nothing here can be trusted
+            }
+            budget.left -= len
+            pos = start
+            const data = carry.length ? Buffer.concat([buf, carry]) : buf
+            let segEnd = data.length
+            let nl = data.lastIndexOf(0x0A, segEnd - 1)
+            while (nl >= 0) {
+                if (atTail) {
+                    atTail = false
+                } else if (dropping) {
+                    dropping = false
+                } else if (nl + 1 < segEnd && onLine(data.toString('utf8', nl + 1, segEnd))) {
+                    return
+                }
+                segEnd = nl
+                nl = segEnd > 0 ? data.lastIndexOf(0x0A, segEnd - 1) : -1
+            }
+            if (pos === 0) {
+                // The head segment starts the file: a whole line.
+                if (!atTail && !dropping && segEnd > 0) {
+                    onLine(data.toString('utf8', 0, segEnd))
+                }
+                return
+            }
+            if (segEnd > maxLineBytes) {
+                carry = Buffer.alloc(0)
+                if (!atTail) {
+                    dropping = true
+                }
+            } else {
+                carry = Buffer.from(data.subarray(0, segEnd))
+            }
+        }
+    } catch {
+        /* unreadable or a transient error — the caller keeps what it has */
+    } finally {
+        try {
+            await fh?.close()
+        } catch { /* already gone */ }
+    }
+}

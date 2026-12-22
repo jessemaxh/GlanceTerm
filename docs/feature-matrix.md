@@ -31,8 +31,8 @@ Adding a new agent means editing that file **and** adding a column here.
 | **Detection & display** |||||
 | Process-tree detection (regex in `AI_PATTERNS`) | ✅ | 🧪 | 🧪 | 🧪 |
 | Tool tag on row line2 (Claude / Codex / …) | ✅ | 🧪 | 🧪 | 🧪 |
-| Active model shown next to the tag | 🧪 (hook `SessionStart` slug + transcript-`message.model` fallback in UsageTracker: a `resume` SessionStart carries an empty model, so resumed/auto-resumed tabs would otherwise show no chip — the transcript fallback restores it. The hook value wins when present, so a mid-session `/model` on a still-running tab updates only after a resume) | 🧪 (hook `.model` every event incl. SessionStart — source-confirmed; so the chip shows whenever the tab has fired any event. No transcript fallback: it would be dead code since the hook model is always present when a snapshot exists, and a zero-event resumed tab has no snapshot/transcript path to read) | 🧪 (no hook carries the model — `.llm_request.model` on `BeforeModel` is unsubscribed; surfaced instead from the saved-chat `messages[].model` via UsageTracker, last-wins so `/model` is tracked) | 🧪 (plugin `event.properties.info.modelID`) |
-| Session token usage shown (`in: … out: …`, k/m) | 🧪 (transcript `message.usage` summed, incremental; input includes cache read/creation) | 🧪 (rollout `token_count` `total_token_usage` running total, incremental) | 🧪 (`~/.gemini/tmp/<hash>/chats` `message.tokens`, located by session id) | 🧪 (plugin emits `tokens_in` / `tokens_out` from `info.tokens.{input,output}`) |
+| Active model shown next to the tag | 🧪 (hook `SessionStart` slug + transcript-`message.model` fallback in UsageTracker: a `resume` SessionStart carries an empty model, so resumed/auto-resumed tabs would otherwise show no chip — the transcript fallback restores it. The hook value wins when present, so a mid-session `/model` on a still-running tab updates only after a resume) | 🧪 (hook `.model` every event incl. SessionStart — source-confirmed; so the chip shows whenever the tab has fired any event. Codex sends its first hook only with the first turn, so a resumed tab has no snapshot until then: for that window the model (and tokens) come from the rollout of the session named by the TUI argv `codex resume <id>` — newest `turn_context.model` / `token_count`, read backwards from the end; the hook value takes over once a snapshot exists) | 🧪 (no hook carries the model — `.llm_request.model` on `BeforeModel` is unsubscribed; surfaced instead from the saved-chat `messages[].model` via UsageTracker, last-wins so `/model` is tracked) | 🧪 (plugin `event.properties.info.modelID`) |
+| Session token usage shown (`in: … out: …`, k/m) | 🧪 (transcript `message.usage` summed, incremental; input includes cache read/creation) | 🧪 (rollout `token_count` `total_token_usage` running total, incremental; before a resumed tab's first hook, read from the rollout its TUI argv names) | 🧪 (`~/.gemini/tmp/<hash>/chats` `message.tokens`, located by session id) | 🧪 (plugin emits `tokens_in` / `tokens_out` from `info.tokens.{input,output}`) |
 | Detected tab counts toward sidebar pill totals | ✅ | 🧪 | 🧪 | 🧪 |
 | **Hook adapter** |||||
 | HookAdapter implementation exists | ✅ | ✅ (verified 2026-06-10, codex 0.138.0) | 🧪 (`gemini.ts`; routing source-confirmed, events untested) | 🧪 (`opencode.ts` ships a JS plugin, untested) |
@@ -132,6 +132,22 @@ tab never showed a status. Handling:
   probe runs in its own process group, answers when the shell exits, and is
   killed after 8 s; a timed-out / failed probe is not cached (≤3 tries per cwd).
   Unknown version → not added.
+  **Not when the session is hosted elsewhere:** codex keeps a session's writer
+  lock (`<CODEX_HOME>/thread-writer-locks/<id>.lock`, an exclusive `flock` held
+  for as long as a process hosts the session) and a second host opens it
+  read-only ("open in another app — press R"). A session started by a plain
+  `codex` lives in the shared server, which outlives the TUI and the app
+  restart. So before adding the flag to `codex resume <id>` the replay asks
+  `lsof` whether any process has that lock file open (read-only — never takes
+  the lock). Open → the flag is left off; the holder's argv is logged as
+  `daemon` (the managed shared server: the TUI attaches to it, routed by rule 1
+  below, auto-approve via the bound file), `app-server` (e.g. the ChatGPT app),
+  `tui` (another terminal) or `exec` — for the non-server kinds codex's
+  read-only view tells the user where it is open. No lock file / not open →
+  flag added, but only if this `CODEX_HOME` also has the session's rollout
+  (GlanceTerm reads its own env; the tab's shell may set another home).
+  Anything unclear (lsof missing, a warning or error, a timeout, an existing
+  lock file on Windows) → left off.
 - **The handler records where a codex hook ran** in `codex_host`: `daemon` when
   the nearest codex ancestor's first non-option argv word is `app-server`,
   `inproc` for any other codex (TUI with `--no-daemon`, `codex exec`, older
@@ -156,7 +172,12 @@ tab never showed a status. Handling:
   otherwise leaves the prompt to codex. Without it, any codex on the machine
   attached to a server a GlanceTerm tab started (Terminal.app, an IDE) was
   silently auto-approved.
-- **Known limits.** A plain `codex` (no `resume <id>`) attached to the shared
+- **Known limits.** A TUI attached to the shared server that switches session
+  inside (`/new`, `/resume`) is not followed: the hook payload has no client
+  field and the hook runs with the server's environment (checked in codex-rs
+  `hooks/src/schema.rs` at rust-v0.179.0), so the new session's lines stay
+  unrouted. Auto-resume now attaches more tabs this way (when the session's
+  lock is held). A plain `codex` (no `resume <id>`) attached to the shared
   server gets no status in any tab, including the tab that started the server —
   the tab id cannot tell it apart from another tab's codex. `codex fork <id>`
   binds nothing: a fork runs a new session, so `<id>` names the original
