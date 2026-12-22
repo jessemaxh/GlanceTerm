@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.25](https://github.com/jessemaxh/GlanceTerm/compare/v0.3.24...v0.3.25) (2026-12-22)
+
+
+### Bug Fixes
+
+* **perf:** stop terminal title spinners from stalling typing ([#172](https://github.com/jessemaxh/GlanceTerm/issues/172)) ([a85955f](https://github.com/jessemaxh/GlanceTerm/commit/a85955f3ea9ec4a6cd7362d673b19fa4ed4e59b6))
+* **sidebar:** route codex hooks from its shared background server by session id ([#171](https://github.com/jessemaxh/GlanceTerm/issues/171)) ([748c2a3](https://github.com/jessemaxh/GlanceTerm/commit/748c2a32911c2cb9abb1cada8fad3df32ffb37ee))
+
 ## [0.3.24](https://github.com/jessemaxh/GlanceTerm/compare/v0.3.23...v0.3.24) (2026-12-18)
 
 
