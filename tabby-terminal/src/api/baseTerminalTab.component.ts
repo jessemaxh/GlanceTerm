@@ -12,6 +12,7 @@ import { XTermFrontend, XTermWebGLFrontend } from '../frontends/xtermFrontend'
 import { ResizeEvent, BaseTerminalProfile } from './interfaces'
 import { TerminalDecorator } from './decorator'
 import { IMAGE_PASTE_HOOK, ImagePasteHook } from './imagePasteHook'
+import { progressFromOutput } from './progressDetection'
 import { SearchPanelComponent } from '../components/searchPanel.component'
 import { MultifocusService } from '../services/multifocus.service'
 import { getTerminalBackgroundColor } from '../helpers'
@@ -114,6 +115,8 @@ export class BaseTerminalTabComponent<P extends BaseTerminalProfile> extends Bas
     disableDynamicTitle = false
 
     alternateScreenActive = false
+    /** GlanceTerm: the program reports progress itself with OSC 9;4. */
+    private oscProgressActive = false
 
     @ViewChild(SearchPanelComponent, { 'static': false }) searchPanel?: SearchPanelComponent
 
@@ -537,15 +540,11 @@ export class BaseTerminalTabComponent<P extends BaseTerminalProfile> extends Bas
             throw new Error('Frontend not ready')
         }
 
-        if (this.config.store.terminal.detectProgress) {
-            const percentageMatch = /(^|[^\d])(\d+(\.\d+)?)%([^\d]|$)/.exec(data)
-            if (!this.alternateScreenActive && percentageMatch) {
-                const percentage = percentageMatch[3] ? parseFloat(percentageMatch[2]) : parseInt(percentageMatch[2])
-                if (percentage > 0 && percentage <= 100) {
-                    this.setProgress(percentage)
-                }
-            } else {
-                this.setProgress(null)
+        // Progress a program reports itself (OSC 9;4) wins over the guess.
+        if (this.config.store.terminal.detectProgress && !this.oscProgressActive) {
+            const progress = progressFromOutput(data, this.alternateScreenActive)
+            if (progress !== undefined) {
+                this.setProgress(progress)
             }
         }
 
@@ -885,6 +884,12 @@ export class BaseTerminalTabComponent<P extends BaseTerminalProfile> extends Bas
         this.attachSessionHandler(this.session.destroyed$, () => {
             this.onSessionDestroyed()
         })
+
+        // OSC 9;4: stays until the program clears it (no 5 s timeout).
+        this.attachSessionHandler(this.session.oscProcessor.progressReported$, progress => this.zone.run(() => {
+            this.oscProgressActive = progress !== null
+            this.setProgress(progress, { autoClear: false })
+        }))
 
         this.attachSessionHandler(this.session.oscProcessor.copyRequested$, content => {
             this.platform.setClipboard({ text: content })

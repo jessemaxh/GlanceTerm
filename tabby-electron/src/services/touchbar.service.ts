@@ -1,13 +1,17 @@
-import deepEqual from 'deep-equal'
-import { Subject, distinctUntilChanged, map } from 'rxjs'
+import { distinctUntilChanged, map } from 'rxjs'
 import { ipcRenderer } from 'electron'
 import { Injectable, NgZone } from '@angular/core'
 import { AppService, HostAppService, Platform } from 'tabby-core'
+import { TouchBarSender, touchBarLabel, touchBarTabIndex } from '../windowChrome'
 
 /** @hidden */
 @Injectable({ providedIn: 'root' })
 export class TouchbarService {
-    private touchbarState$ = new Subject<any>()
+    // A tab title can change every 100 ms (an agent's spinner); see
+    // TouchBarSender for what is sent when.
+    private sender = new TouchBarSender((state, urgent) => {
+        ipcRenderer.send('window-set-touch-bar', state.segments, state.selectedIndex, urgent)
+    })
 
     private constructor (
         private app: AppService,
@@ -17,8 +21,9 @@ export class TouchbarService {
         if (this.hostApp.platform !== Platform.macOS) {
             return
         }
-        app.tabsChanged$.subscribe(() => this.update())
-        app.activeTabChange$.subscribe(() => this.update())
+        // Tabs opened, closed, moved or selected: show at once.
+        app.tabsChanged$.subscribe(() => this.update(true))
+        app.activeTabChange$.subscribe(() => this.update(true))
 
         app.tabOpened$.subscribe(tab => {
             tab.titleChange$.subscribe(() => this.update())
@@ -29,31 +34,28 @@ export class TouchbarService {
         })
 
         ipcRenderer.on('touchbar-selection', (_event, index) => this.zone.run(() => {
-            this.app.selectTab(this.app.tabs[index])
+            // Labels can lag the tab list; ignore a tap on a segment that
+            // no longer names a tab.
+            const i = touchBarTabIndex(index, this.app.tabs.length)
+            if (i !== null) {
+                this.app.selectTab(this.app.tabs[i])
+            }
         }))
-
-        this.touchbarState$.pipe(distinctUntilChanged(deepEqual)).subscribe(state => {
-            ipcRenderer.send('window-set-touch-bar', ...state)
-        })
     }
 
-    update (): void {
+    update (layoutChanged = false): void {
         if (this.hostApp.platform !== Platform.macOS) {
             return
         }
 
         const tabSegments = this.app.tabs.map(tab => ({
-            label: this.shortenTitle(tab.title),
+            label: touchBarLabel(tab.title),
             hasActivity: this.app.activeTab !== tab && tab.hasActivity,
         }))
 
-        this.touchbarState$.next([tabSegments, this.app.activeTab ? this.app.tabs.indexOf(this.app.activeTab) : undefined])
-    }
-
-    private shortenTitle (title: string): string {
-        if (title.length > 15) {
-            title = title.substring(0, 15) + '...'
-        }
-        return title
+        this.sender.push({
+            segments: tabSegments,
+            selectedIndex: this.app.activeTab ? this.app.tabs.indexOf(this.app.activeTab) : undefined,
+        }, layoutChanged)
     }
 }

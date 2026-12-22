@@ -1,9 +1,7 @@
 import { app, BrowserWindow, ipcMain } from 'electron'
-import * as fs from 'fs'
-import * as os from 'os'
-import * as path from 'path'
 import * as yaml from 'js-yaml'
 
+import { appendDebugLog } from './debugLog'
 import { SpinDetector, SpinEvent, SpinReport, RendererSample, spinConfigFromEnv } from './spinDetector'
 
 /**
@@ -50,14 +48,7 @@ const OWN_KILL_ATTRIBUTION_MS = 30_000
 export const SET_ENABLED_CHANNEL = 'spin-watchdog:set-enabled'
 
 function writeDebugLog (msg: string): void {
-    // Same file and line format as the renderer's DebugLog
-    // (tabby-plugin-ai-sidebar/src/debug-log.service.ts). That one owns
-    // rotation; appends from here are best-effort and never throw.
-    try {
-        const dir = path.join(os.homedir(), '.glanceterm')
-        fs.mkdirSync(dir, { recursive: true })
-        fs.appendFileSync(path.join(dir, 'debug.log'), `${new Date().toISOString()} INFO [${LOG_AREA}] ${msg}\n`)
-    } catch { /* never throw from a diagnostic */ }
+    appendDebugLog(LOG_AREA, msg)
 }
 
 const f1 = (n: number): string => n.toFixed(1)

@@ -298,6 +298,19 @@ exercise the capability against a real agent, then update the cell here with a
 one-line note of what was observed. The app is proven to *launch* everywhere; these
 🧪 cells are about whether each *feature* actually works there.
 
+## Terminal behaviour that applies to every agent
+
+- **Tab and Dock progress bars.** Programs report progress with the
+  standard OSC 9;4 sequence (`ESC ] 9 ; 4 ; <state> ; <percent> BEL`); it
+  stays until the program clears it. Guessing progress from any `NN%` in the
+  output (`terminal.detectProgress`, Settings → Terminal → *Detect progress
+  from output*) is **off by default** in GlanceTerm: agent status lines such as
+  "45% context left" made the bars flicker.
+- **Title spinners.** A spinner at the start of a terminal title (Codex's
+  Braille frames, Claude Code's `·✢✳✶✻✽`) is left out of the window title and
+  Touch Bar labels, and those are rate-limited, so an agent's spinner can't
+  keep the main process busy.
+
 ## Dropped agents (2026-06-10)
 
 `aider` and `goose` were removed from `AI_PATTERNS` and this matrix.

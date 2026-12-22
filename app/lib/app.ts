@@ -1,4 +1,4 @@
-import { app, ipcMain, Menu, Tray, shell, screen, globalShortcut, dialog, MenuItemConstructorOptions, MessageBoxOptions, MessageBoxReturnValue, WebContents, BrowserWindow } from 'electron'
+import { app, ipcMain, Menu, Tray, shell, screen, globalShortcut, dialog, MenuItemConstructorOptions, MessageBoxOptions, MessageBoxReturnValue, WebContents, BrowserWindow, powerMonitor } from 'electron'
 import { autoUpdater } from 'electron-updater'
 import promiseIpc from 'electron-promise-ipc'
 import * as remote from '@electron/remote/main'
@@ -14,6 +14,7 @@ import { pluginManager } from './pluginManager'
 import { PTYManager } from './pty'
 import { RemoteController } from './remote/controller'
 import { SpinWatchdog } from './spinWatchdog'
+import { MainCpuWatchdog } from './mainCpuWatchdog'
 import { DockBadge } from './dockBadge'
 import { updaterState, waitUntilStaged } from './updaterState'
 
@@ -29,6 +30,7 @@ export class Application {
     /** Remote browser access. Inert (no server, no observer) until enabled in settings. */
     readonly remoteAccess: RemoteController
     private spinWatchdog = new SpinWatchdog()
+    private mainCpuWatchdog = new MainCpuWatchdog()
     private dockBadge = new DockBadge()
     private windows: Window[] = []
     private cachedPlasmaVersion?: [number, number] | null
@@ -122,6 +124,9 @@ export class Application {
     }
 
     init (): void {
+        this.mainCpuWatchdog.start()
+        powerMonitor.on('suspend', () => this.mainCpuWatchdog.onSuspend())
+        powerMonitor.on('resume', () => this.mainCpuWatchdog.onResume())
         screen.on('display-metrics-changed', () => this.broadcast('host:display-metrics-changed'))
         screen.on('display-added', () => this.broadcast('host:displays-changed'))
         screen.on('display-removed', () => this.broadcast('host:displays-changed'))

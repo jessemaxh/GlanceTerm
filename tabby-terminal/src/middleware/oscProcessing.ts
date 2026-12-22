@@ -17,11 +17,48 @@ function sanitizeCwd (raw: string): string {
     return raw.replace(/[\x00-\x1f\x7f]/g, '').slice(0, 1024)
 }
 
+/**
+ * OSC 9;4 progress report (ConEmu / Windows Terminal, also used by systemd,
+ * winget, cargo and others): `ESC ] 9 ; 4 ; <state> [; <percent>] BEL`.
+ * Returns the progress as 0–100, null to clear it, or undefined to leave the
+ * current progress as it is.
+ *   0 remove                     → null
+ *   1 normal, 2 error, 4 paused  → the percentage (the tab bar draws only a
+ *                                  fraction, no error/paused colour); without
+ *                                  a percentage the current value stays
+ *   3 indeterminate              → the current value stays (the tab bar has no
+ *                                  indeterminate state)
+ * The value stays until the program clears it; it doesn't time out.
+ */
+export function parseOSC9Progress (oscParams: string[]): number | null | undefined {
+    if (oscParams[0] !== '4') {
+        return undefined
+    }
+    const state = parseInt(oscParams[1] ?? '0') || 0
+    if (state === 0) {
+        return null
+    }
+    if (state === 3) {
+        return undefined
+    }
+    if (state !== 1 && state !== 2 && state !== 4) {
+        return undefined
+    }
+    const value = parseInt(oscParams[2] ?? '')
+    if (!Number.isFinite(value)) {
+        return undefined
+    }
+    const clamped = Math.max(0, Math.min(value, 100))
+    return clamped > 0 ? clamped : null
+}
+
 export class OSCProcessor extends SessionMiddleware {
     get cwdReported$ (): Observable<string> { return this.cwdReported }
     get copyRequested$ (): Observable<string> { return this.copyRequested }
+    get progressReported$ (): Observable<number | null> { return this.progressReported }
 
     private cwdReported = new Subject<string>()
+    private progressReported = new Subject<number | null>()
     private buffer: Buffer | null = null
     private copyRequested = new Subject<string>()
 
@@ -114,6 +151,13 @@ export class OSCProcessor extends SessionMiddleware {
                         }
                     }
                 }
+            } else if (oscCode === 9 && oscParams[0] === '4') {
+                // Progress report. Other OSC 9 payloads (iTerm2-style
+                // notifications, `OSC 9 ; message`) pass through unchanged.
+                const progress = parseOSC9Progress(oscParams)
+                if (progress !== undefined) {
+                    this.progressReported.next(progress)
+                }
             } else {
                 processedData.push(data.subarray(prefixIndex, foundSuffix[1] + foundSuffix[0].length))
             }
@@ -131,6 +175,7 @@ export class OSCProcessor extends SessionMiddleware {
     close (): void {
         this.cwdReported.complete()
         this.copyRequested.complete()
+        this.progressReported.complete()
         super.close()
     }
 }
