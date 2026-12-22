@@ -216,6 +216,9 @@ export interface QuestionBadge {
     state: 'pending' | 'unanswered'
     count: number
     titles: string[]
+    /** A blocking `request_user_input` is among them: codex is held on the
+     *  answer (the row is then needs_permission), not working on. */
+    blocking: boolean
 }
 
 interface CodexQuestionState {
@@ -1461,10 +1464,11 @@ export class HookWatcherService implements OnDestroy {
      */
     noteEsc (tabId: string, reason: string, at = Date.now()): void {
         this.lastEscAt.set(tabId, at)
-        // An interrupted codex turn fires no Stop, and its TUI drops the open
-        // questions just as at a normal turn end — so the same rule applies.
-        const questionsChanged = this.endCodexQuestionTurn(tabId)
-        if (!this.forceIdle(tabId, reason) && questionsChanged) this.emit()
+        // Codex questions are deliberately left alone: ESC in codex's question
+        // pane only collapses it (the question stays open), and ESC on a
+        // blocking question often just closes a confirmation. Nothing in the
+        // log says the turn was interrupted — see trackCodexQuestions.
+        this.forceIdle(tabId, reason)
     }
 
     /**
@@ -1476,13 +1480,13 @@ export class HookWatcherService implements OnDestroy {
         const st = this.codexQuestions.get(tabId)
         if (!st) return null
         const open = mergeQuestionGroups(st.blocking, st.pending)
-        if (open) return { state: 'pending', count: open.count, titles: [...open.titles] }
-        if (st.unanswered) return { state: 'unanswered', count: st.unanswered.count, titles: [...st.unanswered.titles] }
+        if (open) return { state: 'pending', count: open.count, titles: [...open.titles], blocking: !!st.blocking }
+        if (st.unanswered) return { state: 'unanswered', count: st.unanswered.count, titles: [...st.unanswered.titles], blocking: false }
         return null
     }
 
-    /** The turn ended (Stop, or the user's ESC): open async questions become
-     *  `unanswered`, a blocking call is over. Returns true if anything changed. */
+    /** The turn ended (Stop): open async questions become `unanswered`, a
+     *  blocking call is over. Returns true if anything changed. */
     private endCodexQuestionTurn (tabId: string): boolean {
         const st = this.codexQuestions.get(tabId)
         if (!st || (!st.pending && !st.blocking)) return false
@@ -1513,10 +1517,25 @@ export class HookWatcherService implements OnDestroy {
      *     to an async question is sent as a user message, which runs this hook
      *     both mid-turn (steered input) and at the prompt.
      *   Stop                                  → pending → unanswered.
-     *   SessionStart (not compaction) / a new session id → everything cleared.
+     *   SessionStart (not compaction), or UserPromptSubmit of another session
+     *                                         → everything cleared.
      *
-     * Subagent lines (`agent_id`) are ignored: codex does not give subagents
-     * the async tool, and its handler rejects the blocking one for them.
+     * Lines of another session that are neither are ignored: codex's other
+     * threads (sub-sessions) send hooks under their own session id, and with
+     * no agent_id. Subagent lines (`agent_id`) are ignored too: codex does not
+     * give subagents the async tool, and its handler rejects the blocking one
+     * for them.
+     *
+     * ESC changes nothing here (see noteEsc). But a question line written
+     * before an ESC the user has already pressed and delivered only after it
+     * sets nothing — the same late-line rule as the status (cancelledByEsc).
+     *
+     * Not exact: a turn that fails fires no Stop, so its open questions stay
+     * `pending` until the next prompt; a turn interrupted by ESC likewise
+     * (codex has an Interrupt hook, but subscribing it would put a new
+     * untrusted hook — a review prompt — in front of every user). A Stop
+     * hook that blocks the stop makes codex continue the turn, yet the
+     * questions already read `unanswered`.
      */
     private trackCodexQuestions (parsed: HookStatusFile, adapter: HookAdapter): boolean {
         if (adapter.id !== 'codex' || parsed.agent_id) return false
@@ -1524,20 +1543,23 @@ export class HookWatcherService implements OnDestroy {
         let changed = false
         let st = this.codexQuestions.get(tabId)
         const sid = parsed.session_id || ''
+        const ev = parsed.event
+        const tool = parsed.tool_name || ''
         if (st && sid && st.sessionId && sid !== st.sessionId) {
+            if (ev !== 'SessionStart' && ev !== 'UserPromptSubmit') return false
             this.codexQuestions.delete(tabId)
             st = undefined
             changed = true
         }
-        const ev = parsed.event
-        const tool = parsed.tool_name || ''
+        const escAt = this.lastEscAt.get(tabId)
+        const beforeEsc = escAt !== undefined && (parsed.ts || 0) * 1000 < Math.floor(escAt / 1000) * 1000
         if (ev === 'UserPromptSubmit' || (ev === 'SessionStart' && parsed.source !== 'compact')) {
             return this.codexQuestions.delete(tabId) || changed
         }
         if (ev === 'Stop') {
             return this.endCodexQuestionTurn(tabId) || changed
         }
-        if (ev === 'PreToolUse' && tool === CODEX_SYNC_QUESTION_TOOL) {
+        if (ev === 'PreToolUse' && tool === CODEX_SYNC_QUESTION_TOOL && !beforeEsc) {
             st = st ?? { sessionId: sid, pending: null, blocking: null, unanswered: null }
             st.sessionId = st.sessionId || sid
             st.blocking = questionGroupOf(parsed)
@@ -1548,7 +1570,7 @@ export class HookWatcherService implements OnDestroy {
             st.blocking = null
             changed = true
         }
-        if (ev === 'PostToolUse' && tool === CODEX_ASYNC_QUESTION_TOOL) {
+        if (ev === 'PostToolUse' && tool === CODEX_ASYNC_QUESTION_TOOL && !beforeEsc) {
             st = st ?? { sessionId: sid, pending: null, blocking: null, unanswered: null }
             st.sessionId = st.sessionId || sid
             st.pending = mergeQuestionGroups(st.pending, questionGroupOf(parsed))

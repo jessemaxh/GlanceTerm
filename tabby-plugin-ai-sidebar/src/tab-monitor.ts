@@ -601,6 +601,10 @@ export interface TabState {
     questionCount: number
     /** First few question texts, cut short — hover text for the badge. */
     questionTitles: string[]
+    /** True while codex waits on a BLOCKING question (`request_user_input`):
+     *  the row is needs_permission because of a question, not a permission
+     *  prompt. Lets the label and notifications use question wording. */
+    questionBlocking: boolean
     /**
      * Active model id for this tab's agent, if known (e.g. `claude-opus-4-8`,
      * `gpt-5.5`). Sidebar renders it next to the agent tag. Null when unknown
@@ -1488,6 +1492,7 @@ export class TabMonitor implements OnDestroy {
             questionState: question?.state ?? null,
             questionCount: question?.count ?? 0,
             questionTitles: question?.titles ?? [],
+            questionBlocking: question?.blocking ?? false,
             model,
             tokensIn,
             tokensCacheRead,
@@ -1842,6 +1847,7 @@ export class TabMonitor implements OnDestroy {
             questionState: null,
             questionCount: 0,
             questionTitles: [],
+            questionBlocking: false,
             model: null,
             tokensIn: null,
             tokensCacheRead: null,

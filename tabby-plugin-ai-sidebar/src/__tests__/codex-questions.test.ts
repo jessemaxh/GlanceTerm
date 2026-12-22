@@ -41,7 +41,7 @@ describe('codex async question badge (request_user_input_async)', () => {
         h.process(ev('PostToolUse', { ts: T0 + 62, tool_name: 'Bash' }))
 
         expect(h.getStatus(TAB)?.status).toBe(TabStatus.Working)
-        expect(h.watcher.getQuestionBadge(TAB)).toEqual({ state: 'pending', count: 1, titles: ['Which channel ships first?'] })
+        expect(h.watcher.getQuestionBadge(TAB)).toEqual({ state: 'pending', count: 1, titles: ['Which channel ships first?'], blocking: false })
 
         // The answer arrives as a (steered) user message.
         h.process(ev('UserPromptSubmit', { ts: T0 + 90 }))
@@ -63,7 +63,7 @@ describe('codex async question badge (request_user_input_async)', () => {
         h.process(ev('PreToolUse', { ts: T0 + 200, tool_name: 'Bash' }))
         h.processAll(asyncQuestion(T0 + 3360, ['Q3 may I quit Hark?']))
         expect(h.watcher.getQuestionBadge(TAB)).toEqual({
-            state: 'pending', count: 3, titles: ['Q1 identity?', 'Q2 channel?', 'Q3 may I quit Hark?'],
+            state: 'pending', count: 3, titles: ['Q1 identity?', 'Q2 channel?', 'Q3 may I quit Hark?'], blocking: false,
         })
         expect(h.getStatus(TAB)?.status).toBe(TabStatus.Working)
     })
@@ -74,7 +74,7 @@ describe('codex async question badge (request_user_input_async)', () => {
         h.processAll(asyncQuestion(T0 + 10, ['A?', 'B?']))
         h.process(ev('Stop', { ts: T0 + 500 }))
         expect(h.getStatus(TAB)?.status).toBe(TabStatus.Idle)
-        expect(h.watcher.getQuestionBadge(TAB)).toEqual({ state: 'unanswered', count: 2, titles: ['A?', 'B?'] })
+        expect(h.watcher.getQuestionBadge(TAB)).toEqual({ state: 'unanswered', count: 2, titles: ['A?', 'B?'], blocking: false })
 
         // Another Stop (no prompt between) keeps it.
         h.process(ev('Stop', { ts: T0 + 501 }))
@@ -91,20 +91,37 @@ describe('codex async question badge (request_user_input_async)', () => {
         expect(h.watcher.getQuestionBadge(TAB)).toBeNull()
     })
 
-    it('ESC (interrupted turn, no Stop) turns open questions into the unanswered marker', () => {
+    it('ESC changes nothing (codex ESC only collapses the question pane)', () => {
         const h = new ReplayHarness()
         h.process(ev('UserPromptSubmit'))
         h.processAll(asyncQuestion(T0 + 10, ['A?']))
         h.watcher.noteEsc(TAB, 'test-esc', (T0 + 20) * 1000)
-        expect(h.watcher.getQuestionBadge(TAB)?.state).toBe('unanswered')
+        expect(h.watcher.getQuestionBadge(TAB)).toEqual({ state: 'pending', count: 1, titles: ['A?'], blocking: false })
     })
 
-    it('a new session id or a fresh SessionStart clears both kinds', () => {
+    it('a question line stamped before an ESC but delivered after it sets nothing (late-line rule)', () => {
+        const h = new ReplayHarness()
+        h.process(ev('UserPromptSubmit'))
+        h.watcher.noteEsc(TAB, 'test-esc', (T0 + 20) * 1000 + 400)
+        h.processAll(asyncQuestion(T0 + 19, ['late?']))
+        h.process(ev('PreToolUse', { ts: T0 + 19, tool_name: 'request_user_input' }))
+        expect(h.watcher.getQuestionBadge(TAB)).toBeNull()
+        // The ESC's own second and later still count.
+        h.processAll(asyncQuestion(T0 + 20, ['now?']))
+        expect(h.watcher.getQuestionBadge(TAB)?.titles).toEqual(['now?'])
+    })
+
+    it('another session id only wipes on SessionStart / UserPromptSubmit; its other lines are ignored', () => {
         const h = new ReplayHarness()
         h.process(ev('UserPromptSubmit'))
         h.processAll(asyncQuestion(T0 + 10, ['A?']))
-        h.process(ev('Stop', { ts: T0 + 11 }))
-        h.process(ev('PreToolUse', { ts: T0 + 12, tool_name: 'Bash', session_id: 'sess-2' }))
+        // A codex sub-session (own thread id, no agent_id) works and stops.
+        h.process(ev('PreToolUse', { ts: T0 + 11, tool_name: 'Bash', session_id: 'thread-2' }))
+        h.process(ev('Stop', { ts: T0 + 12, session_id: 'thread-2' }))
+        expect(h.watcher.getQuestionBadge(TAB)?.state).toBe('pending')
+        h.process(ev('Stop', { ts: T0 + 13 }))
+        expect(h.watcher.getQuestionBadge(TAB)?.state).toBe('unanswered')
+        h.process(ev('UserPromptSubmit', { ts: T0 + 14, session_id: 'sess-2' }))
         expect(h.watcher.getQuestionBadge(TAB)).toBeNull()
 
         h.processAll(asyncQuestion(T0 + 13, ['B?']).map(e => ({ ...e, session_id: 'sess-2' })))
@@ -137,7 +154,7 @@ describe('codex async question badge (request_user_input_async)', () => {
         const h = new ReplayHarness()
         h.process(ev('UserPromptSubmit'))
         h.process(ev('PostToolUse', { ts: T0 + 1, tool_name: 'request_user_input_async' }))
-        expect(h.watcher.getQuestionBadge(TAB)).toEqual({ state: 'pending', count: 1, titles: [] })
+        expect(h.watcher.getQuestionBadge(TAB)).toEqual({ state: 'pending', count: 1, titles: [], blocking: false })
     })
 })
 
@@ -147,7 +164,7 @@ describe('codex blocking question (request_user_input)', () => {
         h.process(ev('UserPromptSubmit'))
         h.process(ev('PreToolUse', { ts: T0 + 1, tool_name: 'request_user_input', q_count: 1, q_titles: ['Pick a mode'] }))
         expect(h.getStatus(TAB)?.status).toBe(TabStatus.NeedsPermission)
-        expect(h.watcher.getQuestionBadge(TAB)).toEqual({ state: 'pending', count: 1, titles: ['Pick a mode'] })
+        expect(h.watcher.getQuestionBadge(TAB)).toEqual({ state: 'pending', count: 1, titles: ['Pick a mode'], blocking: true })
 
         h.process(ev('PostToolUse', { ts: T0 + 40, tool_name: 'request_user_input' }))
         expect(h.getStatus(TAB)?.status).toBe(TabStatus.Working)
@@ -166,6 +183,14 @@ describe('codex blocking question (request_user_input)', () => {
         h.process(ev('Stop', { ts: T0 + 4 }))
         expect(h.getStatus(TAB)?.status).toBe(TabStatus.Idle)
         expect(h.watcher.getQuestionBadge(TAB)).toBeNull()
+    })
+
+    it('ESC leaves the blocking question open (ESC there often just closes a confirmation)', () => {
+        const h = new ReplayHarness()
+        h.process(ev('UserPromptSubmit'))
+        h.process(ev('PreToolUse', { ts: T0 + 1, tool_name: 'request_user_input', q_count: 1 }))
+        h.watcher.noteEsc(TAB, 'test-esc', (T0 + 5) * 1000)
+        expect(h.watcher.getQuestionBadge(TAB)?.blocking).toBe(true)
     })
 
     it('UserPromptSubmit clears it', () => {
@@ -223,11 +248,13 @@ afterEach(async () => {
     await fs.rm(tempHome, { recursive: true, force: true })
 })
 
-async function runHandler (runtime: HookRuntimeService, agent: string, payload: string): Promise<string> {
-    const { CLAUDE_PID: _c, GLANCETERM_TAB_ID: _g, NODE_PATH: _n, TABBY_CONFIG_DIRECTORY: _t, ...baseEnv } = process.env
+async function runHandler (runtime: HookRuntimeService, agent: string, payload: string, extraEnv: Record<string, string> = {}): Promise<string> {
+    const { CLAUDE_PID: _c, GLANCETERM_TAB_ID: _g, NODE_PATH: _n, TABBY_CONFIG_DIRECTORY: _t, LC_ALL: _la, LC_CTYPE: _lc, LANG: _l, ...baseEnv } = process.env
     return await new Promise((resolve, reject) => {
         const child = spawn(runtime.shHandlerPath, [agent], {
-            env: { ...baseEnv, HOME: tempHome, GLANCETERM_TAB_ID: TAB },
+            // A UTF-8 locale by default, like the user's shell — the cut-CJK
+            // case only broke there.
+            env: { ...baseEnv, LANG: 'en_US.UTF-8', ...extraEnv, HOME: tempHome, GLANCETERM_TAB_ID: TAB },
             stdio: ['pipe', 'pipe', 'pipe'],
         })
         let stdout = ''
@@ -293,6 +320,36 @@ describe.skipIf(process.platform === 'win32')('POSIX handler — question extrac
         expect(t).toBe('问'.repeat(40))
     })
 
+    for (const locale of ['en_US.UTF-8', 'C']) {
+        it(`a cut inside a CJK character keeps whole characters only (LANG=${locale})`, async () => {
+            const runtime = new HookRuntimeService()
+            await runtime.ensureReady()
+            const input = { questions: [{ title: 'a' + '问'.repeat(60), options: ['x'] }, { title: '第二个问题？' }] }
+            await runHandler(runtime, 'codex', codexPayload('PostToolUse', 'request_user_input_async', input), { LANG: locale })
+            const raw = await fs.readFile(path.join(runtime.stateDir, `${TAB}.log`))
+            // The handler itself writes valid UTF-8 — no partial character.
+            expect(raw.toString('utf8')).not.toMatch(/\uFFFD/)
+            const [l] = await lines(runtime)
+            expect(l.q_count).toBe(2)
+            expect(l.q_titles).toEqual(['a' + '问'.repeat(39), '第二个问题？'])
+        })
+    }
+
+    it('stays fast on a huge payload: walks at most 64 KiB and stops at 99 questions', async () => {
+        const runtime = new HookRuntimeService()
+        await runtime.ensureReady()
+        const questions = Array.from({ length: 4000 }, (_, i) => ({ title: `问题 ${i} ` + 'x'.repeat(200), options: ['a', 'b'] }))
+        const payload = codexPayload('PostToolUse', 'request_user_input_async', { questions })
+        expect(payload.length).toBeGreaterThan(900_000)
+        const start = Date.now()
+        await runHandler(runtime, 'codex', payload)
+        expect(Date.now() - start).toBeLessThan(3000)
+        const [l] = await lines(runtime)
+        expect(l.q_count).toBeGreaterThan(50)   // what fits in 64 KiB
+        expect(l.q_count).toBeLessThanOrEqual(99)
+        expect(l.q_titles).toHaveLength(3)
+    })
+
     it('ignores other tools, other agents and a tool_input that is not an object', async () => {
         const runtime = new HookRuntimeService()
         await runtime.ensureReady()
@@ -326,7 +383,7 @@ describe.skipIf(process.platform === 'win32')('POSIX handler — question extrac
             }
         }
         const first = await read()
-        expect(first).toEqual({ status: TabStatus.Idle, badge: { state: 'unanswered', count: 1, titles: ['Ship now?'] } })
+        expect(first).toEqual({ status: TabStatus.Idle, badge: { state: 'unanswered', count: 1, titles: ['Ship now?'], blocking: false } })
         expect(await read()).toEqual(first)
     })
 })

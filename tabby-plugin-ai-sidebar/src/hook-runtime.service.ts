@@ -187,8 +187,15 @@ TS=$(date +%s)
 # (async tool) or "question" (blocking tool) key. Escapes in a text are
 # flattened (\\" becomes ', the others a space) and quotes/backslashes cannot
 # survive, so the result is safe inside the JSON line. Each text is cut at 120
-# bytes (the watcher drops a character split by the cut), at most 3 are kept,
-# the count is capped at 99. Anything unexpected → count 0, no texts.
+# bytes and then backed off to a whole UTF-8 character; at most 3 are kept, the
+# count is capped at 99 (the walk stops there). Anything unexpected → count 0,
+# no texts.
+# Every byte tool here runs under LC_ALL=C: the texts are UTF-8 (often CJK) and
+# a cut can leave a partial character, on which BSD tr in a UTF-8 locale fails
+# ("Illegal byte sequence") and truncates the result. Only the first 64 KiB of
+# the payload is walked — this runs inside codex's synchronous tool hooks, and
+# a character walk in BSD awk slows down sharply on long input; the questions
+# sit near the start of tool_input.
 Q_COUNT=0
 Q_TITLES='[]'
 if [ "\$AGENT" = "codex" ] && { [ "\$EVENT" = "PreToolUse" ] || [ "\$EVENT" = "PostToolUse" ]; }; then
@@ -196,8 +203,22 @@ if [ "\$AGENT" = "codex" ] && { [ "\$EVENT" = "PreToolUse" ] || [ "\$EVENT" = "P
         request_user_input_async|request_user_input)
             _QKEY=title
             [ "\$TOOL_NAME" = "request_user_input" ] && _QKEY=question
-            _Q=$(printf '%s' "\$PAYLOAD" | tr '\\n\\r\\t' '   ' | LC_ALL=C awk -v want="\$_QKEY" '
+            _Q=$(printf '%s' "\$PAYLOAD" | LC_ALL=C head -c 65536 | LC_ALL=C tr '\\n\\r\\t' '   ' \\
+                | LC_ALL=C awk -v want="\$_QKEY" -v C80="$(printf '\\200')" -v CC0="$(printf '\\300')" -v CE0="$(printf '\\340')" -v CF0="$(printf '\\360')" '
                 BEGIN { BS = sprintf("%c", 92); DQ = sprintf("%c", 34); SQ = sprintf("%c", 39) }
+                # Drop a UTF-8 character the byte cut left incomplete. Bytes
+                # compare unsigned under LC_ALL=C: 0x80-0xBF continue a
+                # character, 0xC0+ lead one of 2 (C0), 3 (E0) or 4 (F0) bytes.
+                function wholechars(t,   n, k, b, need) {
+                    n = length(t); k = 0
+                    while (k < n) { b = substr(t, n - k, 1); if (b >= C80 && b < CC0) k++; else break }
+                    if (k >= n) return ""
+                    b = substr(t, n - k, 1)
+                    if (b < CC0) return substr(t, 1, n - k)
+                    need = (b >= CF0) ? 4 : (b >= CE0) ? 3 : 2
+                    if (k + 1 < need) return substr(t, 1, n - k - 1)
+                    return t
+                }
                 {
                     s = $0; n = length(s)
                     p = index(s, DQ "tool_input" DQ)
@@ -216,7 +237,7 @@ if [ "\$AGENT" = "codex" ] && { [ "\$EVENT" = "PreToolUse" ] || [ "\$EVENT" = "P
                             } else if (c == DQ) {
                                 instr = 0
                                 if (expectval) {
-                                    if (olv && keylv == olv && key == want && title == "") title = tok
+                                    if (olv && keylv == olv && key == want && title == "") title = wholechars(tok)
                                     expectval = 0
                                 } else havetok = 1
                                 continue
@@ -239,6 +260,7 @@ if [ "\$AGENT" = "codex" ] && { [ "\$EVENT" = "PreToolUse" ] || [ "\$EVENT" = "P
                             if (c == "}" && olv && lv == olv) {
                                 if (nt < 3 && title != "") { out = out (nt ? "," : "") DQ title DQ; nt++ }
                                 olv = 0
+                                if (cnt >= 99 && nt >= 3) break
                             }
                             lv--; expectval = 0; havetok = 0
                             if ((qlv && lv < qlv) || lv <= 0) break
@@ -248,7 +270,7 @@ if [ "\$AGENT" = "codex" ] && { [ "\$EVENT" = "PreToolUse" ] || [ "\$EVENT" = "P
                     if (cnt > 99) cnt = 99
                     printf "%d [%s]", cnt, out
                     exit
-                }' 2>/dev/null | tr -d '\\000-\\037')
+                }' 2>/dev/null | LC_ALL=C tr -d '\\000-\\037')
             _QC="\${_Q%% *}"
             _QT="\${_Q#* }"
             case "\$_QC" in

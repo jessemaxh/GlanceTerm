@@ -118,6 +118,7 @@ export function makeTabState (tab: FakeTab, overrides: FakeStateOverrides = {}):
         questionState: null,
         questionCount: 0,
         questionTitles: [],
+        questionBlocking: false,
         model: null,
         tokensIn: null,
         tokensCacheRead: null,

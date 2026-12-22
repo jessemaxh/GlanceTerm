@@ -140,7 +140,7 @@ type FilterId = typeof FilterId[keyof typeof FilterId]
                                       stroke="currentColor" stroke-width="0.6" stroke-linejoin="round"/>
                             </svg>
                             <span class="l1-sp"></span>
-                            <span *ngIf="s.questionState" class="q-badge" [attr.data-q]="s.questionState" [attr.title]="questionTitle(s)">?&nbsp;{{ s.questionCount }}</span>
+                            <span *ngIf="s.questionState" class="q-badge" [attr.data-q]="s.questionState" [attr.title]="questionTitle(s)" [attr.aria-label]="questionAria(s)">?&nbsp;{{ s.questionCount }}</span>
                             <span class="status" [attr.data-status]="effStatus(s)">{{ statusLabel(s) }}</span>
                         </div>
 
@@ -2458,7 +2458,7 @@ export class AiSidebarComponent implements OnInit, OnDestroy {
     statusLabel (s: TabState): string {
         switch (this.effStatus(s)) {
             case TabStatus.Working:          return 'working'
-            case TabStatus.NeedsPermission:  return 'needs you'
+            case TabStatus.NeedsPermission:  return s.questionBlocking ? 'question' : 'needs you'
             case TabStatus.Done:             return 'done'
             case TabStatus.Idle:             return 'ready'
             case TabStatus.NoAi:             return 'shell'
@@ -2475,6 +2475,9 @@ export class AiSidebarComponent implements OnInit, OnDestroy {
             no_ai: 'Plain shell, no AI',
         }
         const eff = this.effStatus(s)
+        if (eff === TabStatus.NeedsPermission && s.questionBlocking) {
+            return `${s.title} — ${this.toolTag(s.aiTool)} is asking you a question — answer in the tab`
+        }
         return `${s.title} — ${a11y[eff] || eff}`
     }
 
@@ -2652,12 +2655,22 @@ export class AiSidebarComponent implements OnInit, OnDestroy {
         return s.aiTool === 'claude' ? 'shell' : 'bg'
     }
 
+    questionAria (s: TabState): string {
+        const n = s.questionCount
+        const noun = n === 1 ? 'question' : 'questions'
+        return s.questionState === 'unanswered'
+            ? `${n} unanswered ${noun}`
+            : s.questionBlocking ? `${n} ${noun} — codex is waiting for your answer` : `${n} open ${noun}`
+    }
+
     questionTitle (s: TabState): string {
         const n = s.questionCount
         const noun = n === 1 ? 'question' : 'questions'
         const head = s.questionState === 'unanswered'
             ? `Codex asked ${n} ${noun} that went unanswered — the turn ended, so codex dropped ${n === 1 ? 'it' : 'them'} from its prompt. Cleared by your next message.`
-            : `Codex asked ${n} ${noun} and is waiting for your answer (it may keep working meanwhile). Answer in the tab.`
+            : s.questionBlocking
+                ? `Codex is asking you ${n === 1 ? 'a question' : `${n} questions`} and is stopped until you answer in the tab.`
+                : `Codex asked ${n} ${noun} and is waiting for your answer (it may keep working meanwhile). Answer in the tab.`
         const list = s.questionTitles.map(t => `• ${t}`).join('\n')
         return list ? `${head}\n${list}` : head
     }
