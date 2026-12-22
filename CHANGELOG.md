@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.3.26](https://github.com/jessemaxh/GlanceTerm/compare/v0.3.25...v0.3.26) (2026-12-22)
+
+
+### Features
+
+* **sidebar:** badge codex questions to the user ([#176](https://github.com/jessemaxh/GlanceTerm/issues/176)) ([06a72ff](https://github.com/jessemaxh/GlanceTerm/commit/06a72fffd623f64913f80c2a015aaa4a5a5bb3d2))
+
+
+### Bug Fixes
+
+* **sidebar:** resume codex into the server that holds it, show resumed model early ([#174](https://github.com/jessemaxh/GlanceTerm/issues/174)) ([786d101](https://github.com/jessemaxh/GlanceTerm/commit/786d101fd53e4cdaee54d0ab7589ff2002e676f8))
+
 ## [0.3.25](https://github.com/jessemaxh/GlanceTerm/compare/v0.3.24...v0.3.25) (2026-12-22)
 
 
