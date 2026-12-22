@@ -173,6 +173,118 @@ CWD=$(extract cwd)
 TRANSCRIPT_PATH=$(extract transcript_path)
 TS=$(date +%s)
 
+# Codex question tools: request_user_input_async (codex keeps working while the
+# question waits in its TUI) and request_user_input (the tool call blocks on
+# the answer). HookWatcher shows a badge for them, keyed on the event and tool
+# name; here we only read how many questions there are and the first few
+# question texts (hover text). Codex-only, these two tools only, so no other
+# line pays for it. The payload is walked character by character in awk —
+# the same approach as the background_tasks list below — from the FIRST
+# "tool_input" key: in codex's payload every field before tool_input is a
+# plain string (or a list of strings), and a copy inside a string is escaped
+# (\\"tool_input\\") and cannot match. Inside it, only the "questions" array of
+# the tool_input object itself counts, and per entry only its own "title"
+# (async tool) or "question" (blocking tool) key. Escapes in a text are
+# flattened (\\" becomes ', the others a space) and quotes/backslashes cannot
+# survive, so the result is safe inside the JSON line. Each text is cut at 120
+# bytes and then backed off to a whole UTF-8 character; at most 3 are kept, the
+# count is capped at 99 (the walk stops there). Anything unexpected → count 0,
+# no texts.
+# Every byte tool here runs under LC_ALL=C: the texts are UTF-8 (often CJK) and
+# a cut can leave a partial character, on which BSD tr in a UTF-8 locale fails
+# ("Illegal byte sequence") and truncates the result. Only the first 64 KiB of
+# the payload is walked — this runs inside codex's synchronous tool hooks, and
+# a character walk in BSD awk slows down sharply on long input; the questions
+# sit near the start of tool_input.
+Q_COUNT=0
+Q_TITLES='[]'
+if [ "\$AGENT" = "codex" ] && { [ "\$EVENT" = "PreToolUse" ] || [ "\$EVENT" = "PostToolUse" ]; }; then
+    case "\$TOOL_NAME" in
+        request_user_input_async|request_user_input)
+            _QKEY=title
+            [ "\$TOOL_NAME" = "request_user_input" ] && _QKEY=question
+            _Q=$(printf '%s' "\$PAYLOAD" | LC_ALL=C head -c 65536 | LC_ALL=C tr '\\n\\r\\t' '   ' \\
+                | LC_ALL=C awk -v want="\$_QKEY" -v C80="$(printf '\\200')" -v CC0="$(printf '\\300')" -v CE0="$(printf '\\340')" -v CF0="$(printf '\\360')" '
+                BEGIN { BS = sprintf("%c", 92); DQ = sprintf("%c", 34); SQ = sprintf("%c", 39) }
+                # Drop a UTF-8 character the byte cut left incomplete. Bytes
+                # compare unsigned under LC_ALL=C: 0x80-0xBF continue a
+                # character, 0xC0+ lead one of 2 (C0), 3 (E0) or 4 (F0) bytes.
+                function wholechars(t,   n, k, b, need) {
+                    n = length(t); k = 0
+                    while (k < n) { b = substr(t, n - k, 1); if (b >= C80 && b < CC0) k++; else break }
+                    if (k >= n) return ""
+                    b = substr(t, n - k, 1)
+                    if (b < CC0) return substr(t, 1, n - k)
+                    need = (b >= CF0) ? 4 : (b >= CE0) ? 3 : 2
+                    if (k + 1 < need) return substr(t, 1, n - k - 1)
+                    return t
+                }
+                {
+                    s = $0; n = length(s)
+                    p = index(s, DQ "tool_input" DQ)
+                    if (!p) exit
+                    lv = 0; instr = 0; tok = ""; havetok = 0; key = ""; keylv = -1; expectval = 0
+                    qlv = 0; olv = 0; cnt = 0; nt = 0; title = ""; out = ""
+                    for (i = p + 12; i <= n; i++) {
+                        c = substr(s, i, 1)
+                        if (instr) {
+                            if (c == BS) {
+                                i++; d = substr(s, i, 1)
+                                if (d == "u") { i += 4; c = " " }
+                                else if (d == DQ) c = SQ
+                                else if (d == "/") c = "/"
+                                else c = " "
+                            } else if (c == DQ) {
+                                instr = 0
+                                if (expectval) {
+                                    if (olv && keylv == olv && key == want && title == "") title = wholechars(tok)
+                                    expectval = 0
+                                } else havetok = 1
+                                continue
+                            }
+                            if (length(tok) < 120) tok = tok c
+                            continue
+                        }
+                        if (c == DQ) { instr = 1; tok = ""; continue }
+                        if (c == " ") continue
+                        if (lv == 0) { if (c == ":") continue; if (c != "{") exit; lv = 1; continue }
+                        if (c == ":") { if (havetok) { key = tok; keylv = lv; expectval = 1 }; havetok = 0; continue }
+                        if (c == ",") { expectval = 0; havetok = 0; continue }
+                        if (c == "{" || c == "[") {
+                            if (c == "[" && expectval && lv == 1 && keylv == 1 && key == "questions" && !qlv) qlv = lv + 1
+                            else if (c == "{" && qlv && lv == qlv) { cnt++; olv = lv + 1; title = "" }
+                            expectval = 0; havetok = 0; lv++
+                            continue
+                        }
+                        if (c == "}" || c == "]") {
+                            if (c == "}" && olv && lv == olv) {
+                                if (nt < 3 && title != "") { out = out (nt ? "," : "") DQ title DQ; nt++ }
+                                olv = 0
+                                if (cnt >= 99 && nt >= 3) break
+                            }
+                            lv--; expectval = 0; havetok = 0
+                            if ((qlv && lv < qlv) || lv <= 0) break
+                            continue
+                        }
+                    }
+                    if (cnt > 99) cnt = 99
+                    printf "%d [%s]", cnt, out
+                    exit
+                }' 2>/dev/null | LC_ALL=C tr -d '\\000-\\037')
+            _QC="\${_Q%% *}"
+            _QT="\${_Q#* }"
+            case "\$_QC" in
+                ''|*[!0-9]*) : ;;
+                *)
+                    case "\$_QT" in
+                        '['*']') Q_COUNT="\$_QC"; Q_TITLES="\$_QT" ;;
+                    esac
+                    ;;
+            esac
+            ;;
+    esac
+fi
+
 # Where a codex hook runs: "daemon" = inside codex's shared background server
 # (\`codex app-server …\`), whose GLANCETERM_TAB_ID is that of the tab — if any —
 # that STARTED the server, not of the tab showing this session; "inproc" = inside
@@ -674,8 +786,8 @@ case "\${CLAUDE_PID:-}" in
     *) CLAUDE_PID_FIELD="\${CLAUDE_PID}" ;;
 esac
 
-printf '{"tab_id":"%s","agent":"%s","event":"%s","matcher":"%s","tool_name":"%s","session_id":"%s","cwd":"%s","transcript_path":"%s","ts":%s,"bg":%s,"interrupted":%s,"agent_id":"%s","agent_type":"%s","spawn_agent_id":"%s","resumed_agent_id":"%s","monitor_task_id":"%s","monitor_timeout_ms":%s,"stop_task_id":"%s","model":"%s","auto_approved":%s,"source":"%s","sm_result":"%s","claude_pid":"%s","bg_task_id":"%s","notice_task_id":"%s","notice_status":"%s","tasks_reported":%s,"live_task_ids":"%s","fg_done_agent_id":"%s","codex_host":"%s"}\\n' \\
-    "\$TAB_ID" "\$AGENT" "\$EVENT" "\$MATCHER" "\$TOOL_NAME" "\$SESSION_ID" "\$CWD" "\$TRANSCRIPT_PATH" "\$TS" "\$BG" "\$INTERRUPTED" "\$AGENT_ID" "\$AGENT_TYPE" "\$SPAWN_AGENT_ID" "\$RESUMED_AGENT_ID" "\$MONITOR_TASK_ID" "\$MONITOR_TIMEOUT_MS" "\$STOP_TASK_ID" "\$MODEL" "\$AUTO_APPROVED" "\$SOURCE" "\$SM_RESULT" "\$CLAUDE_PID_FIELD" "\$BG_TASK_ID" "\$NOTICE_TASK_ID" "\$NOTICE_STATUS" "\$TASKS_REPORTED" "\$LIVE_TASK_IDS" "\$FG_DONE_AGENT_ID" "\$CODEX_HOST" \\
+printf '{"tab_id":"%s","agent":"%s","event":"%s","matcher":"%s","tool_name":"%s","session_id":"%s","cwd":"%s","transcript_path":"%s","ts":%s,"bg":%s,"interrupted":%s,"agent_id":"%s","agent_type":"%s","spawn_agent_id":"%s","resumed_agent_id":"%s","monitor_task_id":"%s","monitor_timeout_ms":%s,"stop_task_id":"%s","model":"%s","auto_approved":%s,"source":"%s","sm_result":"%s","claude_pid":"%s","bg_task_id":"%s","notice_task_id":"%s","notice_status":"%s","tasks_reported":%s,"live_task_ids":"%s","fg_done_agent_id":"%s","codex_host":"%s","q_count":%s,"q_titles":%s}\\n' \\
+    "\$TAB_ID" "\$AGENT" "\$EVENT" "\$MATCHER" "\$TOOL_NAME" "\$SESSION_ID" "\$CWD" "\$TRANSCRIPT_PATH" "\$TS" "\$BG" "\$INTERRUPTED" "\$AGENT_ID" "\$AGENT_TYPE" "\$SPAWN_AGENT_ID" "\$RESUMED_AGENT_ID" "\$MONITOR_TASK_ID" "\$MONITOR_TIMEOUT_MS" "\$STOP_TASK_ID" "\$MODEL" "\$AUTO_APPROVED" "\$SOURCE" "\$SM_RESULT" "\$CLAUDE_PID_FIELD" "\$BG_TASK_ID" "\$NOTICE_TASK_ID" "\$NOTICE_STATUS" "\$TASKS_REPORTED" "\$LIVE_TASK_IDS" "\$FG_DONE_AGENT_ID" "\$CODEX_HOST" "\$Q_COUNT" "\$Q_TITLES" \\
     >> "\$OUT" 2>/dev/null
 
 # Bound the shared codex log while nothing reads it (GlanceTerm closed): past
@@ -849,6 +961,36 @@ if ($json.matcher -and ($json.matcher -is [string])) { $matcher = [string]$json.
 # comment for the rationale (Task subagent in-flight counter).
 $toolName = ""
 if ($json.tool_name -and ($json.tool_name -is [string])) { $toolName = [string]$json.tool_name }
+
+# Codex question tools — see the Q_COUNT block in HANDLER_SH. Count of
+# tool_input.questions (capped at 99) and up to 3 question texts ("title" for
+# request_user_input_async, "question" for request_user_input), control
+# characters flattened, each cut to 120 characters (never inside a surrogate
+# pair). ConvertTo-Json escapes them when the line is written.
+$qCount = 0
+$qTitles = @()
+$hookEvent = [string]$json.hook_event_name
+if ($Agent -eq "codex" -and ($hookEvent -eq "PreToolUse" -or $hookEvent -eq "PostToolUse") -and ($toolName -eq "request_user_input_async" -or $toolName -eq "request_user_input")) {
+    try {
+        $qKey = $(if ($toolName -eq "request_user_input") { "question" } else { "title" })
+        if ($json.tool_input -and $json.tool_input.questions) {
+            $qs = @($json.tool_input.questions | Where-Object { $_ -is [System.Management.Automation.PSCustomObject] })
+            $qCount = [math]::Min(99, $qs.Count)
+            foreach ($q in $qs) {
+                if ($qTitles.Count -ge 3) { break }
+                $t = $q.$qKey
+                if ($t -is [string]) {
+                    $t = ($t -replace '[\\x00-\\x1f]', ' ').Trim()
+                    if ($t.Length -gt 120) {
+                        $cut = $(if ([char]::IsHighSurrogate($t[119])) { 119 } else { 120 })
+                        $t = $t.Substring(0, $cut)
+                    }
+                    if ($t) { $qTitles += $t }
+                }
+            }
+        }
+    } catch { $qCount = 0; $qTitles = @() }
+}
 
 # SessionStart \`source\` — see HANDLER_SH. Only \`compact\` matters downstream
 # (a post-compaction SessionStart must NOT flip the row to idle). Scoped to
@@ -1123,6 +1265,9 @@ $out = [ordered]@{
     fg_done_agent_id = $fgDoneAgentId
     # "daemon" / "inproc" / "" — where this codex hook runs. See HANDLER_SH.
     codex_host      = $codexHost
+    # Codex question tools only — see the $qCount block above.
+    q_count         = [int]$qCount
+    q_titles        = @($qTitles)
 }
 
 # IMPORTANT — write the per-tab .log line HERE (before any PermissionRequest

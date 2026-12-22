@@ -223,7 +223,7 @@ export class AttentionNotifierService implements OnDestroy {
         const title = [num, folder].filter(Boolean).join(' ') || 'GlanceTerm'
 
         const subline = kind === NotifyKind.Permission
-            ? 'permission required'
+            ? (s.questionBlocking ? 'asking you a question' : 'permission required')
             : 'ready for next prompt'
         const status = `${s.aiTool ? s.aiTool + ' · ' : ''}${subline}`
 
