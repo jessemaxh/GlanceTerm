@@ -1,6 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
-
-vi.mock('tabby-core', () => ({ SubscriptionContainer: class { subscribe (): void { /* unused */ } cancelAll (): void { /* unused */ } } }))
+import { describe, expect, it } from 'vitest'
 
 import { OSCProcessor, parseOSC9Progress } from '../middleware/oscProcessing'
 
