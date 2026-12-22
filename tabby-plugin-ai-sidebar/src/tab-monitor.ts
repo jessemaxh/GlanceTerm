@@ -69,7 +69,8 @@ export function withTimeout<T> (p: Promise<T>, timeoutMs: number, fallback: T): 
 }
 
 import { HookAdapterRegistry } from './hook-adapters/registry'
-import { HookWatcherService, HookSnapshot } from './hook-watcher.service'
+import { HookWatcherService, HookSnapshot, CodexTabInfo } from './hook-watcher.service'
+import { codexArgvHasNoDaemon, codexArgvSessionId } from './codex-routing'
 import { HookInstallerService } from './hook-installer.service'
 import { UsageTrackerService } from './usage-tracker.service'
 
@@ -879,6 +880,20 @@ export class TabMonitor implements OnDestroy {
                     const env = this.envTabIdCache.get(inner)
                     if (env) liveTabIds.add(env)
                 }
+                // Codex tabs and the session their TUI argv names, for routing
+                // the shared codex hook log (see HookWatcherService.setCodexTabs).
+                // Set before retainOnly, which re-reads that log for new tabs.
+                const codexTabs = new Map<string, CodexTabInfo>()
+                for (const st of out) {
+                    if (st.aiTool === 'codex' && st.tabId) {
+                        codexTabs.set(st.tabId, {
+                            sessionId: codexArgvSessionId(st.aiCommandLine),
+                            inProcess: codexArgvHasNoDaemon(st.aiCommandLine),
+                            pid: st.aiPid,
+                        })
+                    }
+                }
+                this.hooks.setCodexTabs(codexTabs)
                 this.hooks.retainOnly(liveTabIds)
                 // E2E test seam — INERT unless GLANCETERM_E2E=1 (never set in
                 // production). Exposes the live tab id↔cwd map on the renderer so

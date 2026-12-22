@@ -4,6 +4,8 @@ import * as fs from 'fs/promises'
 import * as os from 'os'
 import * as path from 'path'
 
+import { SHARED_CODEX_LOG_MAX_BYTES } from './codex-routing'
+
 /**
  * Embedded POSIX-sh hook handler — written to `~/.glanceterm/handlers/glanceterm-hook.sh`
  * on macOS / Linux. The platform-specific runtime path is picked at install time
@@ -84,7 +86,13 @@ drain_stdin () { cat >/dev/null 2>&1; }
 
 # No env var / arg = pre-injection session (started before GlanceTerm) or a tab
 # we can't attribute. Emit nothing rather than poisoning a shared "unknown.json".
-if [ -z "$TAB_ID" ] || [ "$TAB_ID" = "unknown" ]; then drain_stdin; exit 0; fi
+# Codex is the exception: a codex hook can run inside codex's shared background
+# server, whose environment is that of whatever started it (possibly outside
+# GlanceTerm, so no tab id at all). Its line still names a session that a tab
+# may be showing, so it goes to the shared codex log below and HookWatcher
+# routes it by session id.
+[ "$TAB_ID" = "unknown" ] && TAB_ID=""
+if [ -z "$TAB_ID" ] && [ "$AGENT" != "codex" ]; then drain_stdin; exit 0; fi
 
 STATE_DIR="\${HOME}/.glanceterm/hooks"
 mkdir -p "$STATE_DIR" 2>/dev/null || { drain_stdin; exit 0; }
@@ -164,6 +172,46 @@ CWD=$(extract cwd)
 # Used by tabby-plugin-mobile-bridge's TranscriptTailerService.
 TRANSCRIPT_PATH=$(extract transcript_path)
 TS=$(date +%s)
+
+# Where a codex hook runs: "daemon" = inside codex's shared background server
+# (\`codex app-server …\`), whose GLANCETERM_TAB_ID is that of the tab — if any —
+# that STARTED the server, not of the tab showing this session; "inproc" = inside
+# the codex process itself (\`codex --no-daemon\`, \`codex exec\`, older codex),
+# whose environment is the tab's own; "" = could not tell (no codex ancestor
+# found within a few levels, or ps failed) or not codex. Codex runs a hook as
+# \`$SHELL -lc <command>\`, so the codex process is our parent or grandparent.
+# Decided by argv WORDS of that process: argv[0]'s basename must be codex, and
+# its first non-option word (option values skipped) must be the subcommand
+# app-server. Codex-only, so other agents pay for no ps call.
+CODEX_HOST=""
+if [ "\$AGENT" = "codex" ]; then
+    _P="\$PPID"
+    _I=0
+    while [ "\$_I" -lt 4 ]; do
+        case "\$_P" in ''|0|1|*[!0-9]*) break ;; esac
+        _ROW=$(ps -o ppid= -o args= -p "\$_P" 2>/dev/null | head -1)
+        [ -z "\$_ROW" ] && break
+        _R=$(printf '%s\\n' "\$_ROW" | awk '{
+            n = split($2, parts, "/"); b = tolower(parts[n])
+            if (b != "codex" && b != "codex.exe") { print "next " $1; exit }
+            sub_cmd = ""
+            for (i = 3; i <= NF; i++) {
+                w = $i
+                if (w == "--") break
+                if (w == "-c" || w == "--config" || w == "-m" || w == "--model" || w == "-p" || w == "--profile" || w == "-s" || w == "--sandbox" || w == "-a" || w == "--ask-for-approval" || w == "-C" || w == "--cd" || w == "-i" || w == "--image" || w == "--add-dir" || w == "--local-provider" || w == "--env" || w == "--remote" || w == "--remote-auth-token-env") { i++; continue }
+                if (substr(w, 1, 1) == "-") continue
+                sub_cmd = w; break
+            }
+            print (sub_cmd == "app-server" ? "daemon" : "inproc")
+        }')
+        case "\$_R" in
+            daemon|inproc) CODEX_HOST="\$_R"; break ;;
+            'next '*) _P="\${_R#next }" ;;
+            *) break ;;
+        esac
+        _I=$((_I + 1))
+    done
+fi
 
 # Subagent identity fields. Source of truth for the id-based pairing in
 # hook-watcher.service.ts — see processEvent() and the AGENT_ID lifecycle
@@ -558,8 +606,38 @@ fi
 # while the agent is really blocked on a local prompt). The guard mirrors the
 # grant branch exactly — same agents, same AskUserQuestion exclusion — so we
 # never stamp an event we wouldn't also auto-grant.
+# The tab a permission prompt belongs to (auto-approve, relay, audit). Normally
+# this tab. A codex hook run by the shared background server carries the id of
+# whatever started that server — possibly a terminal outside GlanceTerm, or
+# another tab — so it is granted / relayed ONLY for a session HookWatcher has
+# bound structurally to an open tab: hooks/codex-bound/<session_id> holds
+# "<tab id> <expiry epoch>", refreshed by the watcher while the binding lasts.
+# The session id must be a plain [A-Za-z0-9_-] word before it is used in a
+# path; the file's tab id must be UUID-shaped and its expiry in the future.
+GRANT_TAB="\$TAB_ID"
+if [ "\$CODEX_HOST" = "daemon" ]; then
+    GRANT_TAB=""
+    case "\$SESSION_ID" in
+        ''|*[!A-Za-z0-9_-]*) : ;;
+        *)
+            _BOUND=$(head -c 128 "\$STATE_DIR/codex-bound/\$SESSION_ID" 2>/dev/null)
+            _BTAB="\${_BOUND%% *}"
+            _BEXP="\${_BOUND#* }"
+            case "\$_BTAB" in
+                *[!0-9a-fA-F-]*|'') : ;;
+                *)
+                    case "\$_BEXP" in
+                        ''|*[!0-9]*) : ;;
+                        *) [ "\$_BEXP" -ge "\$TS" ] && [ "\${#_BTAB}" -eq 36 ] && GRANT_TAB="\$_BTAB" ;;
+                    esac
+                    ;;
+            esac
+            ;;
+    esac
+fi
+
 AUTO_APPROVED=0
-if { [ "\$AGENT" = "claude" ] || [ "\$AGENT" = "codex" ]; } && [ "\$EVENT" = "PermissionRequest" ] && [ "\$TOOL_NAME" != "AskUserQuestion" ]; then
+if [ -n "\$GRANT_TAB" ] && { [ "\$AGENT" = "claude" ] || [ "\$AGENT" = "codex" ]; } && [ "\$EVENT" = "PermissionRequest" ] && [ "\$TOOL_NAME" != "AskUserQuestion" ]; then
     if [ "\$(head -c 1 "\${HOME}/.glanceterm/auto-approve.flag" 2>/dev/null)" = "1" ]; then
         AUTO_APPROVED=1
     fi
@@ -570,6 +648,14 @@ fi
 # when relay polling resolves. Without this, a tab sitting in permission-
 # relay limbo would show no "needs permission" state in the sidebar.
 OUT="\$STATE_DIR/\$TAB_ID.log"
+# Codex lines whose tab id cannot be trusted — hosted by the shared background
+# server, or with no tab id at all — go to ONE shared log instead. HookWatcher
+# reads it and routes each line by session id (see routeSharedCodexLine), and
+# keeps it bounded by rotating it. Writing them to <TAB_ID>.log instead would
+# file them under the tab that started the server, which may be closed.
+if [ "\$AGENT" = "codex" ] && { [ "\$CODEX_HOST" = "daemon" ] || [ -z "\$TAB_ID" ]; }; then
+    OUT="\$STATE_DIR/codex-daemon.log"
+fi
 # Append one newline-terminated JSON record. POSIX \`>>\` opens the file with
 # O_APPEND, which guarantees the write goes to current EOF; for writes
 # ≤ PIPE_BUF (4 KiB+ on macOS / Linux) the write is atomic with respect to
@@ -588,9 +674,26 @@ case "\${CLAUDE_PID:-}" in
     *) CLAUDE_PID_FIELD="\${CLAUDE_PID}" ;;
 esac
 
-printf '{"tab_id":"%s","agent":"%s","event":"%s","matcher":"%s","tool_name":"%s","session_id":"%s","cwd":"%s","transcript_path":"%s","ts":%s,"bg":%s,"interrupted":%s,"agent_id":"%s","agent_type":"%s","spawn_agent_id":"%s","resumed_agent_id":"%s","monitor_task_id":"%s","monitor_timeout_ms":%s,"stop_task_id":"%s","model":"%s","auto_approved":%s,"source":"%s","sm_result":"%s","claude_pid":"%s","bg_task_id":"%s","notice_task_id":"%s","notice_status":"%s","tasks_reported":%s,"live_task_ids":"%s","fg_done_agent_id":"%s"}\\n' \\
-    "\$TAB_ID" "\$AGENT" "\$EVENT" "\$MATCHER" "\$TOOL_NAME" "\$SESSION_ID" "\$CWD" "\$TRANSCRIPT_PATH" "\$TS" "\$BG" "\$INTERRUPTED" "\$AGENT_ID" "\$AGENT_TYPE" "\$SPAWN_AGENT_ID" "\$RESUMED_AGENT_ID" "\$MONITOR_TASK_ID" "\$MONITOR_TIMEOUT_MS" "\$STOP_TASK_ID" "\$MODEL" "\$AUTO_APPROVED" "\$SOURCE" "\$SM_RESULT" "\$CLAUDE_PID_FIELD" "\$BG_TASK_ID" "\$NOTICE_TASK_ID" "\$NOTICE_STATUS" "\$TASKS_REPORTED" "\$LIVE_TASK_IDS" "\$FG_DONE_AGENT_ID" \\
+printf '{"tab_id":"%s","agent":"%s","event":"%s","matcher":"%s","tool_name":"%s","session_id":"%s","cwd":"%s","transcript_path":"%s","ts":%s,"bg":%s,"interrupted":%s,"agent_id":"%s","agent_type":"%s","spawn_agent_id":"%s","resumed_agent_id":"%s","monitor_task_id":"%s","monitor_timeout_ms":%s,"stop_task_id":"%s","model":"%s","auto_approved":%s,"source":"%s","sm_result":"%s","claude_pid":"%s","bg_task_id":"%s","notice_task_id":"%s","notice_status":"%s","tasks_reported":%s,"live_task_ids":"%s","fg_done_agent_id":"%s","codex_host":"%s"}\\n' \\
+    "\$TAB_ID" "\$AGENT" "\$EVENT" "\$MATCHER" "\$TOOL_NAME" "\$SESSION_ID" "\$CWD" "\$TRANSCRIPT_PATH" "\$TS" "\$BG" "\$INTERRUPTED" "\$AGENT_ID" "\$AGENT_TYPE" "\$SPAWN_AGENT_ID" "\$RESUMED_AGENT_ID" "\$MONITOR_TASK_ID" "\$MONITOR_TIMEOUT_MS" "\$STOP_TASK_ID" "\$MODEL" "\$AUTO_APPROVED" "\$SOURCE" "\$SM_RESULT" "\$CLAUDE_PID_FIELD" "\$BG_TASK_ID" "\$NOTICE_TASK_ID" "\$NOTICE_STATUS" "\$TASKS_REPORTED" "\$LIVE_TASK_IDS" "\$FG_DONE_AGENT_ID" "\$CODEX_HOST" \\
     >> "\$OUT" 2>/dev/null
+
+# Bound the shared codex log while nothing reads it (GlanceTerm closed): past
+# the cap, rename it to .1 (replacing the previous one). Readers never rename;
+# they follow the rename by inode (HookWatcher.ingestSharedCodex).
+if [ "\$OUT" = "\$STATE_DIR/codex-daemon.log" ]; then
+    _SZ=$(wc -c < "\$OUT" 2>/dev/null | tr -d ' ')
+    case "\$_SZ" in
+        ''|*[!0-9]*) : ;;
+        *) [ "\$_SZ" -gt ${SHARED_CODEX_LOG_MAX_BYTES} ] && mv -f "\$OUT" "\$OUT.1" 2>/dev/null ;;
+    esac
+fi
+
+# From here on (auto-approve grant, relay, audit) the prompt's tab is GRANT_TAB.
+# None (no tab id, or a shared-server line of an unbound session): logged only;
+# the agent shows its own approval prompt.
+TAB_ID="\$GRANT_TAB"
+[ -z "\$TAB_ID" ] && exit 0
 
 # Auto-approve permission prompts (Claude + Codex). When the user has
 # explicitly enabled the feature via the sidebar toggle, AutoApproveService
@@ -719,7 +822,9 @@ if (-not $tabId) {
 # disambiguate later.
 # Consume stdin before exiting, or the agent's write fails with a broken pipe
 # — see drain_stdin in HANDLER_SH.
-if (-not $tabId -or $tabId -eq "unknown") { [Console]::In.ReadToEnd() | Out-Null; exit 0 }
+# Codex is the exception — see HANDLER_SH: its line goes to the shared codex log.
+if ($tabId -eq "unknown") { $tabId = "" }
+if (-not $tabId -and $Agent -ne "codex") { [Console]::In.ReadToEnd() | Out-Null; exit 0 }
 
 $stateDir = Join-Path $env:USERPROFILE ".glanceterm\\hooks"
 New-Item -ItemType Directory -Path $stateDir -Force | Out-Null
@@ -912,8 +1017,65 @@ if ([string]$json.hook_event_name -cin @("Stop", "SubagentStop") -and ($json.bac
 # \`needs_permission\`, while the granted tool runs. Read the flag ONCE and reuse
 # it in the grant branch below so a toggle between reads can't desync the marker
 # from the actual decision.
+# Where a codex hook runs — mirror of the CODEX_HOST block in HANDLER_SH:
+# walk up from this process (codex runs hooks through a shell) to the first
+# process whose argv[0] is codex, and read its first non-option argv word.
+# "app-server" = codex's shared background server ("daemon"); anything else =
+# the codex process itself ("inproc"); not found = "". Codex-only.
+$codexHost = ""
+if ($Agent -eq "codex") {
+    try {
+        $valueOpts = @("-c", "--config", "-m", "--model", "-p", "--profile", "-s", "--sandbox", "-a", "--ask-for-approval", "-C", "--cd", "-i", "--image", "--add-dir", "--local-provider", "--env", "--remote", "--remote-auth-token-env")
+        # ONE process-table query, walked in memory (each CIM query costs
+        # tens of ms; a per-level query would be up to five of them).
+        $procs = @{}
+        foreach ($row in @(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CommandLine)) { $procs[[int]$row.ProcessId] = $row }
+        $p = 0
+        if ($procs.ContainsKey([int]$PID)) { $p = [int]$procs[[int]$PID].ParentProcessId }
+        for ($i = 0; $i -lt 4 -and $p -gt 0 -and $procs.ContainsKey($p); $i++) {
+            $proc = $procs[$p]
+            $words = @([regex]::Matches([string]$proc.CommandLine, '"[^"]*"|\\S+') | ForEach-Object { $_.Value.Trim('"') })
+            if ($words.Count -gt 0) {
+                $base = (($words[0] -split '[\\\\/]')[-1]).ToLower()
+                if ($base -eq "codex" -or $base -eq "codex.exe") {
+                    $subCmd = ""
+                    for ($j = 1; $j -lt $words.Count; $j++) {
+                        $w = $words[$j]
+                        if ($w -ceq "--") { break }
+                        if ($valueOpts -ccontains $w) { $j++; continue }
+                        if ($w.StartsWith("-")) { continue }
+                        $subCmd = $w
+                        break
+                    }
+                    $codexHost = $(if ($subCmd -ceq "app-server") { "daemon" } else { "inproc" })
+                    break
+                }
+            }
+            $p = [int]$proc.ParentProcessId
+        }
+    } catch { $codexHost = "" }
+}
+
+# Tab a permission prompt belongs to — mirror of GRANT_TAB in HANDLER_SH: this
+# tab, except that a shared-server codex hook is granted / relayed only for a
+# session HookWatcher bound to an open tab (hooks\\codex-bound\\<session_id> =
+# "<tab id> <expiry epoch>"). Session id checked as a plain word first.
+$grantTab = $tabId
+if ($codexHost -eq "daemon") {
+    $grantTab = ""
+    $sid = [string]$json.session_id
+    if ($sid -cmatch '^[A-Za-z0-9_-]{1,128}$') {
+        try {
+            $bound = ([System.IO.File]::ReadAllText((Join-Path $stateDir "codex-bound\\$sid"))).Trim()
+            if ($bound -cmatch '^([0-9a-fA-F-]{36}) ([0-9]+)$') {
+                if ([long]$Matches[2] -ge [long][double]::Parse((Get-Date -UFormat %s))) { $grantTab = $Matches[1] }
+            }
+        } catch {}
+    }
+}
+
 $autoApproved = 0
-if (($Agent -eq "claude" -or $Agent -eq "codex") -and [string]$json.hook_event_name -eq "PermissionRequest" -and $toolName -ne "AskUserQuestion") {
+if ($grantTab -and ($Agent -eq "claude" -or $Agent -eq "codex") -and [string]$json.hook_event_name -eq "PermissionRequest" -and $toolName -ne "AskUserQuestion") {
     try {
         if ((([System.IO.File]::ReadAllText((Join-Path $env:USERPROFILE ".glanceterm\\auto-approve.flag"))).Trim()) -eq "1") { $autoApproved = 1 }
     } catch {}
@@ -959,14 +1121,32 @@ $out = [ordered]@{
     tasks_reported  = [int]$tasksReported
     live_task_ids   = $liveTaskIds
     fg_done_agent_id = $fgDoneAgentId
+    # "daemon" / "inproc" / "" — where this codex hook runs. See HANDLER_SH.
+    codex_host      = $codexHost
 }
 
 # IMPORTANT — write the per-tab .log line HERE (before any PermissionRequest
 # handling) so HookWatcher sees the event immediately, not 25 minutes later
 # when relay polling resolves. See HANDLER_SH for the rationale.
 $outPath = Join-Path $stateDir "\$tabId.log"
+# Shared codex log for lines whose tab id cannot be trusted — see HANDLER_SH.
+if ($Agent -eq "codex" -and ($codexHost -eq "daemon" -or -not $tabId)) {
+    $outPath = Join-Path $stateDir "codex-daemon.log"
+}
 $line = ($out | ConvertTo-Json -Compress) + "\`n"
 [System.IO.File]::AppendAllText($outPath, $line, [System.Text.Encoding]::UTF8)
+
+# Bound the shared codex log — see HANDLER_SH (readers follow by file id).
+if ($outPath -like "*codex-daemon.log") {
+    try {
+        if ((Get-Item -LiteralPath $outPath).Length -gt ${SHARED_CODEX_LOG_MAX_BYTES}) { Move-Item -Force -LiteralPath $outPath -Destination ($outPath + ".1") }
+    } catch {}
+}
+
+# From here on (grant, relay, audit) the prompt's tab is $grantTab; none =
+# logged only, the agent shows its own approval prompt. See HANDLER_SH.
+$tabId = $grantTab
+if (-not $tabId) { exit 0 }
 
 # Auto-approve permission prompts (Claude + Codex) — mirror of the POSIX
 # block in HANDLER_SH. See hook-runtime.service.ts comments there for the
@@ -998,7 +1178,7 @@ if (($Agent -eq "claude" -or $Agent -eq "codex") -and $out.event -eq "Permission
         # treat the decision as malformed. LF matches the POSIX handler.
         [Console]::Out.Write('{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}' + "\`n")
         $auditPath = Join-Path $env:USERPROFILE ".glanceterm\\auto-approve.log"
-        $auditLine = ("{0}\`t{1}\`t{2}\`t{3}\`n" -f $out.ts, $out.tab_id, $out.tool_name, $out.cwd)
+        $auditLine = ("{0}\`t{1}\`t{2}\`t{3}\`n" -f $out.ts, $tabId, $out.tool_name, $out.cwd)
         [System.IO.File]::AppendAllText($auditPath, $auditLine, [System.Text.Encoding]::UTF8)
     } elseif ($relayFlag -eq "1") {
         # Permission relay — see HANDLER_SH for the full rationale. Same
@@ -1032,9 +1212,9 @@ if (($Agent -eq "claude" -or $Agent -eq "codex") -and $out.event -eq "Permission
                 Remove-Item -Force $reqFile, $decFile -ErrorAction SilentlyContinue
                 if ($dec -eq "allow" -or $dec -eq "deny") {
                     [Console]::Out.Write('{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"' + $dec + '"}}}' + "\`n")
-                    $line = ("{0}\`t{1}\`t{2}\`t{3}\`trelay\`t{4}\`n" -f $out.ts, $out.tab_id, $out.tool_name, $out.cwd, $dec)
+                    $line = ("{0}\`t{1}\`t{2}\`t{3}\`trelay\`t{4}\`n" -f $out.ts, $tabId, $out.tool_name, $out.cwd, $dec)
                 } else {
-                    $line = ("{0}\`t{1}\`t{2}\`t{3}\`trelay\`tcancel\`n" -f $out.ts, $out.tab_id, $out.tool_name, $out.cwd)
+                    $line = ("{0}\`t{1}\`t{2}\`t{3}\`trelay\`tcancel\`n" -f $out.ts, $tabId, $out.tool_name, $out.cwd)
                 }
                 [System.IO.File]::AppendAllText($auditPath, $line, [System.Text.Encoding]::UTF8)
                 $decided = $true
@@ -1044,7 +1224,7 @@ if (($Agent -eq "claude" -or $Agent -eq "codex") -and $out.event -eq "Permission
         }
         if (-not $decided) {
             Remove-Item -Force $reqFile -ErrorAction SilentlyContinue
-            $line = ("{0}\`t{1}\`t{2}\`t{3}\`trelay\`ttimeout\`n" -f $out.ts, $out.tab_id, $out.tool_name, $out.cwd)
+            $line = ("{0}\`t{1}\`t{2}\`t{3}\`trelay\`ttimeout\`n" -f $out.ts, $tabId, $out.tool_name, $out.cwd)
             [System.IO.File]::AppendAllText($auditPath, $line, [System.Text.Encoding]::UTF8)
         }
     }
