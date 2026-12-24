@@ -41,6 +41,18 @@ name: Release
 on:
   push:
     branches: [main]
+  # Manual re-build of an EXISTING release (e.g. a leg that never got a runner).
+  # Rerunning a failed run reuses the workflow file of the original commit, so a
+  # runner-label fix only reaches an already-tagged release through this entry.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag to (re)build, e.g. v0.3.26'
+        required: true
+      macos_only:
+        description: 'Build only the macOS leg'
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -48,6 +60,7 @@ permissions:
 
 jobs:
   release-please:
+    if: ${{ github.event_name == 'push' }}
     runs-on: ubuntu-latest
     outputs:
       release_created: ${{ steps.rp.outputs.release_created }}
@@ -59,23 +72,29 @@ jobs:
   build:
     name: ${{ matrix.name }}
     needs: release-please
-    if: ${{ needs.release-please.outputs.release_created == 'true' }}
+    # !cancelled(): on workflow_dispatch the release-please job is skipped, which
+    # would otherwise skip this dependent job too.
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.release-please.outputs.release_created == 'true') }}
+    env:
+      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || needs.release-please.outputs.tag_name }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: macOS arm64
-            os: macos-latest
-            arch: arm64
-          - name: Linux x64
-            os: ubuntu-latest
-          - name: Windows x64
-            os: windows-2022
+        # macOS pinned to macos-15 (arm64): in Dec 2026 macos-latest jobs were
+        # cancelled five times in a row with "not acquired by Runner … capacity
+        # constraints" while other macOS labels kept running.
+        include: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.macos_only && '[{"name":"macOS arm64","os":"macos-15","arch":"arm64"}]' || '[{"name":"macOS arm64","os":"macos-15","arch":"arm64"},{"name":"Linux x64","os":"ubuntu-latest"},{"name":"Windows x64","os":"windows-2022"}]') }}
     runs-on: ${{ matrix.os }}
     steps:
+      - name: Check the release tag exists
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName
+
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.release-please.outputs.tag_name }}
+          ref: ${{ env.TAG }}
 
       - uses: actions/setup-node@v4
         with:
@@ -95,7 +114,7 @@ jobs:
       # + notarized, both for Gatekeeper and because it's the auto-update trust
       # anchor. The build also asserts codesign/spctl on the .app and .dmg.
       - name: Build macOS (signed + notarized — REQUIRED for release)
-        if: matrix.os == 'macos-latest'
+        if: startsWith(matrix.os, 'macos')
         run: RELEASE=1 ARCH=${{ matrix.arch }} npm run dmg:mac
         env:
           REQUIRE_SIGNED: '1'
@@ -111,7 +130,7 @@ jobs:
       # bootstraps (exactly how v0.3.0 shipped broken). This probes the renderer
       # DOM via CDP and FAILS the build if the app never reaches the app UI.
       - name: macOS — launch smoke (renderer bootstraps, not just process up)
-        if: matrix.os == 'macos-latest'
+        if: startsWith(matrix.os, 'macos')
         run: |
           APP=$(find dist -maxdepth 2 -name 'GlanceTerm.app' -type d | head -1)
           echo "smoke target: $APP"
@@ -192,7 +211,7 @@ jobs:
           # installer — see scripts/build-windows.mjs).
           files=(dist/*.dmg dist/*-macos-*.zip dist/*-macos-*.zip.blockmap dist/*.AppImage dist/*.deb dist/*.rpm dist/*.pacman dist/*.tar.gz dist/*-portable-*.zip)
           echo "uploading: ${files[*]}"
-          gh release upload "${{ needs.release-please.outputs.tag_name }}" "${files[@]}" --clobber
+          gh release upload "$TAG" "${files[@]}" --clobber
 
       # macOS only: upload latest-mac.yml LAST — after the installers above are on
       # the release. electron-updater's GitHub provider fetches exactly this file;
@@ -205,7 +224,7 @@ jobs:
         if: startsWith(matrix.os, 'macos')
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ needs.release-please.outputs.tag_name }}" dist/latest-mac.yml --clobber
+        run: gh release upload "$TAG" dist/latest-mac.yml --clobber
 
       # Fire the Homebrew tap's cask updater NOW, so `brew` gets the new version
       # on release instead of waiting for its daily cron (≤24 h lag). Runs only on
