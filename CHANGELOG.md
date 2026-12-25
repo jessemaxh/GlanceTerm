@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.27](https://github.com/jessemaxh/GlanceTerm/compare/v0.3.26...v0.3.27) (2026-12-25)
+
+
+### Features
+
+* **sidebar:** codex status from its own terminal output (OSC 7501) + opt-in thread-id routing ([#178](https://github.com/jessemaxh/GlanceTerm/issues/178)) ([d973cbc](https://github.com/jessemaxh/GlanceTerm/commit/d973cbc4787f22c9378f4a877f7db5dffac56905))
+
 ## [0.3.26](https://github.com/jessemaxh/GlanceTerm/compare/v0.3.25...v0.3.26) (2026-12-22)
 
 
