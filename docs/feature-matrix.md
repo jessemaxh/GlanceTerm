@@ -43,6 +43,7 @@ Adding a new agent means editing that file **and** adding a column here.
 | `needs_permission` state | ✅ | 🧪 (PermissionRequest — fires only in interactive codex, not `exec`; untested e2e) | ❌ deferred (`Notification`/`ToolPermission` — matcher filtering unverified) | 🧪 (`permission.asked`) |
 | Agent asked the user a question — badge `? N` on the row | — (Claude's `AskUserQuestion` blocks → `needs_permission` via PermissionRequest instead) | 🧪 (`request_user_input_async`: codex keeps working, so the status is NOT changed and nothing is re-sorted or notified; a `? N` badge appears on PostToolUse — only fired once the questions are on screen — with N = `tool_input.questions` length and the question texts as hover text; cleared by the next UserPromptSubmit (the answer is sent as a user message). If the turn ends (Stop) first, codex's TUI drops the questions and the badge turns into a dim "unanswered" marker until the next prompt. ESC changes nothing (in codex it only collapses the question pane). Verified against real hook logs and rollout payloads (codex 0.179); see note) | ❌ | ❌ |
 | Blocking question → `needs_permission` | ✅ (`AskUserQuestion` PermissionRequest; never auto-approved) | 🧪 (`request_user_input`: its PreToolUse → `needs_permission` until codex's next event — PostToolUse on answer, or the next tool / Stop if the call failed. Codex fires no PermissionRequest for it, so auto-approve and the relay never touch it. Source-confirmed; codex exposes the tool only behind its experimental request-user-input setting) | ❌ | ❌ |
+| Status from the agent's own terminal output (no hooks, no config) | ❌ | 🧪 (OSC 7501 `state=…:app=codex` written by the codex TUI to its own pty — working / blocked (permission, question, sign-in) / done / idle / error of the thread it displays. Used when hooks cannot be routed to the tab — e.g. a plain `codex` attached to the shared server — and on top of hooks it may only raise attention. Source-confirmed against codex-rs 0.179/0.180; not yet driven end-to-end; see note) | ❌ | ❌ |
 | `done` (working → idle → unfocused) | ✅ | ✅ (derives from Stop — verified e2e) | 🧪 (depends on `AfterAgent`) | 🧪 (depends on `session.idle`) |
 | Subagent in-flight `· N agents` badge | ✅ (Task/Agent subagents only — Workflow-tool agents get their own chip, see note) | ❌ (side-channel is Claude-only by construction; Codex's hook payload carries no subagent id — see note) | ❌ adapter (not subscribed) | ❌ adapter (not surfaced) |
 | **Auto-approve** |||||
@@ -223,7 +224,84 @@ tab never showed a status. Handling:
   conversation. A `/new` or in-TUI resume inside a `codex resume <id>` tab is not
   followed (argv still names the old id). After a window reload (not an app
   restart) a still-running shared-server session shows nothing until its next
-  hook. Not yet verified on Windows.
+  hook. Not yet verified on Windows. **The status itself is no longer lost in
+  these cases** — the terminal report below covers it — and the opt-in title
+  item below routes the hook lines too.
+
+**Codex status from the terminal — OSC 7501 (2026-12-25, layer 1, default).**
+Since rust-v0.179 the codex TUI reports its state to the terminal it runs in:
+`ESC ] 7501 ; state=<idle|working|blocked|done|error>:app=codex[:kind=permission|question|auth][:id=<dialog>] ESC \`,
+and `state=clear` on exit, on `^Z` and before handing the screen to an editor
+(codex-rs `tui/src/terminal_program_status.rs`, state logic
+`chatwidget/status_surfaces.rs desired_program_status`). It describes the thread
+the TUI DISPLAYS, is written by the TUI itself into its own pty — so it always
+belongs to the tab it arrives in, whoever hosts the session — and needs no
+config (only a tty). Codex writes a report only when it changes. `done` = a
+turn finished and no key has been pressed since; `error` = the turn failed or
+was interrupted; both become `idle` on the next key. Records with an `id` are
+startup dialogs (trust folder, hook review, update) on top of the chat.
+- Captured by the terminal session's OSC processor (`tabby-terminal`
+  `oscProcessing.ts`, next to OSC 7 / 9;4; the sequence is consumed) and parsed
+  as `key=value` fields split on `:`, unknown keys ignored, `app=codex` required
+  (`codex-terminal-status.ts`). No prose is read.
+- Only reports that arrived since the current codex process appeared in the
+  tab count (same generation clock as the hook snapshot gate), so a crashed
+  codex's last report never shows on the next one; a root `clear` drops
+  everything; tab close drops it with the session.
+- **Merge with hooks** (`mergeCodexTerminalStatus`): no usable hook snapshot →
+  the report decides (`blocked` → `needs_permission`, with "question" /
+  "sign in" wording for `kind=question` / `kind=auth`; `working` → `working`;
+  `idle`/`done`/`error` → `idle`, the sidebar draws `done` from unread state as
+  for hooks). With a hook snapshot, hooks win and the report may only raise
+  attention: hook `needs_permission` is kept as is; report `blocked` →
+  `needs_permission`, except `blocked:question` while the hook layer shows the
+  async-question badge (the "unanswered questions" case stays badge-only by
+  design); report `working` → `working` (hooks lag or did not follow `/new`); a
+  report `idle`/`done`/`error` never lowers a hook `working` (subagents, hook
+  stream). Subagent counts, the `? N` badge, model and tokens still come only
+  from hooks. Everything goes through the same idle-stability gate and the
+  same TabState status, so desktop notifications, the Dock badge, sort order
+  and mobile-bridge messages fire once per transition as before. A
+  `needs_permission` taken from the report means the prompt is on screen now
+  (a prompt auto-approve resolved never reaches the screen), so its desktop
+  notification is not suppressed while auto-approve is on.
+- Local tabs only: an SSH tab running codex remotely has no local codex
+  process, so it shows no codex status.
+
+**Opt-in: codex thread id in the terminal title (layer 2, detection only).**
+GlanceTerm never edits codex's config. If you add the `thread-id` item (alias
+`session-id`) to codex's terminal title in YOUR OWN `~/.codex/config.toml`:
+
+```toml
+[tui]
+terminal_title = ["activity", "thread-name", "project-name", "thread-id"]
+```
+
+(the first three are codex's defaults — keep whatever items you already have
+and append `"thread-id"`), codex writes
+the displayed thread's id, cut to 29 characters + `...`, into the window title.
+It updates on `/new`, `/resume` and fork (not while parked in the agents
+overview). GlanceTerm then:
+- reads the 29-character prefix from each codex tab's title (OSC 0/2, UUID
+  shape only), replaced when it changes, ignored once that codex is gone. A
+  whole UUID standing alone between separators is read too (codex's `thread-title`
+  item shows the full id while the thread has no name — but switches to the
+  name once it has one, so use `thread-id`);
+- strips that item and its separator from the displayed tab title;
+- routes shared-server hook lines by it (rule 3 next to rule 1 above: exact
+  prefix match on `session_id`). A title showing another thread also overrides
+  the argv rule, so after `/new` in a `codex resume <id>` tab the new thread's
+  lines reach the tab and the old thread's no longer do. Several tabs showing
+  the same thread all get its lines, as with rule 1 (each really shows it);
+  two different sessions sharing a 29-character prefix is not a practical
+  concern. Held lines are delivered as soon as the title binding appears;
+- keeps the `codex-bound/<session_id>` grant file for a title-bound session
+  once a hook line has shown its full id, so auto-approve / relay work for it.
+  The first PermissionRequest of a brand-new thread may race that write (as
+  with the in-process rule) and is then left to codex.
+Without the item everything above still works except hook-level detail (model,
+tokens, question badge, auto-approve) for a plain `codex` / `/new` on the
+shared server — the OSC 7501 status covers the status itself.
 
 **Subagent / monitor / bg side-channel is Claude-only (2026-06-11).** The
 `liveAgentIds` / `liveMonitorTaskIds` / `pendingBgArrivals` machinery in

@@ -56,9 +56,24 @@ export class OSCProcessor extends SessionMiddleware {
     get cwdReported$ (): Observable<string> { return this.cwdReported }
     get copyRequested$ (): Observable<string> { return this.copyRequested }
     get progressReported$ (): Observable<number | null> { return this.progressReported }
+    /** Raw payload of each OSC 7501 program-status report (everything after
+     *  `7501;`, e.g. `state=working:app=codex`). The sequence is consumed. */
+    get programStatusReported$ (): Observable<string> { return this.programStatusReported }
+    /** Raw text of each OSC 0 / OSC 2 window-title report, before
+     *  {@link titleFilter}. The sequence itself still reaches the terminal. */
+    get titleReported$ (): Observable<string> { return this.titleReported }
+
+    /**
+     * Optional rewrite of an OSC 0 / OSC 2 title before it reaches the
+     * terminal (and so the tab title). Return the title unchanged to pass the
+     * original bytes through untouched.
+     */
+    titleFilter: ((title: string) => string) | null = null
 
     private cwdReported = new Subject<string>()
     private progressReported = new Subject<number | null>()
+    private programStatusReported = new Subject<string>()
+    private titleReported = new Subject<string>()
     private buffer: Buffer | null = null
     private copyRequested = new Subject<string>()
 
@@ -158,6 +173,22 @@ export class OSCProcessor extends SessionMiddleware {
                 if (progress !== undefined) {
                     this.progressReported.next(progress)
                 }
+            } else if (oscCode === 7501 && oscCodeString === '7501') {
+                // Program status report (codex-cli: `state=…:app=codex…`).
+                // Parsed by the consumer; nothing for the terminal to draw.
+                this.programStatusReported.next(oscParams.join(';'))
+            } else if ((oscCode === 0 || oscCode === 2) && /^[02]$/.test(oscCodeString)) {
+                const title = oscParams.join(';')
+                this.titleReported.next(title)
+                const rewritten = this.titleFilter ? this.titleFilter(title) : title
+                if (rewritten !== title) {
+                    processedData.push(Buffer.concat([
+                        Buffer.from(`\x1b]${oscCodeString};${rewritten}`),
+                        foundSuffix[0],
+                    ]))
+                } else {
+                    processedData.push(data.subarray(prefixIndex, foundSuffix[1] + foundSuffix[0].length))
+                }
             } else {
                 processedData.push(data.subarray(prefixIndex, foundSuffix[1] + foundSuffix[0].length))
             }
@@ -176,6 +207,8 @@ export class OSCProcessor extends SessionMiddleware {
         this.cwdReported.complete()
         this.copyRequested.complete()
         this.progressReported.complete()
+        this.programStatusReported.complete()
+        this.titleReported.complete()
         super.close()
     }
 }

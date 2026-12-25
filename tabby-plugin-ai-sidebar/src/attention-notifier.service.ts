@@ -176,7 +176,10 @@ export class AttentionNotifierService implements OnDestroy {
         // notification — no popup, no sound — for permission events
         // while auto-approve is enabled. Ready / done notifications
         // are unaffected.
-        if (kind === NotifyKind.Permission && this.config.store?.ai?.autoApprovePermissions === true) {
+        // Exception: a prompt codex reports on its own screen (OSC 7501
+        // `blocked`, attentionFromTerminal) is one auto-approve did NOT
+        // resolve — a resolved one never reaches the screen.
+        if (kind === NotifyKind.Permission && this.config.store?.ai?.autoApprovePermissions === true && !s.attentionFromTerminal) {
             return
         }
 
@@ -223,7 +226,7 @@ export class AttentionNotifierService implements OnDestroy {
         const title = [num, folder].filter(Boolean).join(' ') || 'GlanceTerm'
 
         const subline = kind === NotifyKind.Permission
-            ? (s.questionBlocking ? 'asking you a question' : 'permission required')
+            ? (s.questionBlocking ? 'asking you a question' : s.authBlocking ? 'sign-in required' : 'permission required')
             : 'ready for next prompt'
         const status = `${s.aiTool ? s.aiTool + ' · ' : ''}${subline}`
 

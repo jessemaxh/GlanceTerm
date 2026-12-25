@@ -263,6 +263,10 @@ export interface CodexTabInfo {
     inProcess: boolean
     /** Pid of the tab's codex process (as detected), or null. */
     pid: number | null
+    /** 29-char thread-id prefix shown in the tab's terminal title (codex's
+     *  opt-in `thread-id` title item; follows `/new` / `/resume`). Absent or
+     *  null when the title has none. */
+    titleThreadPrefix?: string | null
 }
 
 /** Per-tab snapshot the rest of the plugin consumes. */
@@ -294,6 +298,21 @@ export interface HookSnapshot {
 const TAB_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 export { SHARED_CODEX_LOG, SHARED_CODEX_LOG_MAX_BYTES }
+
+/**
+ * Whether a codex tab's TUI displays session `sid`, by structural evidence:
+ * its terminal title shows the session's thread-id prefix (opt-in title
+ * item; it follows `/new` and `/resume`), or — when the title shows no
+ * thread id — its argv is `codex resume <sid>`. A title showing a DIFFERENT
+ * thread overrides the argv: the TUI has moved on from the session it was
+ * started with.
+ */
+export function codexTabShowsSession (info: CodexTabInfo, sid: string): boolean {
+    if (!sid) return false
+    const prefix = info.titleThreadPrefix
+    if (prefix) return sid.startsWith(prefix)
+    return info.sessionId === sid
+}
 /** A shared codex line that no tab can take yet (its session is not bound) is
  *  held this long, in case a binding appears — e.g. the process scan that sees
  *  `codex resume <id>` runs a moment after the session's first hooks. Then it
@@ -303,6 +322,10 @@ export const HELD_CODEX_LINES_PER_SESSION = 200
 export const HELD_CODEX_SESSIONS_MAX = 32
 /** Most sessions remembered as hosted in-process by a tab. */
 const INPROC_CODEX_SESSIONS_MAX = 64
+/** Full session ids of recent shared codex lines, kept so a title-bound tab
+ *  (which shows only a 29-char prefix) can be mapped to the session's
+ *  codex-bound grant file. */
+const KNOWN_CODEX_SESSIONS_MAX = 64
 /** On a watcher's first read of the shared codex log, only this many bytes
  *  from its end are read (the file can hold up to 2 × the handler's cap). */
 export const SHARED_CODEX_COLD_TAIL_BYTES = 256 * 1024
@@ -1340,6 +1363,9 @@ export class HookWatcherService implements OnDestroy {
     /** Shared codex lines no tab could take yet, by session id (bounded; see
      *  HELD_CODEX_LINE_MS). */
     private readonly heldCodexLines = new Map<string, HookStatusFile[]>()
+    /** Session ids seen on shared codex lines this run (insertion-ordered by
+     *  last sighting, bounded by KNOWN_CODEX_SESSIONS_MAX). */
+    private readonly knownCodexSessions = new Set<string>()
     /** Bytes of {@link SHARED_CODEX_LOG} already read, and the inode they were
      *  read from (the handler renames the file to `.1` past its cap). */
     private sharedCodexOffset = 0
@@ -2983,7 +3009,16 @@ export class HookWatcherService implements OnDestroy {
      *
      *   1. Open tabs whose codex TUI argv is `codex resume <this id>` and that
      *      do not run it with `--no-daemon` (an in-process codex's own lines
-     *      never come through the shared log).
+     *      never come through the shared log) — unless the tab's terminal
+     *      title shows ANOTHER thread id (the TUI has moved on, `/new`).
+     *   3. Open tabs (not `--no-daemon`) whose terminal title shows this
+     *      session's thread id (codex's opt-in `thread-id` title item: the
+     *      first 29 chars of the id, exact prefix match). Joined with rule 1:
+     *      both say "this TUI displays this session". Several tabs showing the
+     *      same thread all get the line, as with rule 1 — each really shows
+     *      that thread (two TUIs attached to it), and a 29-char prefix of
+     *      two different sessions colliding is not a practical concern
+     *      (the random part alone is ~46 bits).
      *   2. Else the tab whose in-process codex (same pid as now) wrote a line
      *      for this session.
      *
@@ -2996,7 +3031,8 @@ export class HookWatcherService implements OnDestroy {
         if (!live || !codexTabs || !sid) return []
         const bound: string[] = []
         for (const [tabId, info] of codexTabs) {
-            if (info.sessionId === sid && !info.inProcess && live.has(tabId)) bound.push(tabId)
+            if (info.inProcess || !live.has(tabId)) continue
+            if (codexTabShowsSession(info, sid)) bound.push(tabId)
         }
         if (bound.length) return bound
         const inproc = this.inprocCodexSession.get(sid)
@@ -3024,6 +3060,7 @@ export class HookWatcherService implements OnDestroy {
         if ((parsed.ts || 0) * 1000 < this.startupTs) return false
         const adapter = this.registry.forTool('codex')
         if (!adapter) return false
+        this.noteCodexSession(parsed.session_id || '')
         const targets = this.codexTargetsFor(parsed)
         if (!targets.length) {
             this.holdCodexLine(parsed)
@@ -3075,14 +3112,45 @@ export class HookWatcherService implements OnDestroy {
         return changed
     }
 
-    /** Sessions bound to an open tab by rule 1 or 2 of codexTargetsFor. */
+    /** Remember a shared line's full session id (see knownCodexSessions).
+     *  A newly seen id that a tab's title already shows gets its grant file
+     *  right away. */
+    private noteCodexSession (sid: string): void {
+        if (!sid || !CODEX_SESSION_FILE_RE.test(sid)) return
+        const isNew = !this.knownCodexSessions.has(sid)
+        this.knownCodexSessions.delete(sid)
+        this.knownCodexSessions.add(sid)
+        while (this.knownCodexSessions.size > KNOWN_CODEX_SESSIONS_MAX) {
+            this.knownCodexSessions.delete(this.knownCodexSessions.values().next().value!)
+        }
+        if (isNew && this.codexTabs) {
+            for (const info of this.codexTabs.values()) {
+                if (info.titleThreadPrefix && sid.startsWith(info.titleThreadPrefix)) {
+                    this.syncCodexBoundFiles()
+                    break
+                }
+            }
+        }
+    }
+
+    /** Sessions bound to an open tab by rule 1, 3 or 2 of codexTargetsFor.
+     *  A title binding (rule 3) knows only a prefix, so it covers the full
+     *  session ids seen on shared lines this run. */
     private boundCodexSessions (): Map<string, string> {
         const out = new Map<string, string>()
         const live = this.lastKnownLiveTabIds
         const codexTabs = this.codexTabs
         if (!live || !codexTabs) return out
         for (const [tabId, info] of codexTabs) {
-            if (info.sessionId && !info.inProcess && live.has(tabId) && !out.has(info.sessionId)) out.set(info.sessionId, tabId)
+            if (info.sessionId && !info.inProcess && live.has(tabId) && !out.has(info.sessionId)
+                && codexTabShowsSession(info, info.sessionId)) out.set(info.sessionId, tabId)
+        }
+        for (const [tabId, info] of codexTabs) {
+            const prefix = info.titleThreadPrefix
+            if (!prefix || info.inProcess || !live.has(tabId)) continue
+            for (const sid of this.knownCodexSessions) {
+                if (!out.has(sid) && sid.startsWith(prefix)) out.set(sid, tabId)
+            }
         }
         for (const [sid, b] of this.inprocCodexSession) {
             const info = codexTabs.get(b.tabId)
