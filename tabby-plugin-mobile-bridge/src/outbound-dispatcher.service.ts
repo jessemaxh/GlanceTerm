@@ -261,7 +261,9 @@ export class OutboundDispatcherService implements OnDestroy {
         const label = s.aiTool ?? 'agent'
         const body =
             event === 'needs_permission'
-                ? (s.questionBlocking ? `${label} is asking you a question — check the desktop` : `${label} needs permission — check the desktop`)
+                ? (s.questionBlocking ? `${label} is asking you a question — check the desktop`
+                    : s.authBlocking ? `${label} needs you to sign in — check the desktop`
+                    : `${label} needs permission — check the desktop`)
             : event === 'task_completed' ? `${label} finished — ready for next prompt`
             : `${label} started`
         void this.dispatch(s, event, body)

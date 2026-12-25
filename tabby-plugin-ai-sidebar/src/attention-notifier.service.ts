@@ -57,6 +57,8 @@ export type NotifyKind = typeof NotifyKind[keyof typeof NotifyKind]
 @Injectable({ providedIn: 'root' })
 export class AttentionNotifierService implements OnDestroy {
     private prevStatus = new WeakMap<object, TabStatus>()
+    /** Last emission's `attentionFromTerminal`, per tab. */
+    private prevFromTerminal = new WeakMap<object, boolean>()
     private sub?: Subscription
     /** Skip the very first emission — every tab "transitions" into its first state. */
     private bootstrapped = false
@@ -113,9 +115,25 @@ export class AttentionNotifierService implements OnDestroy {
             const key = s.innerTab as unknown as object
             const prev = this.prevStatus.get(key)
             this.prevStatus.set(key, s.status)
+            const prevFromTerminal = this.prevFromTerminal.get(key) ?? false
+            this.prevFromTerminal.set(key, !!s.attentionFromTerminal)
 
             if (!this.bootstrapped) continue
-            if (prev === s.status) continue
+            if (prev === s.status) {
+                // Codex runs PermissionRequest hooks BEFORE it shows the
+                // prompt, so the hook line can set needs_permission first.
+                // Under auto-approve that hook-only state is muted (see
+                // fire()); if codex then reports the prompt on its own screen
+                // (attentionFromTerminal turns true while the row stays
+                // needs_permission), auto-approve did not resolve it — notify
+                // now, once. With auto-approve off the first transition
+                // already notified.
+                if (s.status === TabStatus.NeedsPermission && s.attentionFromTerminal && !prevFromTerminal
+                    && this.config.store?.ai?.autoApprovePermissions === true) {
+                    this.fire(s, NotifyKind.Permission)
+                }
+                continue
+            }
 
             // Permission state: fire immediately.
             if (s.status === TabStatus.NeedsPermission && prev !== TabStatus.NeedsPermission) {
@@ -176,7 +194,10 @@ export class AttentionNotifierService implements OnDestroy {
         // notification — no popup, no sound — for permission events
         // while auto-approve is enabled. Ready / done notifications
         // are unaffected.
-        if (kind === NotifyKind.Permission && this.config.store?.ai?.autoApprovePermissions === true) {
+        // Exception: a prompt codex reports on its own screen (OSC 7501
+        // `blocked`, attentionFromTerminal) is one auto-approve did NOT
+        // resolve — a resolved one never reaches the screen.
+        if (kind === NotifyKind.Permission && this.config.store?.ai?.autoApprovePermissions === true && !s.attentionFromTerminal) {
             return
         }
 
@@ -223,7 +244,7 @@ export class AttentionNotifierService implements OnDestroy {
         const title = [num, folder].filter(Boolean).join(' ') || 'GlanceTerm'
 
         const subline = kind === NotifyKind.Permission
-            ? (s.questionBlocking ? 'asking you a question' : 'permission required')
+            ? (s.questionBlocking ? 'asking you a question' : s.authBlocking ? 'sign-in required' : 'permission required')
             : 'ready for next prompt'
         const status = `${s.aiTool ? s.aiTool + ' · ' : ''}${subline}`
 

@@ -2458,7 +2458,7 @@ export class AiSidebarComponent implements OnInit, OnDestroy {
     statusLabel (s: TabState): string {
         switch (this.effStatus(s)) {
             case TabStatus.Working:          return 'working'
-            case TabStatus.NeedsPermission:  return s.questionBlocking ? 'question' : 'needs you'
+            case TabStatus.NeedsPermission:  return s.questionBlocking ? 'question' : s.authBlocking ? 'sign in' : 'needs you'
             case TabStatus.Done:             return 'done'
             case TabStatus.Idle:             return 'ready'
             case TabStatus.NoAi:             return 'shell'
@@ -2477,6 +2477,9 @@ export class AiSidebarComponent implements OnInit, OnDestroy {
         const eff = this.effStatus(s)
         if (eff === TabStatus.NeedsPermission && s.questionBlocking) {
             return `${s.title} — ${this.toolTag(s.aiTool)} is asking you a question — answer in the tab`
+        }
+        if (eff === TabStatus.NeedsPermission && s.authBlocking) {
+            return `${s.title} — ${this.toolTag(s.aiTool)} needs you to sign in — open the tab`
         }
         return `${s.title} — ${a11y[eff] || eff}`
     }

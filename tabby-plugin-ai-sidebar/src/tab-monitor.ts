@@ -71,6 +71,7 @@ export function withTimeout<T> (p: Promise<T>, timeoutMs: number, fallback: T): 
 import { HookAdapterRegistry } from './hook-adapters/registry'
 import { HookWatcherService, HookSnapshot, CodexTabInfo } from './hook-watcher.service'
 import { codexArgvHasNoDaemon, codexArgvSessionId } from './codex-routing'
+import { CodexTerminalSignals, mergeCodexTerminalStatus, stripCodexTitleThreadId } from './codex-terminal-status'
 import { HookInstallerService } from './hook-installer.service'
 import { UsageTrackerService } from './usage-tracker.service'
 
@@ -292,6 +293,11 @@ export function resolveModel (
  * bound that session's in-process lines to this tab's current codex pid).
  * Unusable → treated as no snapshot: "awaiting first event", with model and
  * tokens from the argv session's rollout when there is one.
+ *
+ * When the tab's terminal title carries codex's opt-in thread-id item
+ * (`titlePrefix`), it names the thread the TUI shows NOW (it follows `/new`,
+ * `/resume`, fork): a snapshot of any other session is unusable, and one of
+ * that session counts as the argv session would.
  */
 export function codexSnapshotUsable (
     snap: { sessionId: string | null, eventAt: number },
@@ -299,8 +305,20 @@ export function codexSnapshotUsable (
     /** The snapshot's session is hosted by the tab's own codex process. */
     inProcess: boolean,
     since: number,
+    /** 29-char thread-id prefix from the tab's title, if any. */
+    titlePrefix: string | null = null,
 ): boolean {
     const stale = snap.eventAt < since
+    if (titlePrefix && snap.sessionId) {
+        if (!snap.sessionId.startsWith(titlePrefix)) {
+            // As without a title: the tab's own in-process codex may still
+            // report another session for a moment (after `/new`, or while
+            // the TUI shows a subagent thread — codex hook lines carry the
+            // ROOT thread as session_id).
+            return inProcess && !stale
+        }
+        return !stale || snap.sessionId === argvSessionId
+    }
     const mismatch = !!argvSessionId && !!snap.sessionId && snap.sessionId !== argvSessionId
     if (mismatch && (!inProcess || stale)) {
         return false
@@ -605,6 +623,21 @@ export interface TabState {
      *  the row is needs_permission because of a question, not a permission
      *  prompt. Lets the label and notifications use question wording. */
     questionBlocking: boolean
+    /** True while codex waits for the user to sign in (OSC 7501
+     *  `blocked:auth`): the row is needs_permission for a login, not a
+     *  permission prompt. Optional: absent = false. */
+    authBlocking?: boolean
+    /**
+     * True when the row is needs_permission AND codex's own terminal report
+     * (OSC 7501) says `blocked`: the prompt is on screen now. A prompt auto-approve
+     * resolved never reaches the screen, so notifications are not suppressed
+     * for it under auto-approve. Optional: absent = false.
+     */
+    attentionFromTerminal?: boolean
+    /** Codex only: the 29-char thread-id prefix in the tab's terminal title
+     *  (opt-in `thread-id` title item), for routing shared hook lines.
+     *  Optional: absent = none. */
+    codexTitleThreadPrefix?: string | null
     /**
      * Active model id for this tab's agent, if known (e.g. `claude-opus-4-8`,
      * `gpt-5.5`). Sidebar renders it next to the agent tag. Null when unknown
@@ -825,6 +858,13 @@ export class TabMonitor implements OnDestroy {
     private agentGen = new WeakMap<BaseTabComponent, { pid: number; seenAt: number }>()
     /** See CodexProcessGen / codexSnapshotUsable. */
     private codexGen = new CodexProcessGen()
+    /** Codex status (OSC 7501) and title thread id read from each tab's own
+     *  terminal output — see codex-terminal-status.ts. A change re-ticks. */
+    private codexTerm = new CodexTerminalSignals(() => { void this.tick() })
+    /** Tabs where the last tick saw codex — to notice it leaving. */
+    private codexSeen = new WeakMap<BaseTabComponent, boolean>()
+    /** Start of the current tick's process scan (ms); ticks never overlap. */
+    private tickScanAt = 0
     /**
      * Per-tab map of `child pid → first-seen wall-clock ms` for the immediate
      * descendants of the tab's `aiPid`. Entries age in by being observed on
@@ -943,6 +983,9 @@ export class TabMonitor implements OnDestroy {
         this.busy = true
         try {
             const tabs = this.collectTerminalTabs()
+            // When this tick's process scan starts: anything a tab's terminal
+            // reported after it may come from a process the scan missed.
+            this.tickScanAt = Date.now()
             // Build the process-tree snapshot ONCE per tick. All per-tab
             // ancestor walks become memory lookups against this map instead
             // of one synchronous `ps -p` per step. See ProcessTreeSnapshot
@@ -981,6 +1024,7 @@ export class TabMonitor implements OnDestroy {
                             sessionId: codexArgvSessionId(st.aiCommandLine),
                             inProcess: codexArgvHasNoDaemon(st.aiCommandLine),
                             pid: st.aiPid,
+                            titleThreadPrefix: st.codexTitleThreadPrefix ?? null,
                         })
                     }
                 }
@@ -1279,7 +1323,32 @@ export class TabMonitor implements OnDestroy {
         // True once a usable hook snapshot backs this row (codex question badge gate).
         let questionSnapUsable = false
 
-        const codexSince = this.codexGen.observe(t.inner, aiTool === 'codex' ? aiPid : null, Date.now())
+        // `now` = when this tick's process scan started, not this moment: a
+        // codex that started after the scan (so was not seen) and already
+        // reported must not be dated after its own reports.
+        const codexSince = this.codexGen.observe(t.inner, aiTool === 'codex' ? aiPid : null, this.tickScanAt || Date.now())
+        // Codex's own terminal reports (OSC 7501 status, opt-in title thread
+        // id). Only those that arrived since the current codex process
+        // appeared count — older ones are a previous codex's.
+        this.codexTerm.attach(sess)
+        if (this.codexTerm.setCodexActive(sess, aiTool === 'codex')) {
+            // Codex was just detected: a title it wrote before that still
+            // shows the thread-id item (the filter strips only while codex
+            // runs) — strip it now.
+            const inner = t.inner
+            const stripped = typeof inner.title === 'string' ? stripCodexTitleThreadId(inner.title) : inner.title
+            if (stripped !== inner.title && !inner.customTitle) {
+                inner.setTitle(stripped)
+            }
+        }
+        if (aiTool !== 'codex' && this.codexSeen.get(t.inner)) {
+            this.codexTerm.codexLeft(sess, this.tickScanAt || Date.now())
+        }
+        this.codexSeen.set(t.inner, aiTool === 'codex')
+        const codexTerm = aiTool === 'codex' ? this.codexTerm.statusFor(sess, codexSince) : null
+        const codexTitlePrefix = aiTool === 'codex' ? this.codexTerm.titlePrefixFor(sess, codexSince) : null
+        let questionBlockingFromTerm = false
+        let authBlocking = false
         if (!aiTool) {
             status = TabStatus.NoAi
             // Agent process died (or never existed): clear any side-channel
@@ -1327,6 +1396,7 @@ export class TabMonitor implements OnDestroy {
                     codexArgvId,
                     codexArgvHasNoDaemon(aiCommandLine) || this.hooks.isCodexSessionInProcess(tabId!, rawSnap.sessionId),
                     codexSince,
+                    codexTitlePrefix,
                 )
                 ? null
                 : rawSnap
@@ -1399,7 +1469,21 @@ export class TabMonitor implements OnDestroy {
                     tabId ? this.hooks.getSubagentInFlight(tabId) : 0,
                     tabId ? this.hooks.getWorkflowStartedAt(tabId) !== null : false,
                 )
-                status = this.applyIdleGate(t.inner, rawStatus, snap.eventAt)
+                let gateStatus: TabStatus = rawStatus
+                let gateAt = snap.eventAt
+                if (codexTerm && tabId) {
+                    // Hooks first; the terminal report can only raise
+                    // attention (see mergeCodexTerminalStatus).
+                    const merged = mergeCodexTerminalStatus(
+                        { status: rawStatus, eventAt: snap.eventAt, questionState: this.hooks.getQuestionBadge(tabId)?.state ?? null },
+                        codexTerm,
+                    )!
+                    gateStatus = merged.status as TabStatus
+                    gateAt = merged.eventAt
+                    questionBlockingFromTerm = merged.questionBlocking
+                    authBlocking = merged.authBlocking
+                }
+                status = this.applyIdleGate(t.inner, gateStatus, gateAt)
                 lastActiveMs = Math.max(0, Date.now() - snap.eventAt)
                 this.maybeProbeTranscriptInterrupt(t.inner, tabId, snap, status)
             } else {
@@ -1411,6 +1495,16 @@ export class TabMonitor implements OnDestroy {
                 // mark awaitingFirstEvent so UI can hint that to the user.
                 status = TabStatus.Idle
                 awaitingFirstEvent = true
+                // No usable hook snapshot (e.g. a plain `codex` attached to
+                // the shared server, whose hooks cannot be routed): codex's
+                // own OSC 7501 report gives the coarse status.
+                const merged = mergeCodexTerminalStatus(null, codexTerm)
+                if (merged) {
+                    status = this.applyIdleGate(t.inner, merged.status as TabStatus, merged.eventAt)
+                    lastActiveMs = Math.max(0, Date.now() - merged.eventAt)
+                    questionBlockingFromTerm = merged.questionBlocking
+                    authBlocking = merged.authBlocking
+                }
                 // A resumed codex sends its first hook only with its first
                 // turn, so until then the row would have no model or tokens.
                 // Its TUI argv names the session (`codex resume <id>`), and the
@@ -1492,7 +1586,12 @@ export class TabMonitor implements OnDestroy {
             questionState: question?.state ?? null,
             questionCount: question?.count ?? 0,
             questionTitles: question?.titles ?? [],
-            questionBlocking: question?.blocking ?? false,
+            questionBlocking: (question?.blocking ?? false) || (status === TabStatus.NeedsPermission && questionBlockingFromTerm),
+            authBlocking: status === TabStatus.NeedsPermission && authBlocking,
+            // Codex shows a prompt on its own screen right now (whichever
+            // source set needs_permission) — see TabState doc.
+            attentionFromTerminal: status === TabStatus.NeedsPermission && codexTerm?.state === 'blocked',
+            codexTitleThreadPrefix: codexTitlePrefix,
             model,
             tokensIn,
             tokensCacheRead,
