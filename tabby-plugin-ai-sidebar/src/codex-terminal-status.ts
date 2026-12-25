@@ -153,6 +153,18 @@ export class CodexTerminalState {
         this.root = null
         this.dialogs.clear()
     }
+
+    /** Drop records that arrived before `t` (ms). */
+    dropBefore (t: number): void {
+        if (this.root && this.root.at < t) {
+            this.root = null
+        }
+        for (const [id, rec] of [...this.dialogs]) {
+            if (rec.at < t) {
+                this.dialogs.delete(id)
+            }
+        }
+    }
 }
 
 // ── Terminal title: opt-in thread-id item ──────────────────────────────────
@@ -162,25 +174,34 @@ export class CodexTerminalState {
 export const CODEX_TITLE_THREAD_PREFIX_LEN = 29
 
 const UUID_PREFIX = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{5}'
-/** The item as codex writes it: a 29-char UUID prefix + "...", bounded by
- *  start / end / a space. */
-const TRUNCATED_RE = new RegExp(`(?:^|(?<= ))(${UUID_PREFIX})\\.\\.\\.(?= |$)`)
-/** A whole UUID as its own segment — codex's `thread-title` item shows the
- *  full id while the thread has no name (and the name once it has one).
- *  Detection only: never stripped. */
-const FULL_RE = new RegExp(`(?:^|(?<= ))(${UUID_PREFIX})[0-9a-f]{7}(?= |$)`)
+/** The item as codex's `thread-id` title item writes it: a 29-char UUID
+ *  prefix + "...", bounded by start / end / a space. Only this shape is
+ *  accepted. A whole UUID is NOT: codex's default `thread-name` item can be a
+ *  bare UUID (a model-written thread title, or the first prompt as fallback),
+ *  so it is not evidence of which thread is shown. */
+const TRUNCATED_RE = new RegExp(`(?:^|(?<= ))(${UUID_PREFIX})\\.\\.\\.(?= |$)`, 'g')
 
-/**
- * The 29-char thread-id prefix in a codex terminal title, or null. Matches
- * the truncated item codex writes (`<29 chars>...`), or a full lowercase UUID
- * standing alone between separators.
- */
-export function parseCodexTitleThreadPrefix (title: string | null | undefined): string | null {
+/** The single thread-id item in `title`, or null when there is none or more
+ *  than one (other items — git branch, directory — are cut to the same
+ *  32-char shape, so two candidates are ambiguous and neither is trusted). */
+function findThreadIdItem (title: string | null | undefined): { prefix: string, index: number, length: number } | null {
     if (!title || title.length > 1024) {
         return null
     }
-    const m = TRUNCATED_RE.exec(title) ?? FULL_RE.exec(title)
-    return m ? m[1] : null
+    const matches = [...title.matchAll(TRUNCATED_RE)]
+    if (matches.length !== 1) {
+        return null
+    }
+    const m = matches[0]
+    return { prefix: m[1], index: m.index ?? 0, length: m[0].length }
+}
+
+/**
+ * The 29-char thread-id prefix in a codex terminal title (`<29 chars>...`),
+ * or null — also null when more than one segment has that shape.
+ */
+export function parseCodexTitleThreadPrefix (title: string | null | undefined): string | null {
+    return findThreadIdItem(title)?.prefix ?? null
 }
 
 /** Join the text around a removed item, dropping one separator next to it. */
@@ -201,26 +222,19 @@ function joinAround (before: string, after: string): string {
 }
 
 /**
- * The title without codex's truncated thread-id item and the separator next
- * to it (" | ", or the single space codex uses beside the spinner). A full
- * UUID is left in place (it may be a legitimate part of another program's
- * title). A title that was only the item becomes "codex".
+ * The title without codex's thread-id item and the separator next to it
+ * (" | ", or the single space codex uses beside the `activity` spinner).
+ * Unchanged when there is no such item or more than one candidate. A title
+ * that was only the item becomes "codex". Callers apply it only while the
+ * tab runs codex.
  */
 export function stripCodexTitleThreadId (title: string): string {
-    if (!title || title.length > 1024) {
-        return title
-    }
-    const m = TRUNCATED_RE.exec(title)
+    const m = findThreadIdItem(title)
     if (!m) {
         return title
     }
-    const start = m.index
-    const end = start + m[0].length
-    const before = title.slice(0, start)
-    const after = title.slice(end)
-    return joinAround(before, after) || 'codex'
+    return joinAround(title.slice(0, m.index), title.slice(m.index + m.length)) || 'codex'
 }
-
 
 // ── Merge with hook-derived state ──────────────────────────────────────────
 
@@ -330,7 +344,17 @@ interface SessionLike {
 
 interface SessionSignals {
     status: CodexTerminalState
+    /** `at` = last title carrying this prefix (refreshed on every one). */
     title: { prefix: string, at: number } | null
+    /** Codex wrote a root `clear` (exit, ^Z, editor hand-off) and has not
+     *  reported since: titles without the item (the editor's, the shell's)
+     *  do not drop the prefix — codex does not rewrite an unchanged title
+     *  when it takes the screen back. Dropped for good on codex exit
+     *  ({@link CodexTerminalSignals.codexLeft}). */
+    handedOff: boolean
+    /** The tab runs codex now (set by TabMonitor) — the title filter strips
+     *  only then. */
+    codexActive: boolean
 }
 
 /**
@@ -355,28 +379,69 @@ export class CodexTerminalSignals {
         if (!osc.programStatusReported$ && !osc.titleReported$) {
             return
         }
-        const sig: SessionSignals = { status: new CodexTerminalState(), title: null }
+        const sig: SessionSignals = { status: new CodexTerminalState(), title: null, handedOff: false, codexActive: false }
         this.sessions.set(s as object, sig)
         osc.programStatusReported$?.subscribe(payload => {
             const r = parseOsc7501(payload)
-            if (r && sig.status.apply(r, this.now())) {
+            if (!r) {
+                return
+            }
+            if (r.id === null) {
+                sig.handedOff = r.op === 'clear'
+            }
+            if (sig.status.apply(r, this.now())) {
                 this.onChange()
             }
         })
         osc.titleReported$?.subscribe(title => {
             const prefix = parseCodexTitleThreadPrefix(title)
-            if ((prefix ?? null) !== (sig.title?.prefix ?? null)) {
-                sig.title = prefix ? { prefix, at: this.now() } : null
+            if (!prefix && sig.handedOff) {
+                return
+            }
+            const changed = (prefix ?? null) !== (sig.title?.prefix ?? null)
+            sig.title = prefix ? { prefix, at: this.now() } : null
+            if (changed) {
                 this.onChange()
             }
         })
         if (osc.titleReported$) {
-            osc.titleFilter = stripCodexTitleThreadId
+            osc.titleFilter = (title: string) => sig.codexActive ? stripCodexTitleThreadId(title) : title
         }
         s.closed$?.subscribe(() => {
             sig.status.clear()
             sig.title = null
+            sig.handedOff = false
         })
+    }
+
+    /**
+     * TabMonitor's per-tick view of whether the tab runs codex. Strips the
+     * item only while it does. Returns true when codex just became active
+     * (the caller may then strip a title codex wrote before detection).
+     */
+    setCodexActive (session: unknown, active: boolean): boolean {
+        const sig = session ? this.sessions.get(session as object) : undefined
+        if (!sig || sig.codexActive === active) {
+            return false
+        }
+        sig.codexActive = active
+        return active
+    }
+
+    /** The codex process seen in the tab is gone (as of the process scan at
+     *  `scannedAt`, ms): forget its title prefix and status — only what
+     *  arrived before the scan, so a codex started right after it keeps its
+     *  first reports. Also ends a hand-off hold. */
+    codexLeft (session: unknown, scannedAt: number): void {
+        const sig = session ? this.sessions.get(session as object) : undefined
+        if (!sig) {
+            return
+        }
+        if (sig.title && sig.title.at < scannedAt) {
+            sig.title = null
+        }
+        sig.handedOff = false
+        sig.status.dropBefore(scannedAt)
     }
 
     /** The terminal's current codex status record (see CodexTerminalState.effective). */
@@ -385,8 +450,8 @@ export class CodexTerminalSignals {
         return sig ? sig.status.effective(since) : null
     }
 
-    /** The thread-id prefix in the terminal's current title, if it arrived at
-     *  or after `since`. */
+    /** The thread-id prefix in the terminal's current title, if a title
+     *  carrying it arrived at or after `since`. */
     titlePrefixFor (session: unknown, since: number): string | null {
         const sig = session ? this.sessions.get(session as object) : undefined
         return sig?.title && sig.title.at >= since ? sig.title.prefix : null

@@ -71,7 +71,7 @@ export function withTimeout<T> (p: Promise<T>, timeoutMs: number, fallback: T): 
 import { HookAdapterRegistry } from './hook-adapters/registry'
 import { HookWatcherService, HookSnapshot, CodexTabInfo } from './hook-watcher.service'
 import { codexArgvHasNoDaemon, codexArgvSessionId } from './codex-routing'
-import { CodexTerminalSignals, mergeCodexTerminalStatus } from './codex-terminal-status'
+import { CodexTerminalSignals, mergeCodexTerminalStatus, stripCodexTitleThreadId } from './codex-terminal-status'
 import { HookInstallerService } from './hook-installer.service'
 import { UsageTrackerService } from './usage-tracker.service'
 
@@ -311,9 +311,13 @@ export function codexSnapshotUsable (
     const stale = snap.eventAt < since
     if (titlePrefix && snap.sessionId) {
         if (!snap.sessionId.startsWith(titlePrefix)) {
-            return false
+            // As without a title: the tab's own in-process codex may still
+            // report another session for a moment (after `/new`, or while
+            // the TUI shows a subagent thread — codex hook lines carry the
+            // ROOT thread as session_id).
+            return inProcess && !stale
         }
-        return !stale || !!argvSessionId
+        return !stale || snap.sessionId === argvSessionId
     }
     const mismatch = !!argvSessionId && !!snap.sessionId && snap.sessionId !== argvSessionId
     if (mismatch && (!inProcess || stale)) {
@@ -857,6 +861,10 @@ export class TabMonitor implements OnDestroy {
     /** Codex status (OSC 7501) and title thread id read from each tab's own
      *  terminal output — see codex-terminal-status.ts. A change re-ticks. */
     private codexTerm = new CodexTerminalSignals(() => { void this.tick() })
+    /** Tabs where the last tick saw codex — to notice it leaving. */
+    private codexSeen = new WeakMap<BaseTabComponent, boolean>()
+    /** Start of the current tick's process scan (ms); ticks never overlap. */
+    private tickScanAt = 0
     /**
      * Per-tab map of `child pid → first-seen wall-clock ms` for the immediate
      * descendants of the tab's `aiPid`. Entries age in by being observed on
@@ -975,6 +983,9 @@ export class TabMonitor implements OnDestroy {
         this.busy = true
         try {
             const tabs = this.collectTerminalTabs()
+            // When this tick's process scan starts: anything a tab's terminal
+            // reported after it may come from a process the scan missed.
+            this.tickScanAt = Date.now()
             // Build the process-tree snapshot ONCE per tick. All per-tab
             // ancestor walks become memory lookups against this map instead
             // of one synchronous `ps -p` per step. See ProcessTreeSnapshot
@@ -1312,11 +1323,28 @@ export class TabMonitor implements OnDestroy {
         // True once a usable hook snapshot backs this row (codex question badge gate).
         let questionSnapUsable = false
 
-        const codexSince = this.codexGen.observe(t.inner, aiTool === 'codex' ? aiPid : null, Date.now())
+        // `now` = when this tick's process scan started, not this moment: a
+        // codex that started after the scan (so was not seen) and already
+        // reported must not be dated after its own reports.
+        const codexSince = this.codexGen.observe(t.inner, aiTool === 'codex' ? aiPid : null, this.tickScanAt || Date.now())
         // Codex's own terminal reports (OSC 7501 status, opt-in title thread
         // id). Only those that arrived since the current codex process
         // appeared count — older ones are a previous codex's.
         this.codexTerm.attach(sess)
+        if (this.codexTerm.setCodexActive(sess, aiTool === 'codex')) {
+            // Codex was just detected: a title it wrote before that still
+            // shows the thread-id item (the filter strips only while codex
+            // runs) — strip it now.
+            const inner = t.inner
+            const stripped = typeof inner.title === 'string' ? stripCodexTitleThreadId(inner.title) : inner.title
+            if (stripped !== inner.title && !inner.customTitle) {
+                inner.setTitle(stripped)
+            }
+        }
+        if (aiTool !== 'codex' && this.codexSeen.get(t.inner)) {
+            this.codexTerm.codexLeft(sess, this.tickScanAt || Date.now())
+        }
+        this.codexSeen.set(t.inner, aiTool === 'codex')
         const codexTerm = aiTool === 'codex' ? this.codexTerm.statusFor(sess, codexSince) : null
         const codexTitlePrefix = aiTool === 'codex' ? this.codexTerm.titlePrefixFor(sess, codexSince) : null
         let questionBlockingFromTerm = false

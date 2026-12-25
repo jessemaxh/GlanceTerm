@@ -8,7 +8,7 @@ import {
     parseOsc7501,
     stripCodexTitleThreadId,
 } from '../codex-terminal-status'
-import { codexSnapshotUsable } from '../tab-monitor'
+import { CodexProcessGen, codexSnapshotUsable } from '../tab-monitor'
 
 /**
  * Codex status from the TUI's own terminal output (OSC 7501) and the opt-in
@@ -156,8 +156,19 @@ describe('title thread-id item — parse and strip', () => {
         expect(parseCodexTitleThreadPrefix(`proj | ${PREFIX}... | gpt-5`)).toBe(PREFIX)
         expect(parseCodexTitleThreadPrefix(`⠋ ${PREFIX}...`)).toBe(PREFIX)
         expect(parseCodexTitleThreadPrefix(`[ ! ] Action Required | proj | ${PREFIX}...`)).toBe(PREFIX)
-        // a whole UUID as its own segment
-        expect(parseCodexTitleThreadPrefix(`proj | ${THREAD}`)).toBe(PREFIX)
+    })
+
+    it('never takes a whole UUID: the default thread-name item can be one (no opt-in)', () => {
+        expect(parseCodexTitleThreadPrefix(`proj | ${THREAD}`)).toBeNull()
+        expect(parseCodexTitleThreadPrefix(THREAD)).toBeNull()
+        expect(stripCodexTitleThreadId(`proj | ${THREAD}`)).toBe(`proj | ${THREAD}`)
+    })
+
+    it('two segments of the same shape are ambiguous: no prefix, nothing stripped', () => {
+        const other = '0a1b2c3d-4e5f-6a7b-8c9d-0e1f2...'   // e.g. a truncated git branch
+        const t = `${other} | proj | ${PREFIX}...`
+        expect(parseCodexTitleThreadPrefix(t)).toBeNull()
+        expect(stripCodexTitleThreadId(t)).toBe(t)
     })
 
     it('ignores ids glued to other text, wrong shapes and plain titles', () => {
@@ -177,8 +188,6 @@ describe('title thread-id item — parse and strip', () => {
         expect(stripCodexTitleThreadId(`⠋ ${PREFIX}... | proj`)).toBe('⠋ proj')
         expect(stripCodexTitleThreadId(`${PREFIX}...`)).toBe('codex')
         expect(stripCodexTitleThreadId('proj | gpt-5')).toBe('proj | gpt-5')
-        // A full UUID is never stripped (could be another program's title).
-        expect(stripCodexTitleThreadId(`proj | ${THREAD}`)).toBe(`proj | ${THREAD}`)
     })
 })
 
@@ -190,10 +199,19 @@ describe('codexSnapshotUsable — title thread id names the displayed thread', (
     })
     it('a snapshot of another thread is not, even the argv one', () => {
         expect(codexSnapshotUsable({ sessionId: OTHER, eventAt: 10_000 }, OTHER, false, 0, PREFIX)).toBe(false)
-        expect(codexSnapshotUsable({ sessionId: OTHER, eventAt: 10_000 }, null, true, 0, PREFIX)).toBe(false)
+        expect(codexSnapshotUsable({ sessionId: OTHER, eventAt: 10_000 }, null, false, 0, PREFIX)).toBe(false)
     })
-    it('a plain codex: a titled snapshot from a previous process stays unusable', () => {
+    it('a stale titled snapshot is usable only when the argv names that same session', () => {
+        // plain codex, snapshot from a previous process
         expect(codexSnapshotUsable({ sessionId: THREAD, eventAt: 1_000 }, null, false, 5_000, PREFIX)).toBe(false)
+        // `codex resume X` then `/resume THREAD`: a dead codex's THREAD snapshot is not shown
+        expect(codexSnapshotUsable({ sessionId: THREAD, eventAt: 1_000 }, OTHER, false, 5_000, PREFIX)).toBe(false)
+        // `codex resume THREAD` again: same session as the argv, as without a title
+        expect(codexSnapshotUsable({ sessionId: THREAD, eventAt: 1_000 }, THREAD, false, 5_000, PREFIX)).toBe(true)
+    })
+    it('the tab\'s own in-process codex may report another session while fresh (as without a title)', () => {
+        expect(codexSnapshotUsable({ sessionId: OTHER, eventAt: 10_000 }, null, true, 5_000, PREFIX)).toBe(true)
+        expect(codexSnapshotUsable({ sessionId: OTHER, eventAt: 1_000 }, null, true, 5_000, PREFIX)).toBe(false)
     })
     it('no title prefix: unchanged behaviour', () => {
         expect(codexSnapshotUsable({ sessionId: OTHER, eventAt: 10_000 }, OTHER, false, 0, null)).toBe(true)
@@ -228,7 +246,13 @@ describe('CodexTerminalSignals — per-session capture', () => {
         const s = fakeSession()
         sig.attach(s.session)
         sig.attach(s.session)
+        // strips only while the tab runs codex
+        expect(s.session.oscProcessor.titleFilter!(`proj | ${PREFIX}...`)).toBe(`proj | ${PREFIX}...`)
+        expect(sig.setCodexActive(s.session, true)).toBe(true)
+        expect(sig.setCodexActive(s.session, true)).toBe(false)
         expect(s.session.oscProcessor.titleFilter!(`proj | ${PREFIX}...`)).toBe('proj')
+        sig.setCodexActive(s.session, false)
+        expect(s.session.oscProcessor.titleFilter!(`proj | ${PREFIX}...`)).toBe(`proj | ${PREFIX}...`)
 
         s.status('state=idle:app=codex')
         s.status('state=idle:app=codex')
@@ -257,10 +281,82 @@ describe('CodexTerminalSignals — per-session capture', () => {
         expect(sig.statusFor(s.session, 0)).toBeNull()
     })
 
+    it('every title carrying the prefix refreshes its time, so a new codex on the same thread keeps it', () => {
+        let clock = 1000
+        let changes = 0
+        const sig = new CodexTerminalSignals(() => { changes++ }, () => clock)
+        const s = fakeSession()
+        sig.attach(s.session)
+        s.title(`proj | ${PREFIX}...`)
+        // old codex killed; a new one (since = 5000) shows the same thread
+        clock = 6000
+        s.title(`proj | ${PREFIX}...`)
+        expect(changes).toBe(1)   // same prefix: no re-tick
+        expect(sig.titlePrefixFor(s.session, 5000)).toBe(PREFIX)
+    })
+
+    it('keeps the prefix across an editor / ^Z hand-off, drops it when codex leaves', () => {
+        let clock = 1000
+        const sig = new CodexTerminalSignals(() => { /* */ }, () => clock)
+        const s = fakeSession()
+        sig.attach(s.session)
+        s.status('state=idle:app=codex')
+        s.title(`proj | ${PREFIX}...`)
+        s.status('state=clear')            // hand-off to $EDITOR
+        s.title('vim COMMIT_EDITMSG')      // editor's title
+        expect(sig.titlePrefixFor(s.session, 0)).toBe(PREFIX)
+        s.status('state=idle:app=codex')   // back in codex, title not rewritten
+        expect(sig.titlePrefixFor(s.session, 0)).toBe(PREFIX)
+        s.title('zsh')                     // a real title change now counts
+        expect(sig.titlePrefixFor(s.session, 0)).toBeNull()
+
+        // exit: root clear, then the shell's title — held until codex is seen gone
+        s.title(`proj | ${PREFIX}...`)
+        s.status('state=clear')
+        s.title('~/work')
+        expect(sig.titlePrefixFor(s.session, 0)).toBe(PREFIX)
+        clock = 3000
+        sig.codexLeft(s.session, 2500)
+        expect(sig.titlePrefixFor(s.session, 0)).toBeNull()
+    })
+
+    it('codexLeft keeps what a codex started after the process scan already reported', () => {
+        let clock = 1000
+        const sig = new CodexTerminalSignals(() => { /* */ }, () => clock)
+        const s = fakeSession()
+        sig.attach(s.session)
+        s.status('state=working:app=codex')    // old codex, then it dies
+        clock = 2100
+        s.status('state=idle:app=codex')       // a new codex, started after the 2000 scan
+        s.title(`proj | ${PREFIX}...`)
+        sig.codexLeft(s.session, 2000)
+        expect(sig.statusFor(s.session, 0)).toMatchObject({ state: 'idle', at: 2100 })
+        expect(sig.titlePrefixFor(s.session, 0)).toBe(PREFIX)
+        sig.codexLeft(s.session, 2200)
+        expect(sig.statusFor(s.session, 0)).toBeNull()
+        expect(sig.titlePrefixFor(s.session, 0)).toBeNull()
+    })
+
     it('ignores sessions without an OSC processor (older / foreign sessions)', () => {
         const sig = new CodexTerminalSignals(() => { /* */ })
         expect(() => sig.attach({})).not.toThrow()
         expect(() => sig.attach(null)).not.toThrow()
         expect(sig.statusFor({}, 0)).toBeNull()
+    })
+})
+
+describe('CodexProcessGen dated by the process scan, not by makeState', () => {
+    it('a codex that started after the scan and reported at once is not dated after its report', () => {
+        const gen = new CodexProcessGen()
+        const key = {}
+        gen.observe(key, 111, 1_000)             // old codex
+        const scan = 10_700                       // tick N scan: old codex gone, new not yet seen
+        gen.observe(key, null, scan)
+        const reportAt = 10_900                   // new codex reports before tick N's makeState ran
+        const since = gen.observe(key, 222, 13_200) // tick N+1 sees it
+        expect(since).toBeLessThanOrEqual(reportAt)
+        const st = new CodexTerminalState()
+        st.apply(parseOsc7501('state=idle:app=codex')!, reportAt)
+        expect(st.effective(since)).toMatchObject({ state: 'idle' })
     })
 })

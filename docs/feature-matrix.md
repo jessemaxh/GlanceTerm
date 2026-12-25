@@ -282,12 +282,19 @@ and append `"thread-id"`), codex writes
 the displayed thread's id, cut to 29 characters + `...`, into the window title.
 It updates on `/new`, `/resume` and fork (not while parked in the agents
 overview). GlanceTerm then:
-- reads the 29-character prefix from each codex tab's title (OSC 0/2, UUID
-  shape only), replaced when it changes, ignored once that codex is gone. A
-  whole UUID standing alone between separators is read too (codex's `thread-title`
-  item shows the full id while the thread has no name — but switches to the
-  name once it has one, so use `thread-id`);
-- strips that item and its separator from the displayed tab title;
+- reads the 29-character prefix from each codex tab's title (OSC 0/2): only
+  the `<29 chars>...` shape the `thread-id` item writes, and only when exactly
+  one title segment has it (git-branch / directory items are cut to the same
+  length, so two candidates are ambiguous and neither counts). A whole UUID is
+  never taken — codex's default `thread-name` item can be one (a model-written
+  title or the first prompt). The prefix is replaced when it changes, kept
+  across an editor / `^Z` hand-off (codex writes a root `clear` before it and
+  does not rewrite an unchanged title after it), and dropped once that codex
+  is gone; a new codex in the tab only counts titles written since it
+  appeared;
+- strips that item and its separator from the displayed tab title — only
+  while the tab runs codex (a title written in the moment before codex is
+  detected is stripped on detection);
 - routes shared-server hook lines by it (rule 3 next to rule 1 above: exact
   prefix match on `session_id`). A title showing another thread also overrides
   the argv rule, so after `/new` in a `codex resume <id>` tab the new thread's
@@ -299,6 +306,12 @@ overview). GlanceTerm then:
   once a hook line has shown its full id, so auto-approve / relay work for it.
   The first PermissionRequest of a brand-new thread may race that write (as
   with the in-process rule) and is then left to codex.
+While the TUI shows a subagent thread, the title names that child thread but
+codex's hook lines carry the ROOT thread as `session_id` (`agent_id` is the
+child), so the root's lines are not routed by the title meanwhile; the status
+comes from OSC 7501. A permission prompt of a title-bound session whose hook
+line was muted under auto-approve (its grant file not written yet) notifies as
+soon as codex reports the prompt on screen.
 Without the item everything above still works except hook-level detail (model,
 tokens, question badge, auto-approve) for a plain `codex` / `/new` on the
 shared server — the OSC 7501 status covers the status itself.

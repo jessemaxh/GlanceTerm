@@ -37,3 +37,40 @@ describe('needs-you tabs on the badge', () => {
         notifier.ngOnDestroy()
     })
 })
+
+/** Codex runs PermissionRequest hooks before it shows the prompt: under
+ *  auto-approve the hook-only needs_permission is muted, and the prompt codex
+ *  then reports on its own screen must still notify — once. */
+describe('permission notification when codex reports its prompt after the hook', () => {
+    const setup = (autoApprove: boolean) => {
+        const unread = new UnreadService({ tabRemoved$: new Subject() } as any)
+        const states = new BehaviorSubject<any[]>([])
+        const notifier = new AttentionNotifierService({ tabs: [] } as any, unread, { store: { ai: { autoApprovePermissions: autoApprove } } } as any, { states$: states } as any)
+        const fired: string[] = []
+        ;(notifier as any).fire = (_s: unknown, kind: string) => { fired.push(kind) }
+        return { states, notifier, fired }
+    }
+    const a = {}
+    const st = (status: TabStatus, attentionFromTerminal = false) => ({ innerTab: a, outerTab: a, status, attentionFromTerminal })
+
+    it('fires on the false→true flip while the row stays needs_permission (auto-approve on)', () => {
+        const { states, notifier, fired } = setup(true)
+        states.next([st(TabStatus.Working)])
+        states.next([st(TabStatus.NeedsPermission)])          // hook line: transition fires (muted inside fire)
+        expect(fired).toEqual(['permission'])
+        states.next([st(TabStatus.NeedsPermission, true)])    // codex shows it: fire again (not muted)
+        expect(fired).toEqual(['permission', 'permission'])
+        states.next([st(TabStatus.NeedsPermission, true)])    // no repeat
+        expect(fired).toHaveLength(2)
+        notifier.ngOnDestroy()
+    })
+
+    it('does not fire twice with auto-approve off (the transition already notified)', () => {
+        const { states, notifier, fired } = setup(false)
+        states.next([st(TabStatus.Working)])
+        states.next([st(TabStatus.NeedsPermission)])
+        states.next([st(TabStatus.NeedsPermission, true)])
+        expect(fired).toEqual(['permission'])
+        notifier.ngOnDestroy()
+    })
+})
