@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.28](https://github.com/jessemaxh/GlanceTerm/compare/v0.3.27...v0.3.28) (2026-12-26)
+
+
+### Bug Fixes
+
+* **updater:** stop re-staging a downloaded macOS update until restart ([#180](https://github.com/jessemaxh/GlanceTerm/issues/180)) ([3ec55b8](https://github.com/jessemaxh/GlanceTerm/commit/3ec55b8081bbebe62896906ef7b35ad1960127ef))
+
 ## [0.3.27](https://github.com/jessemaxh/GlanceTerm/compare/v0.3.26...v0.3.27) (2026-12-25)
 
 
