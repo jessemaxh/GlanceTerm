@@ -343,8 +343,9 @@ export class Application {
      * + autoInstallOnAppQuit). checkForUpdates() resolves after the version
      * check, BEFORE the download is staged, so the dialog must not stop there:
      *
-     *   - already staged (updaterState.stagedVersion) → "ready" dialog with
-     *     Restart now / Later, right away;
+     *   - already staged (updaterState.gate) → "ready" dialog with
+     *     Restart now / Later, right away, WITHOUT a new check (a check would
+     *     re-stage and break the pending install, see updateGate.ts);
      *   - still downloading → say so (non-blocking), wait for Squirrel to stage
      *     it, then show the same "ready" dialog;
      *   - no newer version → "up to date".
@@ -359,6 +360,14 @@ export class Application {
         }
         this.updateMenuCheckRunning = true
         try {
+            const decision = updaterState.gate.decideCheck()
+            if (decision.kind === 'staged') {
+                // Already handed to Squirrel: a new check would re-stage it and
+                // delete the update the waiting ShipIt installs from (see
+                // updateGate.ts). Just offer the restart.
+                await this.offerUpdateRestart(decision.version)
+                return
+            }
             const result = await autoUpdater.checkForUpdates()
             const version = result?.updateInfo.version
             if (!result?.downloadPromise || !version) {
@@ -393,18 +402,7 @@ export class Application {
                     updaterState.menuWaiting = false
                 }
             }
-            const r = await this.showUpdateDialog({
-                type: 'info',
-                message: `GlanceTerm ${version} is ready to install`,
-                detail: 'Restart now to update. If you choose Later, it installs automatically the next time you quit GlanceTerm.',
-                buttons: ['Restart now', 'Later'],
-                defaultId: 0,
-                cancelId: 1,
-            })
-            if (r.response === 0) {
-                this.quitRequested = true
-                autoUpdater.quitAndInstall()
-            }
+            await this.offerUpdateRestart(version)
         } catch (err) {
             await this.showUpdateDialog({
                 type: 'error',
@@ -415,6 +413,28 @@ export class Application {
             })
         } finally {
             this.updateMenuCheckRunning = false
+        }
+    }
+
+    /** The "ready to install" dialog: Restart now / Later. */
+    private async offerUpdateRestart (version: string): Promise<void> {
+        const failed = updaterState.previousInstallFailure
+        // After a silent failed install, say so: the user may think they
+        // already updated.
+        const retryNote = failed && failed.version === version
+            ? ` The last attempt to install ${version} did not finish, so GlanceTerm is still on ${app.getVersion()}; this retries it.`
+            : ''
+        const r = await this.showUpdateDialog({
+            type: 'info',
+            message: `GlanceTerm ${version} is ready to install`,
+            detail: `Restart now to update. If you choose Later, it installs automatically the next time you quit GlanceTerm.${retryNote}`,
+            buttons: ['Restart now', 'Later'],
+            defaultId: 0,
+            cancelId: 1,
+        })
+        if (r.response === 0) {
+            this.quitRequested = true
+            autoUpdater.quitAndInstall()
         }
     }
 

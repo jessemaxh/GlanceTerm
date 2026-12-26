@@ -1,7 +1,7 @@
 import * as glasstron from 'glasstron'
 import { autoUpdater } from 'electron-updater'
 import { Subject, Observable, debounceTime } from 'rxjs'
-import { BrowserWindow, app, ipcMain, Rectangle, Menu, screen, BrowserWindowConstructorOptions, TouchBar, nativeImage, WebContents, nativeTheme, systemPreferences } from 'electron'
+import { BrowserWindow, app, autoUpdater as nativeAutoUpdater, ipcMain, Rectangle, Menu, screen, BrowserWindowConstructorOptions, TouchBar, nativeImage, WebContents, nativeTheme, systemPreferences } from 'electron'
 import ElectronConfig = require('electron-config')
 import { enable as enableRemote } from '@electron/remote/main'
 import * as os from 'os'
@@ -13,6 +13,8 @@ import type { Application } from './app'
 import { parseArgs } from './cli'
 import { parseTabbyURL, isTabbyURL } from './urlHandler'
 import { updaterState } from './updaterState'
+import { appendDebugLog } from './debugLog'
+import { classifyStartup, clearPendingInstall, readPendingInstall, writePendingInstall } from './updateGate'
 import { TouchBarState, WindowChromeUpdates } from './chromeUpdates'
 
 let DwmEnableBlurBehindWindow: any = null
@@ -564,6 +566,20 @@ export class Window {
         // a build that ships this — the running app's Squirrel does the install.
         systemPreferences.setUserDefault('SquirrelMacEnableDirectContentsWrite', 'boolean', true)
 
+        // Did the update staged by the previous run get installed? Squirrel
+        // fails silently (ShipIt retries, gives up and relaunches the old
+        // version), so compare the version we recorded with what is running.
+        const pendingFile = path.join(app.getPath('userData'), 'glanceterm-update-pending.json')
+        const outcome = classifyStartup(readPendingInstall(pendingFile), app.getVersion())
+        if (outcome.kind === 'installed') {
+            appendDebugLog('updater', `update ${outcome.record.version} installed (was ${outcome.record.fromVersion})`)
+        } else if (outcome.kind === 'failed') {
+            updaterState.previousInstallFailure = outcome.record
+            appendDebugLog('updater', `update ${outcome.record.version} staged at ${outcome.record.stagedAt} did NOT install: still on ${app.getVersion()}; it will be downloaded and staged again`, 'WARN')
+        }
+        // Reported once; a fresh stage writes a new record.
+        clearPendingInstall(pendingFile)
+
         const application = this.application
         autoUpdater.autoDownload = true
         autoUpdater.autoInstallOnAppQuit = true
@@ -585,6 +601,11 @@ export class Window {
             // string + an `integrity` flag.
             const msg = err.message || String(err)
             const integrity = /sha512|checksum|signature|not signed|integrity|tamper/i.test(msg)
+            if (updaterState.gate.onError()) {
+                // The Squirrel stage failed before ShipIt was ready, so nothing
+                // is waiting to install: let the next check retry it.
+                appendDebugLog('updater', `staging failed, next check will retry: ${msg}`, 'WARN')
+            }
             application.sendToActiveWindow('updater:error', msg, integrity)
         })
         // Track whether an update is actually staged, so a stray
@@ -593,7 +614,11 @@ export class Window {
         // The staged version lives in updaterState so the app-menu "Check for
         // Updates…" can tell "ready to install" apart from "still downloading".
         autoUpdater.on('update-downloaded', info => {
-            updaterState.stagedVersion = info.version || 'unknown'
+            // Closes the gate: from here on, checkForUpdates() would re-run
+            // the Squirrel stage (see updateGate.ts) — never do that again in
+            // this process.
+            updaterState.gate.onUpdateDownloaded(info.version)
+            appendDebugLog('updater', `update ${updaterState.stagedVersion} downloaded, handing to Squirrel`)
             // A menu check that is waiting on this download shows its own
             // "Restart now / Later" dialog; don't stack the renderer's on top.
             if (!updaterState.menuWaiting) {
@@ -607,7 +632,36 @@ export class Window {
         // fetch; swallow the rejection so an offline/404 tick can't become an
         // unhandledRejection — the 'error' event above still reaches the
         // renderer for logging (fail-open).
-        ipcMain.on('updater:check-for-updates', () => void autoUpdater.checkForUpdates().catch(() => { /* surfaced via the 'error' event */ }))
+        // Electron's native updater reports Squirrel's own completion: the
+        // update is unpacked, ShipItState.plist written and ShipIt waiting
+        // for the quit. Persist what was staged so the next launch can tell
+        // whether the install actually happened.
+        nativeAutoUpdater.on('update-downloaded', () => {
+            const version = updaterState.stagedVersion
+            updaterState.gate.onSquirrelReady()
+            if (version) {
+                writePendingInstall(pendingFile, { version, fromVersion: app.getVersion(), stagedAt: new Date().toISOString() })
+                appendDebugLog('updater', `update ${version} staged by Squirrel, installs on quit`)
+            }
+        })
+        ipcMain.on('updater:check-for-updates', () => {
+            const decision = updaterState.gate.decideCheck()
+            if (decision.kind === 'staged') {
+                // Already handed to Squirrel. A real check would re-stage it,
+                // deleting the update dir the waiting ShipIt installs from,
+                // so answer from state instead. Replaying the two events keeps
+                // the renderer's flow (ElectronUpdaterService.check() resolving,
+                // AutoUpdateService's once-a-day reminder) exactly as when
+                // electron-updater re-emitted them on every check.
+                appendDebugLog('updater', `check skipped: ${decision.version} already staged, installs on quit`)
+                application.sendToActiveWindow('updater:update-available')
+                if (!updaterState.menuWaiting) {
+                    application.sendToActiveWindow('updater:update-downloaded')
+                }
+                return
+            }
+            void autoUpdater.checkForUpdates().catch(() => { /* surfaced via the 'error' event */ })
+        })
         ipcMain.on('updater:quit-and-install', () => {
             if (updaterState.stagedVersion !== null) {
                 autoUpdater.quitAndInstall()

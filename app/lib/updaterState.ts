@@ -1,16 +1,27 @@
 import { autoUpdater } from 'electron-updater'
 
+import { UpdateGate, PendingInstallRecord } from './updateGate'
+
 /**
  * Main-process updater state shared by the window wiring (window.ts
  * `setupUpdater`) and the "Check for Updates…" menu (app.ts).
  */
 export const updaterState = {
-    /** Version that Squirrel has fully staged (`update-downloaded`), or null. */
-    stagedVersion: null as string | null,
+    /** What has been handed to Squirrel in this process (see updateGate.ts). */
+    gate: new UpdateGate(),
+    /** Version handed to Squirrel (`update-downloaded`), or null. Once set, no
+     *  further checkForUpdates() runs in this process: it would re-stage and
+     *  prune the update dir the waiting ShipIt installs from. */
+    get stagedVersion (): string | null {
+        return this.gate.stagedVersion
+    },
     /** True while the menu check waits for a download it will announce itself;
      *  the renderer's own "update is ready" prompt is held back meanwhile so
      *  the user doesn't get two restart dialogs for one click. */
     menuWaiting: false,
+    /** Set at startup when the previous run staged an update that did not get
+     *  installed (still running an older version). Surfaced by the menu check. */
+    previousInstallFailure: null as PendingInstallRecord | null,
 }
 
 /**
