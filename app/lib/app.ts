@@ -16,7 +16,7 @@ import { RemoteController } from './remote/controller'
 import { SpinWatchdog } from './spinWatchdog'
 import { MainCpuWatchdog } from './mainCpuWatchdog'
 import { DockBadge } from './dockBadge'
-import { updaterState, waitUntilStaged } from './updaterState'
+import { updaterState } from './updaterState'
 
 /* eslint-disable block-scoped-var */
 
@@ -338,16 +338,15 @@ export class Application {
     }
 
     /**
-     * Manual "Check for Updates…" from the macOS app menu. `autoUpdater` is the
-     * process-global electron-updater singleton wired in window.ts (autoDownload
-     * + autoInstallOnAppQuit). checkForUpdates() resolves after the version
-     * check, BEFORE the download is staged, so the dialog must not stop there:
+     * Manual "Check for Updates…" from the macOS app menu, driven through the
+     * UpdateCoordinator wired in window.ts (see updateGate.ts):
      *
-     *   - already staged (updaterState.stagedVersion) → "ready" dialog with
-     *     Restart now / Later, right away;
-     *   - still downloading → say so (non-blocking), wait for Squirrel to stage
-     *     it, then show the same "ready" dialog;
-     *   - no newer version → "up to date".
+     *   - no newer version → "up to date";
+     *   - an update already handed to Squirrel → no new check (it would
+     *     re-stage and break the pending install);
+     *   - either way, "ready to install — Restart now / Later" is offered only
+     *     once Squirrel itself is ready; until then a non-blocking
+     *     "Downloading…/Preparing…" notice shows and the dialog waits.
      *
      * A manual check always gets an answer (unlike the silent background
      * check). Errors, including a dev/unpackaged build or an unreachable feed,
@@ -359,9 +358,12 @@ export class Application {
         }
         this.updateMenuCheckRunning = true
         try {
-            const result = await autoUpdater.checkForUpdates()
-            const version = result?.updateInfo.version
-            if (!result?.downloadPromise || !version) {
+            const coordinator = updaterState.coordinator
+            if (!coordinator) {
+                throw new Error('Automatic updates are not available on this platform.')
+            }
+            const outcome = await coordinator.check()
+            if (outcome.kind === 'none') {
                 await this.showUpdateDialog({
                     type: 'info',
                     message: 'GlanceTerm is up to date',
@@ -371,40 +373,28 @@ export class Application {
                 })
                 return
             }
-            // The download promise rejects through the 'error' path too;
-            // swallow it here so it can't become an unhandled rejection.
-            result.downloadPromise.catch(() => null)
-            if (updaterState.stagedVersion !== version) {
-                updaterState.menuWaiting = true
+            const version = outcome.version
+            if (!coordinator.isReady(version)) {
+                coordinator.menuWaiting = true
                 const notice = new AbortController()
                 try {
+                    const handedOff = coordinator.stagedVersion === version
                     this.showUpdateDialog({
                         type: 'info',
-                        message: `Downloading GlanceTerm ${version}…`,
+                        message: handedOff ? `Preparing GlanceTerm ${version}…` : `Downloading GlanceTerm ${version}…`,
                         detail: 'You can keep working. GlanceTerm will ask you to restart once the update is ready.',
                         buttons: ['OK'],
                         defaultId: 0,
                         signal: notice.signal,
                     }).catch(() => null)
-                    await waitUntilStaged(version, 15 * 60_000)
+                    await coordinator.waitUntilReady(version, 15 * 60_000)
                 } finally {
                     // Make room for the next dialog on the same window.
                     notice.abort()
-                    updaterState.menuWaiting = false
+                    coordinator.menuWaiting = false
                 }
             }
-            const r = await this.showUpdateDialog({
-                type: 'info',
-                message: `GlanceTerm ${version} is ready to install`,
-                detail: 'Restart now to update. If you choose Later, it installs automatically the next time you quit GlanceTerm.',
-                buttons: ['Restart now', 'Later'],
-                defaultId: 0,
-                cancelId: 1,
-            })
-            if (r.response === 0) {
-                this.quitRequested = true
-                autoUpdater.quitAndInstall()
-            }
+            await this.offerUpdateRestart(version)
         } catch (err) {
             await this.showUpdateDialog({
                 type: 'error',
@@ -415,6 +405,28 @@ export class Application {
             })
         } finally {
             this.updateMenuCheckRunning = false
+        }
+    }
+
+    /** The "ready to install" dialog: Restart now / Later. */
+    private async offerUpdateRestart (version: string): Promise<void> {
+        const failed = updaterState.previousInstallFailure
+        // After a silent failed install, say so: the user may think they
+        // already updated.
+        const retryNote = failed && failed.version === version
+            ? ` The last attempt to install ${version} did not finish, so GlanceTerm is still on ${app.getVersion()}; this retries it.`
+            : ''
+        const r = await this.showUpdateDialog({
+            type: 'info',
+            message: `GlanceTerm ${version} is ready to install`,
+            detail: `Restart now to update. If you choose Later, it installs automatically the next time you quit GlanceTerm.${retryNote}`,
+            buttons: ['Restart now', 'Later'],
+            defaultId: 0,
+            cancelId: 1,
+        })
+        if (r.response === 0) {
+            this.quitRequested = true
+            autoUpdater.quitAndInstall()
         }
     }
 
