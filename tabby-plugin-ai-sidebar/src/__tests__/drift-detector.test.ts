@@ -138,7 +138,7 @@ describe('DriftDetector — new tools', () => {
     it('knows every tool seen in real logs when this was written', () => {
         for (const t of ['Bash', 'Read', 'WebFetch', 'Write', 'Edit', 'WebSearch', 'Agent', 'SubagentHandback',
             'SendMessage', 'Monitor', 'ToolSearch', 'TaskStop', 'SendUserFile', 'ScheduleWakeup',
-            'AskUserQuestion', 'Skill', 'PushNotification', 'ReadNotifications', 'Workflow']) {
+            'AskUserQuestion', 'Skill', 'PushNotification', 'ReadNotifications', 'Workflow', 'Yield']) {
             expect(KNOWN_CLAUDE_TOOLS.has(t)).toBe(true)
         }
     })

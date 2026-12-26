@@ -39,7 +39,7 @@ export const KNOWN_CLAUDE_TOOLS: ReadonlySet<string> = new Set([
     'TaskStop', 'TaskOutput', 'KillShell', 'BashOutput', 'ListAgents',
     'SubagentHandback', 'ScheduleWakeup', 'PushNotification', 'ReadNotifications',
     'SendUserFile', 'EnterWorktree', 'ExitWorktree', 'CronCreate', 'CronDelete',
-    'CronList', 'RemoteTrigger', 'Artifact', 'LSP',
+    'CronList', 'RemoteTrigger', 'Artifact', 'LSP', 'Yield',
 ])
 
 /** Activity this soon after an agent's SubagentStop is a known trailing event,
