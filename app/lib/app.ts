@@ -16,7 +16,7 @@ import { RemoteController } from './remote/controller'
 import { SpinWatchdog } from './spinWatchdog'
 import { MainCpuWatchdog } from './mainCpuWatchdog'
 import { DockBadge } from './dockBadge'
-import { updaterState, waitUntilStaged } from './updaterState'
+import { updaterState } from './updaterState'
 
 /* eslint-disable block-scoped-var */
 
@@ -338,17 +338,15 @@ export class Application {
     }
 
     /**
-     * Manual "Check for Updates…" from the macOS app menu. `autoUpdater` is the
-     * process-global electron-updater singleton wired in window.ts (autoDownload
-     * + autoInstallOnAppQuit). checkForUpdates() resolves after the version
-     * check, BEFORE the download is staged, so the dialog must not stop there:
+     * Manual "Check for Updates…" from the macOS app menu, driven through the
+     * UpdateCoordinator wired in window.ts (see updateGate.ts):
      *
-     *   - already staged (updaterState.gate) → "ready" dialog with
-     *     Restart now / Later, right away, WITHOUT a new check (a check would
-     *     re-stage and break the pending install, see updateGate.ts);
-     *   - still downloading → say so (non-blocking), wait for Squirrel to stage
-     *     it, then show the same "ready" dialog;
-     *   - no newer version → "up to date".
+     *   - no newer version → "up to date";
+     *   - an update already handed to Squirrel → no new check (it would
+     *     re-stage and break the pending install);
+     *   - either way, "ready to install — Restart now / Later" is offered only
+     *     once Squirrel itself is ready; until then a non-blocking
+     *     "Downloading…/Preparing…" notice shows and the dialog waits.
      *
      * A manual check always gets an answer (unlike the silent background
      * check). Errors, including a dev/unpackaged build or an unreachable feed,
@@ -360,17 +358,12 @@ export class Application {
         }
         this.updateMenuCheckRunning = true
         try {
-            const decision = updaterState.gate.decideCheck()
-            if (decision.kind === 'staged') {
-                // Already handed to Squirrel: a new check would re-stage it and
-                // delete the update the waiting ShipIt installs from (see
-                // updateGate.ts). Just offer the restart.
-                await this.offerUpdateRestart(decision.version)
-                return
+            const coordinator = updaterState.coordinator
+            if (!coordinator) {
+                throw new Error('Automatic updates are not available on this platform.')
             }
-            const result = await autoUpdater.checkForUpdates()
-            const version = result?.updateInfo.version
-            if (!result?.downloadPromise || !version) {
+            const outcome = await coordinator.check()
+            if (outcome.kind === 'none') {
                 await this.showUpdateDialog({
                     type: 'info',
                     message: 'GlanceTerm is up to date',
@@ -380,26 +373,25 @@ export class Application {
                 })
                 return
             }
-            // The download promise rejects through the 'error' path too;
-            // swallow it here so it can't become an unhandled rejection.
-            result.downloadPromise.catch(() => null)
-            if (updaterState.stagedVersion !== version) {
-                updaterState.menuWaiting = true
+            const version = outcome.version
+            if (!coordinator.isReady(version)) {
+                coordinator.menuWaiting = true
                 const notice = new AbortController()
                 try {
+                    const handedOff = coordinator.stagedVersion === version
                     this.showUpdateDialog({
                         type: 'info',
-                        message: `Downloading GlanceTerm ${version}…`,
+                        message: handedOff ? `Preparing GlanceTerm ${version}…` : `Downloading GlanceTerm ${version}…`,
                         detail: 'You can keep working. GlanceTerm will ask you to restart once the update is ready.',
                         buttons: ['OK'],
                         defaultId: 0,
                         signal: notice.signal,
                     }).catch(() => null)
-                    await waitUntilStaged(version, 15 * 60_000)
+                    await coordinator.waitUntilReady(version, 15 * 60_000)
                 } finally {
                     // Make room for the next dialog on the same window.
                     notice.abort()
-                    updaterState.menuWaiting = false
+                    coordinator.menuWaiting = false
                 }
             }
             await this.offerUpdateRestart(version)

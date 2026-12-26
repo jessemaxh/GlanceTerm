@@ -14,7 +14,7 @@ import { parseArgs } from './cli'
 import { parseTabbyURL, isTabbyURL } from './urlHandler'
 import { updaterState } from './updaterState'
 import { appendDebugLog } from './debugLog'
-import { classifyStartup, clearPendingInstall, readPendingInstall, writePendingInstall } from './updateGate'
+import { UpdateCoordinator, classifyStartup, clearPendingInstall, readLogTail, readPendingInstall, writePendingInstall } from './updateGate'
 import { TouchBarState, WindowChromeUpdates } from './chromeUpdates'
 
 let DwmEnableBlurBehindWindow: any = null
@@ -575,13 +575,23 @@ export class Window {
             appendDebugLog('updater', `update ${outcome.record.version} installed (was ${outcome.record.fromVersion})`)
         } else if (outcome.kind === 'failed') {
             updaterState.previousInstallFailure = outcome.record
-            appendDebugLog('updater', `update ${outcome.record.version} staged at ${outcome.record.stagedAt} did NOT install: still on ${app.getVersion()}; it will be downloaded and staged again`, 'WARN')
+            // ShipIt's own log, attached as diagnostics only — nothing
+            // decides anything based on it. Squirrel's directory is named
+            // after the launchd job label, `<appId>.ShipIt` (electron-builder.yml).
+            const shipItLog = path.join(os.homedir(), 'Library', 'Caches', 'com.souplin.glanceterm.ShipIt', 'ShipIt_stderr.log')
+            const tail = readLogTail(shipItLog, 6).map(l => `\n    ${l}`).join('')
+            appendDebugLog('updater', `update ${outcome.record.version} staged at ${outcome.record.stagedAt} did NOT install: still on ${app.getVersion()}; it will be downloaded and staged again. ShipIt log tail:${tail || ' (unavailable)'}`, 'WARN')
+        } else if (outcome.kind === 'unknown') {
+            appendDebugLog('updater', `update ${outcome.record.version} (staged from ${outcome.record.fromVersion}) not running, but neither is the version that staged it (now ${app.getVersion()}); assuming a manual install`)
         }
         // Reported once; a fresh stage writes a new record.
         clearPendingInstall(pendingFile)
 
         const application = this.application
-        autoUpdater.autoDownload = true
+        // OFF: UpdateCoordinator starts the download itself, and only if no
+        // other update was handed to Squirrel while the version check ran
+        // (see updateGate.ts — every hand-off is a full Squirrel re-stage).
+        autoUpdater.autoDownload = false
         autoUpdater.autoInstallOnAppQuit = true
         // Never silently apply an OLDER build than the one running (rollback /
         // botched-release protection). Explicit because electron-updater can
@@ -590,6 +600,16 @@ export class Window {
 
         // Route lifecycle events to a SINGLE window (focused → main → first) so
         // the user sees exactly one restart prompt no matter how many are open.
+        const coordinator = new UpdateCoordinator({
+            checkForUpdates: () => autoUpdater.checkForUpdates(),
+            downloadUpdate: () => autoUpdater.downloadUpdate(),
+            currentVersion: () => app.getVersion(),
+            writeRecord: record => writePendingInstall(pendingFile, record),
+            log: (msg, level) => appendDebugLog('updater', msg, level),
+            notifyRenderer: event => application.sendToActiveWindow(event),
+        })
+        updaterState.coordinator = coordinator
+
         autoUpdater.on('update-available', () => application.sendToActiveWindow('updater:update-available'))
         autoUpdater.on('update-not-available', () => application.sendToActiveWindow('updater:update-not-available'))
         autoUpdater.on('error', err => {
@@ -601,69 +621,31 @@ export class Window {
             // string + an `integrity` flag.
             const msg = err.message || String(err)
             const integrity = /sha512|checksum|signature|not signed|integrity|tamper/i.test(msg)
-            if (updaterState.gate.onError()) {
-                // The Squirrel stage failed before ShipIt was ready, so nothing
-                // is waiting to install: let the next check retry it.
-                appendDebugLog('updater', `staging failed, next check will retry: ${msg}`, 'WARN')
-            }
+            coordinator.onError(msg)
             application.sendToActiveWindow('updater:error', msg, integrity)
         })
-        // Track whether an update is actually staged, so a stray
-        // `updater:quit-and-install` (any window can send it) is a no-op rather
-        // than registering a dangling native listener on each call.
-        // The staged version lives in updaterState so the app-menu "Check for
-        // Updates…" can tell "ready to install" apart from "still downloading".
-        autoUpdater.on('update-downloaded', info => {
-            // Closes the gate: from here on, checkForUpdates() would re-run
-            // the Squirrel stage (see updateGate.ts) — never do that again in
-            // this process.
-            updaterState.gate.onUpdateDownloaded(info.version)
-            appendDebugLog('updater', `update ${updaterState.stagedVersion} downloaded, handing to Squirrel`)
-            // A menu check that is waiting on this download shows its own
-            // "Restart now / Later" dialog; don't stack the renderer's on top.
-            if (!updaterState.menuWaiting) {
-                application.sendToActiveWindow('updater:update-downloaded')
-            }
-        })
+        // electron-updater's `update-downloaded` fires just BEFORE MacUpdater
+        // starts the native Squirrel stage: it closes the gate (no more
+        // checks this process) but does NOT announce "ready" — restarting now
+        // would have MacUpdater park a permanent native listener that quits
+        // the app later without asking if this stage fails.
+        autoUpdater.on('update-downloaded', info => coordinator.onUpdateDownloaded(info.version))
+        // Electron's native `update-downloaded` is Squirrel's own completion:
+        // ShipItState.plist written and ShipIt waiting for the quit. Only now
+        // is the update announced (renderer prompt / menu dialog) and
+        // recorded for the next launch's install check. (electron-updater's
+        // MacUpdater registered its own native listener first, so by now its
+        // squirrelDownloadedUpdate is set and quitAndInstall acts at once.)
+        nativeAutoUpdater.on('update-downloaded', () => coordinator.onSquirrelReady())
 
         // App-global actions — register on ipcMain once so ANY window can drive
         // them (not via this.on, which is scoped to one window's sender).
-        // checkForUpdates() rethrows after emitting 'error' on a failed feed
-        // fetch; swallow the rejection so an offline/404 tick can't become an
-        // unhandledRejection — the 'error' event above still reaches the
-        // renderer for logging (fail-open).
-        // Electron's native updater reports Squirrel's own completion: the
-        // update is unpacked, ShipItState.plist written and ShipIt waiting
-        // for the quit. Persist what was staged so the next launch can tell
-        // whether the install actually happened.
-        nativeAutoUpdater.on('update-downloaded', () => {
-            const version = updaterState.stagedVersion
-            updaterState.gate.onSquirrelReady()
-            if (version) {
-                writePendingInstall(pendingFile, { version, fromVersion: app.getVersion(), stagedAt: new Date().toISOString() })
-                appendDebugLog('updater', `update ${version} staged by Squirrel, installs on quit`)
-            }
-        })
-        ipcMain.on('updater:check-for-updates', () => {
-            const decision = updaterState.gate.decideCheck()
-            if (decision.kind === 'staged') {
-                // Already handed to Squirrel. A real check would re-stage it,
-                // deleting the update dir the waiting ShipIt installs from,
-                // so answer from state instead. Replaying the two events keeps
-                // the renderer's flow (ElectronUpdaterService.check() resolving,
-                // AutoUpdateService's once-a-day reminder) exactly as when
-                // electron-updater re-emitted them on every check.
-                appendDebugLog('updater', `check skipped: ${decision.version} already staged, installs on quit`)
-                application.sendToActiveWindow('updater:update-available')
-                if (!updaterState.menuWaiting) {
-                    application.sendToActiveWindow('updater:update-downloaded')
-                }
-                return
-            }
-            void autoUpdater.checkForUpdates().catch(() => { /* surfaced via the 'error' event */ })
-        })
+        // Check failures surface via the 'error' event above (fail-open).
+        ipcMain.on('updater:check-for-updates', () => coordinator.rendererCheck())
         ipcMain.on('updater:quit-and-install', () => {
-            if (updaterState.stagedVersion !== null) {
+            // A stray or early request (any window can send it) is a no-op
+            // until Squirrel is ready.
+            if (coordinator.isReady()) {
                 autoUpdater.quitAndInstall()
             }
         })

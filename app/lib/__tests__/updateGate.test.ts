@@ -1,9 +1,12 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import * as fs from 'fs'
 import * as os from 'os'
 import * as path from 'path'
 
 import {
+    UpdateCoordinator,
+    CheckResultLike,
+    readLogTail,
     UpdateGate,
     classifyStartup,
     compareVersions,
@@ -97,6 +100,11 @@ describe('classifyStartup', () => {
         expect(classifyStartup(record, '0.3.25')).toEqual({ kind: 'failed', record })
     })
 
+    it('reports unknown, not failed, after a manual install of some other version', () => {
+        expect(classifyStartup(record, '0.3.20').kind).toBe('unknown')
+        expect(classifyStartup(record, '0.3.26').kind).toBe('unknown')
+    })
+
     it('reports success when running the staged version or newer', () => {
         expect(classifyStartup(record, '0.3.27')).toEqual({ kind: 'installed', record })
         expect(classifyStartup(record, '0.3.28')).toEqual({ kind: 'installed', record })
@@ -130,5 +138,214 @@ describe('pending-install record file', () => {
 
     it('never throws on an unwritable path', () => {
         expect(() => writePendingInstall(path.join(dir, 'no', 'such', 'dir', 'f.json'), { version: '1', fromVersion: '0', stagedAt: 'x' })).not.toThrow()
+    })
+})
+
+describe('readLogTail', () => {
+    let dir = ''
+    beforeEach(() => {
+        dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gt-log-tail-'))
+    })
+    afterEach(() => fs.rmSync(dir, { recursive: true, force: true }))
+
+    it('returns the last non-empty lines', () => {
+        const f = path.join(dir, 'log')
+        fs.writeFileSync(f, 'a\nb\n\nc\nd\n')
+        expect(readLogTail(f, 2)).toEqual(['c', 'd'])
+    })
+
+    it('drops a line cut by the byte window', () => {
+        const f = path.join(dir, 'log')
+        fs.writeFileSync(f, 'x'.repeat(100) + '\nlast\n')
+        expect(readLogTail(f, 5, 10)).toEqual(['last'])
+    })
+
+    it('returns [] for a missing file', () => {
+        expect(readLogTail(path.join(dir, 'nope'), 3)).toEqual([])
+    })
+})
+
+/** A fake electron-updater with controllable check / download promises. */
+function harness () {
+    const calls = { check: 0, download: 0 }
+    const checks: { resolve: (r: CheckResultLike | null) => void, reject: (e: Error) => void }[] = []
+    const records: PendingInstallRecord[] = []
+    const notified: string[] = []
+    const logs: string[] = []
+    const c = new UpdateCoordinator({
+        checkForUpdates: () => {
+            calls.check++
+            return new Promise((resolve, reject) => checks.push({ resolve, reject }))
+        },
+        downloadUpdate: () => {
+            calls.download++
+            return new Promise(() => undefined)
+        },
+        currentVersion: () => '0.3.25',
+        writeRecord: r => records.push(r),
+        log: m => logs.push(m),
+        notifyRenderer: e => notified.push(e),
+        now: () => new Date('2026-12-26T00:00:00.000Z'),
+    })
+    const available = (version: string): CheckResultLike => ({ isUpdateAvailable: true, updateInfo: { version } })
+    const flush = () => new Promise(r => setTimeout(r, 0))
+    return { c, calls, checks, records, notified, logs, available, flush }
+}
+
+describe('UpdateCoordinator', () => {
+    it('downloads when an update is available and nothing is staged', async () => {
+        const h = harness()
+        const p = h.c.check()
+        h.checks[0].resolve(h.available('0.3.27'))
+        expect(await p).toEqual({ kind: 'update', version: '0.3.27' })
+        expect(h.calls.download).toBe(1)
+    })
+
+    it('reports none (and does not download) when up to date', async () => {
+        const h = harness()
+        const p = h.c.check()
+        h.checks[0].resolve({ isUpdateAvailable: false, updateInfo: { version: '0.3.25' } })
+        expect(await p).toEqual({ kind: 'none' })
+        expect(h.calls.download).toBe(0)
+    })
+
+    it('joins an in-flight check instead of starting another (startup double check)', async () => {
+        const h = harness()
+        const a = h.c.check()
+        const b = h.c.check()
+        expect(h.calls.check).toBe(1)
+        h.checks[0].resolve(h.available('0.3.27'))
+        expect(await a).toEqual(await b)
+        expect(h.calls.download).toBe(1)
+    })
+
+    it('does not download when another stage was handed off during the version check (review #1 race)', async () => {
+        const h = harness()
+        // Check A finished its version check and is downloading.
+        const a = h.c.check()
+        h.checks[0].resolve(h.available('0.3.27'))
+        await a
+        // Check B starts while the gate is still open...
+        const b = h.c.check()
+        expect(h.calls.check).toBe(2)
+        // ...and A hands off to Squirrel before B's feed fetch returns.
+        h.c.onUpdateDownloaded('0.3.27')
+        h.checks[1].resolve(h.available('0.3.27'))
+        expect(await b).toEqual({ kind: 'update', version: '0.3.27' })
+        expect(h.calls.download).toBe(1)
+    })
+
+    it('never checks again once handed off', async () => {
+        const h = harness()
+        h.c.onUpdateDownloaded('0.3.27')
+        expect(await h.c.check()).toEqual({ kind: 'update', version: '0.3.27' })
+        h.c.rendererCheck()
+        expect(h.calls.check).toBe(0)
+    })
+
+    it('renderer check while Squirrel is still staging: replays available only, no restart prompt', () => {
+        const h = harness()
+        h.c.onUpdateDownloaded('0.3.27')
+        h.c.rendererCheck()
+        expect(h.notified).toEqual(['updater:update-available'])
+        expect(h.calls.check).toBe(0)
+    })
+
+    it('announces "downloaded" and writes the record only when Squirrel is ready', () => {
+        const h = harness()
+        h.c.onUpdateDownloaded('0.3.27')
+        expect(h.notified).toEqual([])
+        expect(h.c.isReady()).toBe(false)
+        h.c.onSquirrelReady()
+        expect(h.c.isReady('0.3.27')).toBe(true)
+        expect(h.notified).toEqual(['updater:update-downloaded'])
+        expect(h.records).toEqual([{ version: '0.3.27', fromVersion: '0.3.25', stagedAt: '2026-12-26T00:00:00.000Z' }])
+    })
+
+    it('renderer check after Squirrel is ready replays both events', () => {
+        const h = harness()
+        h.c.onUpdateDownloaded('0.3.27')
+        h.c.onSquirrelReady()
+        h.notified.length = 0
+        h.c.rendererCheck()
+        expect(h.notified).toEqual(['updater:update-available', 'updater:update-downloaded'])
+    })
+
+    it('holds the renderer prompt back while a menu check is waiting', () => {
+        const h = harness()
+        h.c.menuWaiting = true
+        h.c.onUpdateDownloaded('0.3.27')
+        h.c.onSquirrelReady()
+        expect(h.notified).toEqual([])
+    })
+
+    it('ignores a native ready signal with nothing handed off (no record)', () => {
+        const h = harness()
+        h.c.onSquirrelReady()
+        expect(h.records).toEqual([])
+        expect(h.notified).toEqual([])
+    })
+
+    it('a stage error before ready reopens the gate, writes nothing, and the next check runs', async () => {
+        const h = harness()
+        h.c.onUpdateDownloaded('0.3.27')
+        h.c.onError('Squirrel: could not unpack')
+        expect(h.c.stagedVersion).toBeNull()
+        expect(h.records).toEqual([])
+        expect(h.notified).toEqual([])
+        const p = h.c.check()
+        expect(h.calls.check).toBe(1)
+        h.checks[0].resolve(h.available('0.3.27'))
+        await p
+        expect(h.calls.download).toBe(1)
+    })
+
+    it('an error after ready keeps the gate closed', () => {
+        const h = harness()
+        h.c.onUpdateDownloaded('0.3.27')
+        h.c.onSquirrelReady()
+        h.c.onError('late')
+        expect(h.c.isReady('0.3.27')).toBe(true)
+    })
+
+    describe('waitUntilReady', () => {
+        afterEach(() => vi.useRealTimers())
+
+        it('resolves immediately when ready', async () => {
+            const h = harness()
+            h.c.onUpdateDownloaded('0.3.27')
+            h.c.onSquirrelReady()
+            await expect(h.c.waitUntilReady('0.3.27', 1000)).resolves.toBeUndefined()
+        })
+
+        it('resolves on Squirrel ready, not on the electron-updater hand-off', async () => {
+            const h = harness()
+            let done = false
+            const p = h.c.waitUntilReady('0.3.27', 60_000).then(() => {
+                done = true
+            })
+            h.c.onUpdateDownloaded('0.3.27')
+            await h.flush()
+            expect(done).toBe(false)
+            h.c.onSquirrelReady()
+            await p
+            expect(done).toBe(true)
+        })
+
+        it('rejects when the stage fails', async () => {
+            const h = harness()
+            const p = h.c.waitUntilReady('0.3.27', 60_000)
+            h.c.onUpdateDownloaded('0.3.27')
+            h.c.onError('boom')
+            await expect(p).rejects.toThrow('boom')
+        })
+
+        it('rejects on timeout', async () => {
+            vi.useFakeTimers()
+            const h = harness()
+            const p = h.c.waitUntilReady('0.3.27', 1000)
+            vi.advanceTimersByTime(1001)
+            await expect(p).rejects.toThrow(/longer than expected/)
+        })
     })
 })
