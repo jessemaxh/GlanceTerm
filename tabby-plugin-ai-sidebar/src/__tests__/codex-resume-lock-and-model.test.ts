@@ -1,283 +1,39 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { spawn, spawnSync, type ChildProcess } from 'child_process'
 import * as fs from 'fs/promises'
-import * as fsSync from 'fs'
 import * as os from 'os'
 import * as path from 'path'
 
 import { scanFileLinesBackward } from '../chunked-reader'
 import {
-    classifyCodexHolder,
     codexHomeDir,
-    codexWriterLockPath,
     findCodexRolloutPath,
-    probeCodexWriterLock,
-    runLsof,
     uuidV7Millis,
-    type LsofResult,
 } from '../codex-files'
 import { makeReadBudget } from '../chunked-reader'
 import { readCodexRolloutSummary, ROLLOUT_TAIL_BUDGET_BYTES, UsageTrackerService } from '../usage-tracker.service'
-import { AutoResumeHarness, makeTabState } from './auto-resume-harness'
 
 /**
- * Two codex follow-ups to the shared-server routing fix (#171):
+ * A resumed codex tab showed no model / tokens until its first turn (codex
+ * sends its first hook only then). They are now read from the rollout of the
+ * session the TUI argv names.
  *
- * 1. Real case (2026-12-22): session 01a2993b had been started by a plain
- *    `codex`, so codex's shared background server hosted it. After a
- *    GlanceTerm restart the TUI was gone but the server still held the
- *    session's writer lock, and auto-resume's `codex resume <id> --no-daemon`
- *    opened it read-only ("open in another app — press R"). Auto-resume now
- *    adds `--no-daemon` only when the writer lock is FREE.
- *
- * 2. A resumed codex tab showed no model / tokens until its first turn (codex
- *    sends its first hook only then). They are now read from the rollout of
- *    the session the TUI argv names.
+ * (This file also pinned a writer-lock probe that decided whether auto-resume
+ * added `--no-daemon`; auto-resume no longer adds the flag, so the probe and
+ * its tests are gone.)
  */
 
 const SESSION = '01a29256-674e-7262-b5b6-eab0eac425c1'   // UUIDv7, minted 2026-12-20
-const OTHER_SESSION = '01a2993b-fc4f-7ae1-b732-13a18baefa3d'
 const FAR_SESSION = '01900000-0000-7000-8000-000000000000'
 
 let tmp: string
 beforeEach(async () => { tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'gt-codex-files-')) })
 afterEach(async () => { await fs.rm(tmp, { recursive: true, force: true }) })
 
-const lsofSays = (r: Partial<LsofResult>) => {
-    const calls: string[] = []
-    const fn = async (file: string): Promise<LsofResult> => {
-        calls.push(file)
-        return { code: 0, stdout: '', stderr: '', failed: false, ...r }
-    }
-    return { fn, calls }
-}
-
-/** Probe options for a home that knows the session (rollout present). */
-const KNOWN = { rolloutExists: async () => true, processArgs: async () => new Map<number, string>() }
-
-async function makeLock (home: string, id = SESSION): Promise<string> {
-    const p = codexWriterLockPath(home, id)
-    await fs.mkdir(path.dirname(p), { recursive: true })
-    await fs.writeFile(p, '')
-    return p
-}
-
-// ── Writer lock probe ───────────────────────────────────────────────────────
-
-describe('codex writer-lock probe', () => {
-    it('held: some other process has the lock file open', async () => {
-        const file = await makeLock(tmp)
-        const l = lsofSays({ code: 0, stdout: '62017\n' })
-        const r = await probeCodexWriterLock(SESSION, { ...KNOWN, home: tmp, lsof: l.fn, platform: 'darwin' })
-        expect(r.state).toBe('held')
-        expect(l.calls).toEqual([file])
-        expect(file).toBe(path.join(tmp, 'thread-writer-locks', `${SESSION}.lock`))
-    })
-
-    it('free: the lock file exists but no process has it open (a stale leftover)', async () => {
-        await makeLock(tmp)
-        const l = lsofSays({ code: 1, stdout: '', stderr: '' })
-        expect((await probeCodexWriterLock(SESSION, { ...KNOWN, home: tmp, lsof: l.fn, platform: 'darwin' })).state).toBe('free')
-    })
-
-    it('free: no lock file (or no lock dir) — lsof is not even run', async () => {
-        const l = lsofSays({ code: 0, stdout: '1\n' })
-        expect((await probeCodexWriterLock(SESSION, { ...KNOWN, home: tmp, lsof: l.fn, platform: 'darwin' })).state).toBe('free')
-        await makeLock(tmp, OTHER_SESSION)
-        expect((await probeCodexWriterLock(SESSION, { ...KNOWN, home: tmp, lsof: l.fn, platform: 'darwin' })).state).toBe('free')
-        expect(l.calls).toEqual([])
-    })
-
-    it('unknown whenever the answer is not clear', async () => {
-        await makeLock(tmp)
-        const probe = (r: Partial<LsofResult>) =>
-            probeCodexWriterLock(SESSION, { ...KNOWN, home: tmp, lsof: lsofSays(r).fn, platform: 'darwin' }).then(x => x.state)
-        expect(await probe({ code: null, failed: true })).toBe('unknown')                    // not installed / timed out
-        expect(await probe({ code: 1, stderr: 'lsof: status error on …' })).toBe('unknown')  // file vanished mid-probe
-        expect(await probe({ code: 1, stderr: 'lsof: WARNING: can\'t stat() nfs file system …' })).toBe('unknown')
-        expect(await probe({ code: 0, stdout: '62017\n', stderr: 'lsof: WARNING: …' })).toBe('unknown')
-        expect(await probe({ code: 0, stdout: 'COMMAND PID\n' })).toBe('unknown')             // not -t output
-        expect(await probe({ code: 2 })).toBe('unknown')
-        const throwing = async (): Promise<LsofResult> => { throw new Error('boom') }
-        expect((await probeCodexWriterLock(SESSION, { home: tmp, lsof: throwing, platform: 'darwin' })).state).toBe('unknown')
-        // Windows with a lock file: codex locks with LockFileEx there and we have no lsof.
-        expect((await probeCodexWriterLock(SESSION, { ...KNOWN, home: tmp, lsof: lsofSays({ code: 1 }).fn, platform: 'win32' })).state).toBe('unknown')
-        // Not a session id: never turned into a path.
-        expect((await probeCodexWriterLock('../../etc/passwd', { ...KNOWN, home: tmp, lsof: lsofSays({ code: 1 }).fn, platform: 'darwin' })).state).toBe('unknown')
-        // A directory where the lock file should be.
-        await fs.mkdir(codexWriterLockPath(tmp, OTHER_SESSION))
-        expect((await probeCodexWriterLock(OTHER_SESSION, { ...KNOWN, home: tmp, lsof: lsofSays({ code: 1 }).fn, platform: 'darwin' })).state).toBe('unknown')
-    })
-
-    it('our own pid is never a holder', async () => {
-        await makeLock(tmp)
-        const r = await probeCodexWriterLock(SESSION, { ...KNOWN, home: tmp, lsof: lsofSays({ code: 0, stdout: '4242\n' }).fn, platform: 'darwin', selfPid: 4242 })
-        expect(r.state).toBe('free')
-    })
-
-    it('Windows: no lock file is free (if the home knows the session); an existing one is unknown', async () => {
-        const l = lsofSays({ code: 1 })
-        expect((await probeCodexWriterLock(SESSION, { ...KNOWN, home: tmp, lsof: l.fn, platform: 'win32' })).state).toBe('free')
-        await makeLock(tmp)
-        expect((await probeCodexWriterLock(SESSION, { ...KNOWN, home: tmp, lsof: l.fn, platform: 'win32' })).state).toBe('unknown')
-        expect(l.calls).toEqual([])
-    })
-
-    it('free needs this home to know the session: no rollout here → unknown (wrong CODEX_HOME?)', async () => {
-        const none = { rolloutExists: async () => false }
-        expect((await probeCodexWriterLock(SESSION, { ...none, home: tmp, lsof: lsofSays({ code: 1 }).fn, platform: 'darwin' })).state).toBe('unknown')
-        await makeLock(tmp)
-        const r = await probeCodexWriterLock(SESSION, { ...none, home: tmp, lsof: lsofSays({ code: 1 }).fn, platform: 'darwin' })
-        expect(r.state).toBe('unknown')
-        expect(r.detail).toContain('CODEX_HOME')
-        // Default check: the real lookup under `home`.
-        await writeRollout(tmp, `rollout-2026-12-20T15-24-25-${SESSION}.jsonl`)
-        expect((await probeCodexWriterLock(SESSION, { home: tmp, lsof: lsofSays({ code: 1 }).fn, platform: 'darwin' })).state).toBe('free')
-        await fs.rm(path.join(tmp, 'sessions'), { recursive: true })
-        expect((await probeCodexWriterLock(SESSION, { home: tmp, lsof: lsofSays({ code: 1 }).fn, platform: 'darwin' })).state).toBe('unknown')
-    })
-
-    it('held: says which kind of process holds it, from the holders\' argv', async () => {
-        await makeLock(tmp)
-        const argv = new Map<number, string>([
-            [5055, `/Users/dev/.codex/packages/app-server-daemon/releases/0.179.0-aarch64-apple-darwin/bin/codex app-server --listen unix:// -c features.code_mode_host=true --managed-daemon`],
-            [73995, '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex -c features.code_mode_host=true app-server --analytics-default-enabled'],
-        ])
-        const r = await probeCodexWriterLock(SESSION, {
-            ...KNOWN, home: tmp, platform: 'darwin',
-            lsof: lsofSays({ code: 0, stdout: '5055\n73995\n' }).fn,
-            processArgs: async () => argv,
-        })
-        expect(r.state).toBe('held')
-        expect(r.holders).toEqual([{ pid: 5055, kind: 'daemon' }, { pid: 73995, kind: 'app-server' }])
-        expect(r.detail).toBe('held by daemon pid 5055, app-server pid 73995')
-        // argv unreadable → still held, kind unknown.
-        const r2 = await probeCodexWriterLock(SESSION, { ...KNOWN, home: tmp, platform: 'darwin', lsof: lsofSays({ code: 0, stdout: '9\n' }).fn, processArgs: async () => null })
-        expect(r2).toMatchObject({ state: 'held', holders: [{ pid: 9, kind: 'other' }] })
-    })
-
-    it('classifies holder argv structurally', () => {
-        const NPM_BIN = '/usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex'
-        expect(classifyCodexHolder(`/Users/dev/.codex/packages/app-server-daemon/releases/0.179.0-aarch64-apple-darwin/bin/codex app-server --listen unix:// --managed-daemon`)).toBe('daemon')
-        expect(classifyCodexHolder('/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex -c features.x=true app-server --analytics-default-enabled')).toBe('app-server')
-        expect(classifyCodexHolder(`${NPM_BIN} resume ${SESSION} --no-daemon`)).toBe('tui')
-        expect(classifyCodexHolder(`node /usr/local/bin/codex.js --no-daemon`)).toBe('tui')
-        expect(classifyCodexHolder(`${NPM_BIN} -m gpt-6.3-astra exec "fix it"`)).toBe('exec')
-        // A value that reads app-server is an option value, not the subcommand.
-        expect(classifyCodexHolder(`${NPM_BIN} -c app-server resume ${SESSION}`)).toBe('tui')
-        expect(classifyCodexHolder('/usr/bin/vim notes.txt')).toBe('other')
-        expect(classifyCodexHolder(undefined)).toBe('other')
-    })
-
-    it('honours CODEX_HOME, else ~/.codex', async () => {
+describe('codex home dir', () => {
+    it('honours CODEX_HOME, else ~/.codex', () => {
         expect(codexHomeDir({ CODEX_HOME: '/Users/dev/alt-codex', HOME: '/Users/dev' })).toBe('/Users/dev/alt-codex')
         expect(codexHomeDir({ CODEX_HOME: '  ', HOME: '/Users/dev' })).toBe(path.join('/Users/dev', '.codex'))
         expect(codexHomeDir({ HOME: '/Users/dev' })).toBe(path.join('/Users/dev', '.codex'))
-        // The probe's default home is codexHomeDir(): with CODEX_HOME pointing
-        // at tmp it finds the lock there.
-        const prev = process.env.CODEX_HOME
-        process.env.CODEX_HOME = tmp
-        try {
-            const file = await makeLock(tmp)
-            const l = lsofSays({ code: 0, stdout: '777\n' })
-            expect((await probeCodexWriterLock(SESSION, { ...KNOWN, lsof: l.fn, platform: 'darwin' })).state).toBe('held')
-            expect(l.calls).toEqual([file])
-        } finally {
-            if (prev === undefined) delete process.env.CODEX_HOME
-            else process.env.CODEX_HOME = prev
-        }
-    })
-
-    const lsofBin = process.platform === 'darwin' ? '/usr/sbin/lsof' : 'lsof'
-    const haveLsof = process.platform !== 'win32' && spawnSync(lsofBin, ['-v'], { stdio: 'ignore' }).error === undefined
-    it.skipIf(!haveLsof)('real lsof: held while another process has the file open, free after it exits', async () => {
-        const file = await makeLock(tmp)
-        await writeRollout(tmp, `rollout-2026-12-20T15-24-25-${SESSION}.jsonl`)
-        expect((await probeCodexWriterLock(SESSION, { home: tmp })).state).toBe('free')
-        // A child that keeps the file open, like codex's lock holder does.
-        let child: ChildProcess | null = spawn('/bin/sh', ['-c', 'exec 3<"$1"; echo ready; exec sleep 30', 'sh', file], { stdio: ['ignore', 'pipe', 'ignore'] })
-        try {
-            await new Promise<void>(resolve => child!.stdout!.once('data', () => resolve()))
-            const r = await probeCodexWriterLock(SESSION, { home: tmp })
-            expect(r.state).toBe('held')
-            expect(r.holders?.map(h => h.pid)).toContain(child.pid)
-            // Read-only: the probe never wrote to or removed the file.
-            expect(fsSync.readFileSync(file, 'utf8')).toBe('')
-        } finally {
-            child?.kill('SIGKILL')
-            await new Promise(r => child!.once('exit', r))
-            child = null
-        }
-        expect((await probeCodexWriterLock(SESSION, { home: tmp })).state).toBe('free')
-        const raw = await runLsof(file)
-        expect(raw).toMatchObject({ code: 1, stdout: '', failed: false })
-    }, 20_000)
-})
-
-// ── Auto-resume uses it ─────────────────────────────────────────────────────
-
-describe('auto-resume adds --no-daemon only when the session is not hosted elsewhere', () => {
-    beforeEach(() => { vi.useFakeTimers() })
-    afterEach(() => { vi.useRealTimers() })
-
-    async function replay (
-        lock: 'held' | 'free' | 'unknown' | 'throws' | 'hangs',
-        command = `codex resume ${SESSION}`,
-        version = 'codex-cli 0.179.0\n',
-    ): Promise<{ sent: string[], probed: string[] }> {
-        const h = new AutoResumeHarness()
-        h.codexVersionOutput = version
-        const a = h.addTab({ restored: 'preexisting', active: true, resumeCommand: command })
-        const svc = h.start()
-        if (lock === 'throws') {
-            svc.codexWriterLockProbe = async id => { h.lockProbed.push(id); throw new Error('boom') }
-        } else if (lock === 'hangs') {
-            svc.codexWriterLockProbe = id => { h.lockProbed.push(id); return new Promise(() => { /* never */ }) }
-        } else {
-            h.codexWriterLock = lock
-        }
-        h.emitTick([makeTabState(a, { cwd: '/repo' })])
-        await h.advance(20_000)
-        return { sent: a.sentInputs, probed: h.lockProbed }
-    }
-
-    it('real case: the shared server still holds the session → plain `codex resume <id>` (attach to it)', async () => {
-        const r = await replay('held')
-        expect(r.sent).toEqual([`codex resume ${SESSION}\r`])
-        expect(r.probed).toEqual([SESSION])
-    })
-
-    it('lock free → in-process resume with --no-daemon, as before', async () => {
-        expect((await replay('free')).sent).toEqual([`codex resume ${SESSION} --no-daemon\r`])
-    })
-
-    it('cannot tell (unknown / probe error / probe never answers) → no --no-daemon', async () => {
-        expect((await replay('unknown')).sent).toEqual([`codex resume ${SESSION}\r`])
-        expect((await replay('throws')).sent).toEqual([`codex resume ${SESSION}\r`])
-        expect((await replay('hangs')).sent).toEqual([`codex resume ${SESSION}\r`])
-    })
-
-    it('held by something that is not the shared server (another TUI, the ChatGPT app): still typed, without the flag', async () => {
-        const h = new AutoResumeHarness()
-        h.codexVersionOutput = 'codex-cli 0.179.0\n'
-        const a = h.addTab({ restored: 'preexisting', active: true, resumeCommand: `codex resume ${SESSION}` })
-        const svc = h.start()
-        svc.codexWriterLockProbe = async () => ({ state: 'held', detail: 'held by tui pid 62017', holders: [{ pid: 62017, kind: 'tui' }] })
-        h.emitTick([makeTabState(a, { cwd: '/repo' })])
-        await h.advance(20_000)
-        expect(a.sentInputs).toEqual([`codex resume ${SESSION}\r`])
-    })
-
-    it('a fresh `codex` names no session: no lock to check, flag added', async () => {
-        const r = await replay('held', 'codex')
-        expect(r.sent).toEqual(['codex --no-daemon\r'])
-        expect(r.probed).toEqual([])
-    })
-
-    it('a codex too old for --no-daemon is never lock-probed', async () => {
-        const r = await replay('free', `codex resume ${SESSION}`, 'codex-cli 0.150.0\n')
-        expect(r.sent).toEqual([`codex resume ${SESSION}\r`])
-        expect(r.probed).toEqual([])
     })
 })
 
