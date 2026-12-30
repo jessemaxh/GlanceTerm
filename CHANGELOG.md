@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.29](https://github.com/jessemaxh/GlanceTerm/compare/v0.3.28...v0.3.29) (2026-12-30)
+
+
+### Bug Fixes
+
+* **ai-sidebar:** treat Claude's Yield tool as known ([#182](https://github.com/jessemaxh/GlanceTerm/issues/182)) ([d259dce](https://github.com/jessemaxh/GlanceTerm/commit/d259dce27de2f648f331ce8a627071c957180630))
+* **auto-resume:** stop adding --no-daemon to codex replays ([#184](https://github.com/jessemaxh/GlanceTerm/issues/184)) ([2d5dd58](https://github.com/jessemaxh/GlanceTerm/commit/2d5dd58f435cb5a0457aaf4e2c206a366a6e9f20))
+
 ## [0.3.28](https://github.com/jessemaxh/GlanceTerm/compare/v0.3.27...v0.3.28) (2026-12-26)
 
 
