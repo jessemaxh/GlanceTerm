@@ -66,7 +66,7 @@ Adding a new agent means editing that file **and** adding a column here.
 | Captures the re-runnable agent command with flags | ✅ | 🧪 | 🧪 | 🧪 |
 | Replays `${command}\r` into the restored tab | ✅ | 🧪 | 🧪 | 🧪 |
 | Clears the command when the user exits the agent | ✅ | 🧪 | 🧪 | 🧪 |
-| Resume EXACT prior session (`--resume <id>`, sub-toggle `ai.autoResumeSession`) | ✅ (`claude --resume <id>`) | 🧪 (`codex resume <id>`, plus `--no-daemon` when codex ≥ 0.156.0; session id from hook) | ❌ (Gemini CLI has no launch-time resume-by-id flag → fresh session) | 🧪 (`opencode --session <ses_…>`; plugin now emits `session_id` — note opencode ids are `ses_<base62>`, not UUIDs) |
+| Resume EXACT prior session (`--resume <id>`, sub-toggle `ai.autoResumeSession`) | ✅ (`claude --resume <id>`) | 🧪 (`codex resume <id>`, typed as is — attaches to codex's shared server like a hand-typed codex, routed by the argv id; session id from hook) | ❌ (Gemini CLI has no launch-time resume-by-id flag → fresh session) | 🧪 (`opencode --session <ses_…>`; plugin now emits `session_id` — note opencode ids are `ses_<base62>`, not UUIDs) |
 
 ## Notes by agent
 
@@ -163,31 +163,17 @@ client field (no pid, no tty), only `session_id`. Observed: after an app restart
 all 899 hook lines of an auto-resumed session went to a closed tab's log and the
 tab never showed a status. Handling:
 
-- **Auto-resume adds `--no-daemon`** (`codex resume <id> --no-daemon`, also bare
-  / `fork` replays), which hosts the session in the tab's own codex process, so
-  its hooks carry the tab's id again. Only our replay does this — a `codex` the
-  user types is never altered. Gated on `codex --version` ≥ 0.156.0 (the first
-  release whose CLI has the flag), probed through the user's interactive login
-  shell (`$SHELL -ilc`) in the tab's cwd, cached per cwd for the app run. The
-  probe runs in its own process group, answers when the shell exits, and is
-  killed after 8 s; a timed-out / failed probe is not cached (≤3 tries per cwd).
-  Unknown version → not added.
-  **Not when the session is hosted elsewhere:** codex keeps a session's writer
-  lock (`<CODEX_HOME>/thread-writer-locks/<id>.lock`, an exclusive `flock` held
-  for as long as a process hosts the session) and a second host opens it
-  read-only ("open in another app — press R"). A session started by a plain
-  `codex` lives in the shared server, which outlives the TUI and the app
-  restart. So before adding the flag to `codex resume <id>` the replay asks
-  `lsof` whether any process has that lock file open (read-only — never takes
-  the lock). Open → the flag is left off; the holder's argv is logged as
-  `daemon` (the managed shared server: the TUI attaches to it, routed by rule 1
-  below, auto-approve via the bound file), `app-server` (e.g. the ChatGPT app),
-  `tui` (another terminal) or `exec` — for the non-server kinds codex's
-  read-only view tells the user where it is open. No lock file / not open →
-  flag added, but only if this `CODEX_HOME` also has the session's rollout
-  (GlanceTerm reads its own env; the tab's shell may set another home).
-  Anything unclear (lsof missing, a warning or error, a timeout, an existing
-  lock file on Windows) → left off.
+- **Auto-resume types `codex resume <id>` unchanged** (2026-12-30). It used to
+  add `--no-daemon` (hosting the session in the tab's own codex process), gated
+  on a `codex --version` probe and a writer-lock check. Dropped once routing
+  rule 1 below was confirmed on real lines: a daemon-attached
+  `codex resume 01a29256…` tab got all 349 of a day's shared-log lines (each
+  naming a long-closed tab) routed to it, with the right status transitions
+  and its codex-bound grant file in place. Without the flag the replay behaves
+  like a codex the user types, and a session the shared server still hosts is
+  resumed in place instead of being opened read-only. Cost: a `/new` or in-TUI
+  resume inside that tab is not followed by hooks (see Known limits); status
+  still comes from the terminal report.
 - **The handler records where a codex hook ran** in `codex_host`: `daemon` when
   the nearest codex ancestor's first non-option argv word is `app-server`,
   `inproc` for any other codex (TUI with `--no-daemon`, `codex exec`, older
@@ -216,8 +202,7 @@ tab never showed a status. Handling:
   inside (`/new`, `/resume`) is not followed: the hook payload has no client
   field and the hook runs with the server's environment (checked in codex-rs
   `hooks/src/schema.rs` at rust-v0.179.0), so the new session's lines stay
-  unrouted. Auto-resume now attaches more tabs this way (when the session's
-  lock is held). A plain `codex` (no `resume <id>`) attached to the shared
+  unrouted. Every auto-resumed codex tab attaches this way. A plain `codex` (no `resume <id>`) attached to the shared
   server gets no status in any tab, including the tab that started the server —
   the tab id cannot tell it apart from another tab's codex. `codex fork <id>`
   binds nothing: a fork runs a new session, so `<id>` names the original

@@ -6,12 +6,8 @@ import * as os from 'os'
 import * as path from 'path'
 
 import {
-    canAddNoDaemon,
     codexArgvHasNoDaemon,
     codexArgvSessionId,
-    codexSupportsNoDaemon,
-    parseCodexVersion,
-    withCodexNoDaemon,
 } from '../codex-routing'
 import { HookAdapterRegistry } from '../hook-adapters/registry'
 import { HookRuntimeService } from '../hook-runtime.service'
@@ -28,7 +24,6 @@ import {
 } from '../hook-watcher.service'
 import { TabStatus } from '../tab-monitor'
 import { AutoResumeHarness, makeTabState } from './auto-resume-harness'
-import { probeCodexVersionOutput } from '../auto-resume.service'
 
 /**
  * codex-cli 0.156+ attaches every interactive `codex` to one shared background
@@ -39,7 +34,8 @@ import { probeCodexVersionOutput } from '../auto-resume.service'
  * a tab that no longer existed and the tab never showed a status.
  *
  * The fix, pinned here:
- *   - our auto-resume adds `--no-daemon` when the installed codex knows it;
+ *   - our auto-resume types `codex resume <id>` unchanged (it used to add
+ *     `--no-daemon`; dropped once argv routing proved itself on real lines);
  *   - the handler marks where a codex hook ran (`codex_host`) and sends lines
  *     that cannot be trusted to a shared log;
  *   - the watcher routes shared lines by session id, bound only structurally
@@ -117,185 +113,40 @@ describe('codexArgvSessionId — session named by the TUI argv words', () => {
     })
 })
 
-describe('codex --no-daemon capability by version', () => {
-    it('parses the version line out of shell noise', () => {
-        expect(parseCodexVersion('codex-cli 0.179.0\n')).toEqual({ major: 0, minor: 179, patch: 0, prerelease: '' })
-        expect(parseCodexVersion('Welcome!\nnvm: using node 22\ncodex-cli 0.156.0-alpha.3\n')).toEqual({ major: 0, minor: 156, patch: 0, prerelease: 'alpha.3' })
-        expect(parseCodexVersion('the codex-cli 0.179.0 is great')).toBeNull()
-        expect(parseCodexVersion('zsh: command not found: codex')).toBeNull()
-        expect(parseCodexVersion('')).toBeNull()
-        expect(parseCodexVersion(null)).toBeNull()
-    })
-
-    it('supports it from 0.156.0 on; unknown and older versions do not', () => {
-        const v = (s: string) => parseCodexVersion(`codex-cli ${s}`)
-        expect(codexSupportsNoDaemon(v('0.179.0'))).toBe(true)
-        expect(codexSupportsNoDaemon(v('0.156.0'))).toBe(true)
-        expect(codexSupportsNoDaemon(v('0.156.1'))).toBe(true)
-        expect(codexSupportsNoDaemon(v('1.0.0'))).toBe(true)
-        expect(codexSupportsNoDaemon(v('0.155.9'))).toBe(false)
-        expect(codexSupportsNoDaemon(v('0.156.0-alpha.1'))).toBe(false)
-        expect(codexSupportsNoDaemon(v('0.99.0'))).toBe(false)
-        expect(codexSupportsNoDaemon(null)).toBe(false)
-    })
-
-    it('adds the flag only to a root / resume / fork codex command that lacks it', () => {
-        expect(withCodexNoDaemon(`codex resume ${SESSION}`, true)).toBe(`codex resume ${SESSION} --no-daemon`)
-        expect(withCodexNoDaemon('codex', true)).toBe('codex --no-daemon')
-        expect(withCodexNoDaemon('codex --model gpt-5', true)).toBe('codex --model gpt-5 --no-daemon')
-        expect(withCodexNoDaemon(`codex resume ${SESSION}`, false)).toBe(`codex resume ${SESSION}`)
-        expect(canAddNoDaemon(`codex resume ${SESSION} --no-daemon`)).toBe(false)
-        expect(canAddNoDaemon('codex --remote ws://x')).toBe(false)
-        expect(canAddNoDaemon('codex queue hello')).toBe(false)
-        expect(canAddNoDaemon('codex exec hello')).toBe(false)
-        expect(canAddNoDaemon(`claude --resume ${SESSION}`)).toBe(false)
-    })
-})
-
 // ── Auto-resume replay ──────────────────────────────────────────────────────
 
-describe('auto-resume adds --no-daemon to its own codex replay, by version', () => {
+describe('auto-resume types its codex replay unchanged (never adds --no-daemon)', () => {
     beforeEach(() => { vi.useFakeTimers() })
     afterEach(() => { vi.useRealTimers() })
 
-    async function replay (versionOutput: string | null, command: string): Promise<{ sent: string[], probes: number }> {
+    async function replay (command: string): Promise<string[]> {
         const h = new AutoResumeHarness()
-        h.codexVersionOutput = versionOutput
         const a = h.addTab({ restored: 'preexisting', active: true, resumeCommand: command })
-        const svc = h.start()
-        let probes = 0
-        const real = svc.codexVersionProbe
-        svc.codexVersionProbe = async cwd => { probes++; return real(cwd) }
+        h.start()
         h.emitTick([makeTabState(a, { cwd: '/repo' })])
         await h.advance(3000)
-        return { sent: a.sentInputs, probes }
+        return a.sentInputs
     }
 
-    it('adds it when codex is new enough', async () => {
-        const r = await replay('codex-cli 0.179.0\n', `codex resume ${SESSION}`)
-        expect(r.sent).toEqual([`codex resume ${SESSION} --no-daemon\r`])
+    it('types `codex resume <id>` as is: the shared server hosts it and the watcher routes it by the argv id', async () => {
+        expect(await replay(`codex resume ${SESSION}`)).toEqual([`codex resume ${SESSION}\r`])
     })
 
-    it('does not add it for a codex older than 0.156.0', async () => {
-        const r = await replay('codex-cli 0.155.0\n', `codex resume ${SESSION}`)
-        expect(r.sent).toEqual([`codex resume ${SESSION}\r`])
+    it('types a bare codex as is', async () => {
+        expect(await replay('codex')).toEqual(['codex\r'])
     })
 
-    it('does not add it when the version cannot be determined', async () => {
-        expect((await replay(null, `codex resume ${SESSION}`)).sent).toEqual([`codex resume ${SESSION}\r`])
-        expect((await replay('zsh: command not found: codex\n', `codex resume ${SESSION}`)).sent).toEqual([`codex resume ${SESSION}\r`])
-    })
-
-    it('leaves non-codex commands alone and never probes for them', async () => {
-        const r = await replay('codex-cli 0.179.0\n', 'claude --resume abc')
-        expect(r.sent).toEqual(['claude --resume abc\r'])
-        expect(r.probes).toBe(0)
-    })
-
-    it('probes once per cwd per app run, in that cwd', async () => {
-        const h = new AutoResumeHarness()
-        const a = h.addTab({ restored: 'preexisting', active: true, resumeCommand: `codex resume ${SESSION}` })
-        const b = h.addTab({ restored: 'preexisting', resumeCommand: `codex resume ${OTHER_SESSION}` })
-        const c = h.addTab({ restored: 'preexisting', resumeCommand: 'codex' })
-        const svc = h.start()
-        const cwds: (string | null)[] = []
-        svc.codexVersionProbe = async cwd => {
-            cwds.push(cwd)
-            return { output: cwd === '/old' ? 'codex-cli 0.150.0\n' : 'codex-cli 0.179.0\n', failed: false }
-        }
-        h.emitTick([makeTabState(a, { cwd: '/repo' }), makeTabState(b, { cwd: '/repo' }), makeTabState(c, { cwd: '/old' })])
-        await h.advance(3000)
-        expect(a.sentInputs).toEqual([`codex resume ${SESSION} --no-daemon\r`])
-        expect(b.sentInputs).toEqual([`codex resume ${OTHER_SESSION} --no-daemon\r`])
-        expect(c.sentInputs).toEqual(['codex\r'])
-        expect(cwds.sort()).toEqual(['/old', '/repo'])
-    })
-
-    it('a probe that timed out or failed is not cached: the next replay probes again (bounded)', async () => {
+    it('a second schedule before the first fires types the command once', async () => {
         const h = new AutoResumeHarness()
         const a = h.addTab({ restored: 'preexisting', active: true, resumeCommand: `codex resume ${SESSION}` })
         const svc = h.start()
-        const results = [{ output: null, failed: true }, { output: 'codex-cli 0.179.0\n', failed: false }]
-        let probes = 0
-        svc.codexVersionProbe = async () => results[Math.min(probes++, 1)]
-        const p = svc as unknown as { codexSupportsNoDaemon (cwd: string | null): Promise<boolean> }
-        expect(await p.codexSupportsNoDaemon('/repo')).toBe(false)
-        expect(await p.codexSupportsNoDaemon('/repo')).toBe(true)
-        expect(await p.codexSupportsNoDaemon('/repo')).toBe(true)
-        expect(probes).toBe(2)
-        // Bounded: a cwd whose probe keeps failing stops being probed.
-        let fails = 0
-        svc.codexVersionProbe = async () => { fails++; return { output: null, failed: true } }
-        for (let i = 0; i < 6; i++) await p.codexSupportsNoDaemon('/broken')
-        expect(fails).toBe(3)
-        void a
-    })
-
-    it('a probe that never answers resolves as "no flag" after the hard timeout', async () => {
-        const h = new AutoResumeHarness()
-        const a = h.addTab({ restored: 'preexisting', active: true, resumeCommand: `codex resume ${SESSION}` })
-        const svc = h.start()
-        svc.codexVersionProbe = () => new Promise(() => { /* never */ })
-        h.emitTick([makeTabState(a, { cwd: '/repo' })])
-        await h.advance(20_000)
-        expect(a.sentInputs).toEqual([`codex resume ${SESSION}\r`])
-    })
-
-    it('a second schedule while the first waits on the probe types the command once', async () => {
-        const h = new AutoResumeHarness()
-        const a = h.addTab({ restored: 'preexisting', active: true, resumeCommand: `codex resume ${SESSION}` })
-        const svc = h.start()
-        let release: (r: { output: string | null, failed: boolean }) => void = () => {}
-        svc.codexVersionProbe = () => new Promise(r => { release = r })
         const state = makeTabState(a, { cwd: '/repo' })
         const sched = svc as unknown as { scheduleResume (s: unknown, c: string): void }
         sched.scheduleResume(state, `codex resume ${SESSION}`)
-        await h.advance(2500)   // first timer fired; waiting on the probe
+        await h.advance(1000)
         sched.scheduleResume(state, `codex resume ${SESSION}`)
-        await h.advance(2500)   // second timer fired too
-        release({ output: 'codex-cli 0.179.0\n', failed: false })
-        await h.advance(100)
-        expect(a.sentInputs).toEqual([`codex resume ${SESSION} --no-daemon\r`])
-    })
-})
-
-const describePosixProbe = process.platform === 'win32' ? describe.skip : describe
-
-describePosixProbe('probeCodexVersionOutput — never hangs', () => {
-    let dir: string
-    let oldShell: string | undefined
-    beforeEach(async () => {
-        dir = await fs.mkdtemp(path.join(os.tmpdir(), 'glanceterm-probe-'))
-        oldShell = process.env.SHELL
-    })
-    afterEach(async () => {
-        process.env.SHELL = oldShell
-        await fs.rm(dir, { recursive: true, force: true })
-    })
-
-    it('answers when the shell exits even if a background child still holds stdout', async () => {
-        const sh = path.join(dir, 'fake-shell')
-        await fs.writeFile(sh, '#!/bin/sh\necho "rc noise"\npwd\necho "codex-cli 0.179.0"\nsleep 3 &\nexit 0\n', { mode: 0o755 })
-        process.env.SHELL = sh
-        const started = Date.now()
-        const r = await probeCodexVersionOutput(dir, 5000)
-        expect(Date.now() - started).toBeLessThan(2500)
-        expect(r.failed).toBe(false)
-        expect(parseCodexVersion(r.output)).toMatchObject({ minor: 179 })
-        // Ran in the given cwd.
-        expect(r.output).toContain(await fs.realpath(dir))
-    })
-
-    it('times out, kills the process group and reports failure', async () => {
-        const sh = path.join(dir, 'fake-shell')
-        const marker = path.join(dir, 'child.pid')
-        await fs.writeFile(sh, `#!/bin/sh\nsleep 30 &\necho $! > ${marker}\nwait\n`, { mode: 0o755 })
-        process.env.SHELL = sh
-        const r = await probeCodexVersionOutput(dir, 3000)
-        expect(r).toEqual({ output: null, failed: true })
-        await new Promise(res => setTimeout(res, 100))
-        const pid = Number((await fs.readFile(marker, 'utf8')).trim())
-        expect(() => process.kill(pid, 0)).toThrow()
+        await h.advance(5000)
+        expect(a.sentInputs).toEqual([`codex resume ${SESSION}\r`])
     })
 })
 

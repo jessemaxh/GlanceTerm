@@ -1,16 +1,16 @@
 /**
- * Codex command-line helpers shared by TabMonitor (which tab is running which
- * resumed session), AutoResumeService (when to add `--no-daemon`) and their
- * tests. Everything here reads argv WORDS and version numbers — never prompt
- * text or other prose.
+ * Codex command-line helpers shared by TabMonitor and HookWatcher (which tab
+ * is running which resumed session) and their tests. Everything here reads
+ * argv WORDS — never prompt text or other prose.
  *
  * Background (codex-cli 0.156+): an interactive `codex` attaches to a shared
  * background server (`codex app-server --listen unix://…`, started once by
  * whichever terminal ran codex first). Hooks run inside that server with the
  * environment it was started with, so GLANCETERM_TAB_ID on every hook line
  * names the tab that STARTED the server, not the tab the session is shown in.
- * `--no-daemon` makes the TUI host its session in-process, so its hooks carry
- * the tab's own environment again.
+ * `--no-daemon` (only when the user types it — auto-resume does not add it)
+ * makes the TUI host its session in-process, so its hooks carry the tab's own
+ * environment again.
  */
 
 /** Shared log (in ~/.glanceterm/hooks) for codex hook lines whose `tab_id`
@@ -136,74 +136,9 @@ export function codexArgvSessionId (commandLine: string | null | undefined): str
     return CODEX_SESSION_ID_RE.test(args[idAt]) ? args[idAt] : null
 }
 
-/** First codex version that accepts `--no-daemon` on the root command and on
- *  `resume` / `fork`: rust-v0.156.0 (absent from tui/src/cli.rs in 0.155.0,
- *  present in 0.156.0; cli/src/main.rs there has the
- *  `resume_and_fork_preserve_no_daemon` test). */
-export const CODEX_NO_DAEMON_MIN_VERSION: readonly [number, number, number] = [0, 156, 0]
-
-export interface CodexVersion { major: number, minor: number, patch: number, prerelease: string }
-
-/** Parse `codex --version` output (`codex-cli 0.179.0`). The version must be a
- *  whole line of its own, so shell start-up noise around it is ignored. */
-export function parseCodexVersion (stdout: string | null | undefined): CodexVersion | null {
-    if (!stdout) {
-        return null
-    }
-    const m = /^codex-cli (\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?\s*$/m.exec(stdout)
-    if (!m) {
-        return null
-    }
-    return { major: Number(m[1]), minor: Number(m[2]), patch: Number(m[3]), prerelease: m[4] ?? '' }
-}
-
 /** Whether a codex command line carries `--no-daemon` as an argv word (its
  *  sessions are hosted in-process, so their hooks carry the tab's env). */
 export function codexArgvHasNoDaemon (commandLine: string | null | undefined): boolean {
     const args = codexArgsOf(commandLine)
     return !!args && args.includes('--no-daemon')
-}
-
-/** Whether this codex version knows `--no-daemon`. Unknown version → false.
- *  A pre-release of the threshold itself (0.156.0-alpha.1) sorts before it
- *  under semver, so it counts as too old. */
-export function codexSupportsNoDaemon (v: CodexVersion | null): boolean {
-    if (!v) {
-        return false
-    }
-    const [maj, min, pat] = CODEX_NO_DAEMON_MIN_VERSION
-    if (v.major !== maj) {
-        return v.major > maj
-    }
-    if (v.minor !== min) {
-        return v.minor > min
-    }
-    if (v.patch !== pat) {
-        return v.patch > pat
-    }
-    return v.prerelease === ''
-}
-
-/**
- * Whether `--no-daemon` may be appended to this command line: a bare/root
- * codex TUI or `resume` / `fork` (the only commands that accept it), not
- * already carrying it, and not using `--remote` (rejected together) or `--`.
- */
-export function canAddNoDaemon (command: string): boolean {
-    const words = command.trim().split(/\s+/).filter(Boolean)
-    if (words[0] !== 'codex') {
-        return false
-    }
-    const args = words.slice(1)
-    if (args.includes('--no-daemon') || args.includes('--') || args.some(w => w === '--remote' || w.startsWith('--remote='))) {
-        return false
-    }
-    const sub = firstPositional(args)
-    return sub < 0 || args[sub] === 'resume' || args[sub] === 'fork'
-}
-
-/** `command` with `--no-daemon` appended when {@link canAddNoDaemon} and the
- *  installed codex supports it; otherwise unchanged. */
-export function withCodexNoDaemon (command: string, supported: boolean): string {
-    return supported && canAddNoDaemon(command) ? `${command.trim()} --no-daemon` : command
 }
